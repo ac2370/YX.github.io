@@ -1,0 +1,7 @@
+# 不上传到 Cloudflare 当静态文件的东西
+netlify/
+worker.js
+wrangler.jsonc
+wrangler.toml
+.gitignore
+README.md

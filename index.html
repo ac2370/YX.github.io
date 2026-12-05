@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#e7e9eb">
+  <title>我的 AI 小手机</title>
+  <!-- 部署：GitHub → Netlify，函数入口 /.netlify/functions/chat -->
+
+  <!-- PWA 支持：可「添加到主屏幕」以全屏方式打开 -->
+  <link rel="manifest" href="manifest.json">
+  <!-- 主屏图标：iOS 只认 PNG（SVG 会被忽略），180×180 起，1024 最稳 -->
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/icon-180.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192.png">
+  <link rel="icon" type="image/png" sizes="512x512" href="assets/icon-512.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+
+  <!-- 样式：全部合并进一份 style.css（变量 → 桌面 → 第二页 → 应用外壳） -->
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<!-- ============ 1. 手机外壳 / 视口容器 ============ -->
+<div id="phone-container">
+
+  <!-- ======== 2. 开屏层（可删） ======== -->
+  <div id="splash-screen">
+    <div class="splash-inner">
+      <span class="splash-mark">✧</span>
+      <p class="splash-text">我在一萬顆星星中找到了你</p>
+      <span class="splash-sub">loading our little world</span>
+    </div>
+  </div>
+
+  <!-- ======== 3. 全局状态栏（常驻在屏幕层之上） ======== -->
+  <header id="status-bar">
+    <div class="status-clock">
+      <span class="hhmm" id="clock">9:41</span>
+      <span class="ampm" id="ampm">AM</span>
+    </div>
+    <div class="status-date">
+      <span class="ymd" id="ymd">--.--.--</span>
+      <span class="week" id="weekday">--</span>
+    </div>
+    <span class="status-rule" aria-hidden="true"></span>
+  </header>
+
+  <!-- ======== 4. 屏幕层 ======== -->
+  <div id="screen">
+
+    <!-- 4.1 横向分页容器：CSS scroll-snap 原生滑动，JS 只负责圆点联动 -->
+    <div id="pager">
+
+      <!-- ============ 第一页：桌面 ============ -->
+      <main id="desktop" class="page page-home is-active">
+        <!-- 顶屏时钟：日期 / 大号时间 / 一句手写 -->
+        <header id="home-clock" aria-label="时间">
+          <p class="hc-date" id="hc-date">12月6日 周日</p>
+          <p class="hc-time" id="hc-time">09:41</p>
+          <p class="hc-line" id="hc-line" data-edit="line">Be with you</p>
+        </header>
+        <div id="desktop-main">
+          <div id="widget-area"><!-- 小组件由 boot.js 渲染 --></div>
+          <div id="app-grid"><!-- 应用图标由 boot.js 渲染 --></div>
+        </div>
+        <div id="app-grid-2"><!-- 第二排四个小图标由 boot.js 渲染 --></div>
+        <div id="notice-area"><!-- 消息胶囊由 boot.js 渲染 --></div>
+        <!-- 便签卡（仅手机端显示，位置在 Dock 上方） -->
+        <aside id="note-card" aria-label="便签">
+          <p class="note-head">TODAY · 便签</p>
+          <ol class="note-list">
+            <li><span class="idx">1</span><span class="txt">早点睡</span></li>
+            <li><span class="idx">2</span><span class="txt">记得带伞</span></li>
+            <li><span class="idx">3</span><span class="txt">还有水杯</span></li>
+          </ol>
+        </aside>
+      </main>
+
+      <!-- ============ 第二页：情绪页 ============ -->
+      <section id="page-two" class="page page-mood" aria-label="第二页">
+
+        <!-- 顶部装饰 -->
+        <span class="mood-star hollow" aria-hidden="true">☆</span>
+        <span class="mood-star spark" aria-hidden="true">✦</span>
+        <span class="mood-star solid" aria-hidden="true">★</span>
+
+        <!-- 三张拍立得（点图片换图，长按图注改字） -->
+        <div class="polaroids">
+          <figure class="polaroid p-left">
+            <span class="pin" aria-hidden="true"></span>
+            <img src="https://picsum.photos/seed/stone-carving/240/260?grayscale" alt="" loading="lazy" data-photo="shot1">
+            <figcaption data-edit="cap1">stone &amp; light</figcaption>
+          </figure>
+          <figure class="polaroid p-mid">
+            <span class="pin" aria-hidden="true"></span>
+            <img src="https://picsum.photos/seed/silent-night/260/260?grayscale" alt="" loading="lazy" data-photo="shot2">
+            <figcaption data-edit="cap2">The silent night...</figcaption>
+          </figure>
+          <figure class="polaroid p-right">
+            <span class="pin" aria-hidden="true"></span>
+            <img src="https://picsum.photos/seed/chapel-window/240/260?grayscale" alt="" loading="lazy" data-photo="shot3">
+            <figcaption data-edit="cap3">inside the light</figcaption>
+          </figure>
+        </div>
+
+        <!-- 中间：大头像 + 四个气泡 + 两个小标签 -->
+        <div class="cluster">
+          <span class="bubble b-tl">♡ uuu so..さん...♡</span>
+          <span class="bubble b-tr">・✧♡✧・愛</span>
+          <span class="bubble b-ml">天使的謊話命中註定</span>
+          <span class="bubble b-mr">♡ milky kitty 98</span>
+
+          <div class="avatar-big" role="button" tabindex="0" data-photo="face" aria-label="换成你选的图片">
+            <img src="https://picsum.photos/seed/mono-girl/320/320?grayscale" alt="" loading="lazy">
+          </div>
+
+          <div class="mini-tags">
+            <span class="mini-tag">✧ [wish..★晴。] ✧</span>
+            <span class="mini-tag">✧ † Memories †</span>
+          </div>
+        </div>
+
+        <!-- 下半部分：播放器 + 天气小组件 -->
+        <div class="mood-bottom">
+
+          <article class="player glass-card">
+            <p class="player-top">♪ 一起听中</p>
+
+            <div class="player-main">
+              <div class="cover">
+                <img src="https://picsum.photos/seed/first-love-letter/120/120?grayscale" alt="" loading="lazy">
+              </div>
+              <div class="meta">
+                <span class="song">First Love Letter</span>
+                <span class="artist">About Us</span>
+              </div>
+            </div>
+
+            <p class="lyric">: 你的出現讓我開始相信天使的存在<br>and keep this little heartbeat only for us</p>
+
+            <div class="progress">
+              <div class="bar-track" role="slider" aria-label="播放进度" aria-valuemin="0" aria-valuemax="204" aria-valuenow="86" tabindex="0">
+                <span class="bar-fill"></span>
+                <span class="bar-knob"></span>
+              </div>
+              <div class="times"><span>01:26</span><span>03:24</span></div>
+            </div>
+
+            <div class="controls">
+              <button class="ctrl" type="button" aria-label="循环播放" data-icon="repeat"></button>
+              <button class="ctrl" type="button" aria-label="上一首" data-icon="prev"></button>
+              <button class="ctrl ctrl-play" type="button" aria-label="播放" data-play></button>
+              <button class="ctrl" type="button" aria-label="下一首" data-icon="next"></button>
+              <button class="ctrl" type="button" aria-label="播放列表" data-icon="list"></button>
+            </div>
+          </article>
+
+          <aside class="weather-mini glass-card" id="weather-mini" data-state="ready" aria-label="天气小组件">
+            <div class="wm-head">
+              <span class="wm-city" data-wm="city">西安</span>
+              <span class="wm-icon" data-wm="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.2" cy="8" r="2.8"/><path d="M8.2 3.3v1.1M8.2 11.6v1.1M3.5 8h1.1M11.8 8h1.1M4.9 4.7l.78.78M10.7 4.7l-.78.78"/><path d="M9.8 19.4h7a2.8 2.8 0 0 0 .2-5.6 3.9 3.9 0 0 0-7.1-1 2.9 2.9 0 0 0-.1 6.6z"/></svg></span>
+            </div>
+            <div class="wm-temp" data-wm="temp">12<span class="wm-deg">°</span></div>
+            <p class="wm-desc" data-wm="desc">多云转晴</p>
+            <div class="wm-range">
+              <span data-wm="high">H 15°</span>
+              <span data-wm="low">L 4°</span>
+            </div>
+          </aside>
+
+        </div>
+      </section>
+
+    </div>
+
+    <!-- 4.2 分页圆点 -->
+    <div id="pager-dots" role="tablist" aria-label="页面切换">
+      <button class="dot is-active" type="button" data-page="0" role="tab" aria-selected="true" aria-label="第一页"></button>
+      <button class="dot" type="button" data-page="1" role="tab" aria-selected="false" aria-label="第二页"></button>
+    </div>
+
+    <!-- 4.3 悬浮 Dock：不随页面滑动 -->
+    <nav id="dock"><!-- Dock 由 boot.js 渲染 --></nav>
+
+    <!-- 4.4 通用 App 容器：所有「假 App」「聊天页」「设置页」都在这里挂载 -->
+    <section id="app-view-container" class="layer is-closed" aria-hidden="true">
+      <header id="app-view-header">
+        <button id="app-back" class="icon-btn" type="button" aria-label="返回桌面">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M15 5 8 12l7 7"/>
+          </svg>
+        </button>
+        <div class="app-title-wrap">
+          <span id="app-view-title">应用</span>
+          <span id="app-view-sub"></span>
+        </div>
+        <div id="app-view-actions" class="app-actions"></div>
+      </header>
+      <div id="app-view-body"></div>
+    </section>
+
+  </div>
+
+  <!-- ======== 5. 全局浮层：轻提示 / 弹窗 ======== -->
+  <div id="global-modal-container"></div>
+</div>
+
+<!-- ============ 6. 脚本：顺序不能换 ============ -->
+<!-- main.js：ICONS + APP_CONFIG + 内核(桌面/路由) + 分页 + 内置小应用 -->
+<script src="js/main.js"></script>
+<!-- 以下模块在 main.js 之后注册，kernel 会在 DOMContentLoaded 时统一渲染桌面 -->
+<script src="js/identity.js"></script>   <!-- 我的人设卡：名字 / 性别 / 简介，替换各模块里写死的 (^_^) -->
+<script src="js/chat.js"></script>       <!-- 聊天 + 论坛，AI 请求走 /.netlify/functions/chat -->
+<script src="js/world.js"></script>      <!-- 世界层：世界书 / 卷宗 / 绑定，把设定拼进 messages -->
+<script src="js/settings.js"></script>
+<script src="js/worldbook.js"></script>
+<script src="js/call.js"></script>        <!-- 语音通话：状态机 + 浏览器 TTS/STT -->
+<script src="js/photos.js"></script>      <!-- 相册：iOS 式图库，图片存 IndexedDB -->
+<script src="js/diary.js"></script>       <!-- 日记：列表 / 阅读 / 编辑 + 让 TA 写 -->
+<script src="js/memo.js"></script>        <!-- 备忘录：待办 / 标签 / 归档 / 回收站 -->
+<script src="js/theater.js"></script>     <!-- 剧场：独立场景会话，收场写成角色的日记 -->
+<script src="js/bridge.js"></script>      <!-- 现实桥：iPhone 快捷指令的信号入口 -->
+<script src="js/music.js"></script>       <!-- 音乐：本地曲库 + 在线试听 -->
+<script src="js/calendar.js"></script>    <!-- 日历：我 / 每个角色各一本，AI 排一周 + 导出 .ics -->
+<script src="js/device.js"></script>      <!-- 查手机：一台只读的仿真手机，App 内容由模型现编 -->
+<script src="js/market.js"></script>      <!-- 应用市场：装 .html/.zip 小程序，沙盒 iframe 跑，落桌面 -->
+<script src="js/weather.js"></script>     <!-- 天气：和风天气取数 + 第二页小组件 + 角色能读到你的天气 -->
+<script src="js/face.js"></script>        <!-- 画像：我和每个角色的参考照片，聊天/朋友圈/相册出图时用来锁脸 -->
+
+</body>
+</html>
+
+

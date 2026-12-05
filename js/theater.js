@@ -1,0 +1,1210 @@
+/* =========================================================================
+ * js/theater.js — 剧场
+ * 自己写前情提要 → 存成一部戏 → 选一个人来演，或者让它自己往下写
+ * 剧本存 localStorage（theater.plays.v1），每一场单独存 IndexedDB
+ * （miya_theater_v1.sessions），不写进聊天记录
+ * ========================================================================= */
+(function () {
+  'use strict';
+  var Miya = window.Miya;
+  if (!Miya || !Miya.register) return;
+
+  var esc = Miya.esc || function (s) { return String(s == null ? '' : s); };
+  var CONTACT_KEY = 'chat.contacts.v5';
+  var PLAYS_KEY = 'theater.plays.v1';
+
+  /* ======================= 图标 ======================= */
+  function svg(d, w) {
+    return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="' + (w || 1.6) +
+      '" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
+  }
+  var IC = {
+    back: svg('<path d="M15 5 8 12l7 7"/>', 2),
+    more: svg('<circle cx="5.6" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="18.4" cy="12" r="1.35" fill="currentColor" stroke="none"/>'),
+    send: svg('<path d="M5 12h13M12.5 6.5 18.5 12l-6 5.5"/>', 1.9),
+    play: svg('<path d="M8.6 5.4v13.2L19 12z"/>'),
+    close: svg('<path d="M6 6l12 12M18 6 6 18"/>', 1.9),
+    restart: svg('<path d="M4.8 9.6A8 8 0 1 1 12 20a7.9 7.9 0 0 1-5.9-2.6"/><path d="M4.4 4.8v5h5"/>'),
+    flag: svg('<path d="M6.4 20V4.6"/><path d="M6.4 5.4h10.8l-1.9 3.5 1.9 3.5H6.4"/>'),
+    book: svg('<path d="M4.6 5.4A1.8 1.8 0 0 1 6.4 3.6H19v16.8H6.4a1.8 1.8 0 0 0-1.8 1.8z"/><path d="M4.6 17.4h14.4"/>'),
+    arrow: svg('<path d="M9.5 5 16 12l-6.5 7"/>'),
+    pen: svg('<path d="M4.8 19.2h3.4l9.3-9.3-3.4-3.4-9.3 9.3z"/><path d="M13.9 6.9l3.4 3.4"/>'),
+    plus: svg('<path d="M12 5.2v13.6M5.2 12h13.6"/>', 1.9),
+    trash: svg('<path d="M4.6 6.8h14.8"/><path d="M9.4 6.8V4.9a1.2 1.2 0 0 1 1.2-1.2h2.8a1.2 1.2 0 0 1 1.2 1.2v1.9"/><path d="M6.6 6.8 7.5 19a1.6 1.6 0 0 0 1.6 1.5h5.8a1.6 1.6 0 0 0 1.6-1.5l.9-12.2"/>'),
+    mask: svg('<path d="M4.2 5.6h15.6v5.2a7.8 7.8 0 0 1-7.8 7.8 7.8 7.8 0 0 1-7.8-7.8z"/><path d="M8.6 9.4h1.4M14 9.4h1.4"/>'),
+    quill: svg('<path d="M4.8 19.2c0-6 4.2-11.4 14.4-14.4-1.2 9.6-6 13.8-12 14.4"/><path d="M4.8 19.2 9 15"/>')
+  };
+
+  /* ======================= 时间 ======================= */
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function dt(t) { return new Date(t || Date.now()); }
+  function hm(t) { var d = dt(t); return pad(d.getHours()) + ':' + pad(d.getMinutes()); }
+  function dayLabel(t) {
+    var now = Date.now();
+    var d = dt(t), n = dt(now);
+    var same = d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate();
+    if (same) return '今天 ' + hm(t);
+    var y = new Date(now); y.setDate(y.getDate() - 1);
+    if (d.getFullYear() === y.getFullYear() && d.getMonth() === y.getMonth() && d.getDate() === y.getDate()) {
+      return '昨天 ' + hm(t);
+    }
+    return (d.getMonth() + 1) + '月' + d.getDate() + '日';
+  }
+
+  /* ======================= 存储：场次 ======================= */
+  var DB_NAME = 'miya_theater_v1';
+  var STORE = 'sessions';
+  var dbP = null;
+  function openDB() {
+    if (dbP) return dbP;
+    dbP = new Promise(function (res, rej) {
+      if (!window.indexedDB) { rej(new Error('浏览器不支持本地剧场')); return; }
+      var req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = function (e) {
+        var d = e.target.result;
+        if (!d.objectStoreNames.contains(STORE)) {
+          var s = d.createObjectStore(STORE, { keyPath: 'id' });
+          s.createIndex('u', 'u', { unique: false });
+        }
+      };
+      req.onsuccess = function () { res(req.result); };
+      req.onerror = function () { rej(req.error || new Error('打开剧场失败')); };
+    });
+    return dbP;
+  }
+  function allRec() {
+    return openDB().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction(STORE, 'readonly');
+        var r = t.objectStore(STORE).getAll();
+        r.onsuccess = function () { res(r.result || []); };
+        r.onerror = function () { rej(r.error); };
+      });
+    });
+  }
+  function putRec(rec) {
+    return openDB().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction(STORE, 'readwrite');
+        var req = t.objectStore(STORE).put(rec);
+        req.onsuccess = function () { res(rec); };
+        req.onerror = function () { rej(req.error); };
+      });
+    });
+  }
+  function delRec(id) {
+    return openDB().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction(STORE, 'readwrite');
+        var req = t.objectStore(STORE).delete(id);
+        req.onsuccess = function () { res(); };
+        req.onerror = function () { rej(req.error); };
+      });
+    });
+  }
+  function newId() {
+    return 'th' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  }
+
+  /* ======================= 存储：剧本 ======================= */
+  function loadPlays() {
+    var raw = Miya.store.get(PLAYS_KEY, []);
+    return Array.isArray(raw) ? raw : [];
+  }
+  function savePlays(list) {
+    S.plays = list;
+    Miya.store.set(PLAYS_KEY, list);
+  }
+  function playById(id) {
+    for (var i = 0; i < S.plays.length; i++) if (S.plays[i].id === id) return S.plays[i];
+    return null;
+  }
+
+  /* ======================= 联系人 ======================= */
+  function contacts() {
+    return (Miya.store.get(CONTACT_KEY, []) || []).map(function (c) {
+      return {
+        id: c.id,
+        name: c.name || '未命名',
+        persona: (c.persona || '') + (c.personality ? '\n' + c.personality : ''),
+        avatar: c.avatar || ''
+      };
+    });
+  }
+  function charOf(id) {
+    var all = contacts();
+    for (var i = 0; i < all.length; i++) if (all[i].id === id) return all[i];
+    return null;
+  }
+  function meName() {
+    var m = Miya.settings && Miya.settings.get ? Miya.settings.get() : null;
+    if (m && m.name) return m.name;
+    try {
+      var s = Miya.store.get('settings.v1', null) || {};
+      if (s.name) return s.name;
+    } catch (e) { /* 忽略 */ }
+    return '我';
+  }
+
+  /* ======================= 状态 ======================= */
+  var S = {
+    page: 'home',        // home | edit | brief | scene | story
+    plays: [],
+    sessions: [],
+    session: null,
+    draft: null,         // 编辑中的剧本 {id?, title, premise}
+    curPlay: null,       // brief 页看的那部
+    input: '',
+    busy: '',
+    ov: '',              // '' | 'pick' | 'menu' | 'ask' | 'pmenu'
+    pickPlay: null,
+    pickMode: 'act',
+    pmenuPlay: null,
+    ask: null
+  };
+
+  var hostEl = null;
+
+  function loadAll() {
+    return allRec().then(function (rows) {
+      S.sessions = (rows || []).sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+    });
+  }
+
+  function liveSessions() {
+    return S.sessions.filter(function (s) { return s.status === 'active'; });
+  }
+  function sessionById(id) {
+    for (var i = 0; i < S.sessions.length; i++) if (S.sessions[i].id === id) return S.sessions[i];
+    return null;
+  }
+  function liveOf(playId) {
+    for (var i = 0; i < S.sessions.length; i++) {
+      var s = S.sessions[i];
+      if (s.playId === playId && s.status === 'active') return s;
+    }
+    return null;
+  }
+
+  /* ======================= 渲染工具 ======================= */
+  function rich(text) {
+    var s = esc(String(text || ''));
+    s = s.replace(/\*([^*\n]{1,80})\*/g, '<em class="th-act">$1</em>');
+    s = s.replace(/\n/g, '<br>');
+    return s;
+  }
+  function avatarOf(name) {
+    return esc(String(name || '?').trim().slice(0, 1) || '?');
+  }
+  function turnsOf(s) {
+    return s.msgs.filter(function (m) { return m.role === 'char'; }).length;
+  }
+  function partsOf(s) {
+    return s.msgs.filter(function (m) { return m.role === 'story'; }).length;
+  }
+  function leadOf(title) {
+    return String(title || '戏').trim().slice(0, 1) || '戏';
+  }
+  function oneLine(text, n) {
+    var s = String(text || '').replace(/\s+/g, ' ').trim();
+    var max = n || 34;
+    return s.length > max ? s.slice(0, max) + '…' : s;
+  }
+
+  /* ======================= 首页 ======================= */
+  function homeHTML() {
+    var live = liveSessions();
+    var head = [
+      '<header class="th-head">',
+      '  <div class="th-head-l">',
+      '    <h1>剧场</h1>',
+      '    <p>' + (S.plays.length ? S.plays.length + ' 部戏' : '先写一个前情提要') + '</p>',
+      '  </div>',
+      '</header>'
+    ].join('');
+
+    var liveHTML = '';
+    if (live.length) {
+      liveHTML = [
+        '<div class="th-sec">正在演</div>',
+        live.slice(0, 4).map(function (s) {
+          var isStory = s.mode === 'story';
+          return [
+            '<button class="th-live" type="button" data-continue="' + esc(s.id) + '">',
+            '  <span class="th-live-bar"></span>',
+            '  <span class="th-live-main">',
+            '    <span class="th-live-top">',
+            '      <b>《' + esc(s.title || '无题') + '》</b>',
+            '      <i>' + (isStory ? '写到第 ' + (partsOf(s) + 1) + ' 段' : '第 ' + (turnsOf(s) + 1) + ' 轮') + '</i>',
+            '    </span>',
+            '    <span class="th-live-sub">' + esc(s.charName) + ' · ' + esc(dayLabel(s.updatedAt)) + '</span>',
+            '  </span>',
+            '  <span class="th-live-go">' + IC.arrow + '</span>',
+            '</button>'
+          ].join('');
+        }).join('')
+      ].join('');
+    }
+
+    var listHTML;
+    if (!S.plays.length) {
+      listHTML = [
+        '<div class="th-empty">',
+        '  <p>还没有戏</p>',
+        '  <span>写一段前情提要，交代谁在哪、发生了什么</span>',
+        '</div>'
+      ].join('');
+    } else {
+      listHTML = [
+        '<div class="th-sec">我的戏</div>',
+        '<div class="th-plays">',
+        S.plays.map(function (p) {
+          var last = liveOf(p.id);
+          var meta = last
+            ? '和 ' + last.charName + ' · ' + (last.mode === 'story' ? '写到第 ' + (partsOf(last) + 1) + ' 段' : '第 ' + (turnsOf(last) + 1) + ' 轮')
+            : '还没开演';
+          return [
+            '<div class="th-item">',
+            '  <button class="th-play" type="button" data-brief="' + esc(p.id) + '">',
+            '    <span class="th-cover"><span>' + esc(leadOf(p.title)) + '</span></span>',
+            '    <span class="th-play-main">',
+            '      <b>' + esc(p.title) + '</b>',
+            '      <em>' + esc(oneLine(p.premise, 40)) + '</em>',
+            '      <span class="th-tags"><i>' + esc(meta) + '</i></span>',
+            '    </span>',
+            '  </button>',
+            '  <button class="th-item-more" type="button" data-pmenu="' + esc(p.id) + '" aria-label="更多">' + IC.more + '</button>',
+            '</div>'
+          ].join('');
+        }).join(''),
+        '</div>'
+      ].join('');
+    }
+
+    return [
+      '<div class="th-app">',
+      head,
+      '<div class="th-scroll">',
+      liveHTML,
+      listHTML,
+      '<div class="th-new-wrap"><button class="th-new" type="button" data-newplay><span class="th-new-ic">' + IC.plus + '</span>写一个前情提要</button></div>',
+      '<div class="th-foot">每一场单独存，不会写进聊天记录。</div>',
+      '</div>',
+      S.ov ? overlayHTML() : '',
+      '</div>'
+    ].join('');
+  }
+
+  /* ======================= 写前情提要 ======================= */
+  function editHTML() {
+    var d = S.draft || {};
+    return [
+      '<div class="th-app th-form">',
+      '  <header class="th-top">',
+      '    <button class="th-top-btn" type="button" data-edit-cancel aria-label="返回">' + IC.back + '</button>',
+      '    <div class="th-top-mid"><b>' + (d.id ? '改前情提要' : '新的戏') + '</b></div>',
+      '    <button class="th-top-save" type="button" data-edit-save>保存</button>',
+      '  </header>',
+      '  <div class="th-fscroll">',
+      '    <input class="th-in-title" type="text" data-f="title" maxlength="24" placeholder="标题（不填就用第一句）" value="' + esc(d.title || '') + '">',
+      '    <textarea class="th-in-body" data-f="premise" placeholder="写清楚：谁在哪里、发生了什么、现在停在哪一步。&#10;&#10;比如：她是我大学同学，毕业后五年没见。今天下午在旧书店撞上了，两个人都愣了一下，她手里还抱着那本我们当年一起买的书。&#10;&#10;后面想怎么走，可以不写——剩下的交给它。">' + esc(d.premise || '') + '</textarea>',
+      '    <p class="th-tip">保存之后：可以选一个人来演，也可以让它自己往下写。</p>',
+      '  </div>',
+      '</div>'
+    ].join('');
+  }
+
+  /* ======================= 一部戏 ======================= */
+  function briefHTML() {
+    var p = S.curPlay;
+    if (!p) { S.page = 'home'; return homeHTML(); }
+    var live = liveOf(p.id);
+    var acts = p.premise ? (p.premise.length / 300).toFixed(0) : 1;
+    return [
+      '<div class="th-app th-brief">',
+      '  <header class="th-top">',
+      '    <button class="th-top-btn" type="button" data-brief-back aria-label="返回">' + IC.back + '</button>',
+      '    <div class="th-top-mid"><b>《' + esc(p.title) + '》</b><em>' + esc(p.premise.replace(/\s/g, '').length) + ' 字前情</em></div>',
+      '    <button class="th-top-btn" type="button" data-pmenu="' + esc(p.id) + '" aria-label="更多">' + IC.more + '</button>',
+      '  </header>',
+      '  <div class="th-bscroll">',
+      '    <div class="th-bsec">前情提要</div>',
+      '    <div class="th-bbrief">' + rich(p.premise) + '</div>',
+      live
+        ? '    <div class="th-bnote">有一场还没收：' + esc(live.charName) + ' · ' +
+          (live.mode === 'story' ? '写到第 ' + (partsOf(live) + 1) + ' 段' : '第 ' + (turnsOf(live) + 1) + ' 轮') + '</div>'
+        : '',
+      '  </div>',
+      '  <div class="th-acts">',
+      live
+        ? '    <button class="th-act-btn is-main" type="button" data-continue="' + esc(live.id) + '">继续' + (live.mode === 'story' ? '往下写' : '演这场') + '</button>'
+        : [
+          '    <button class="th-act-btn" type="button" data-go="act"><span class="th-act-ic">' + IC.mask + '</span>选人来演</button>',
+          '    <button class="th-act-btn is-main" type="button" data-go="story"><span class="th-act-ic">' + IC.quill + '</span>往下写</button>'
+        ].join(''),
+      '  </div>',
+      S.ov ? overlayHTML() : '',
+      '</div>'
+    ].join('');
+  }
+
+  /* ======================= 选角色层 ======================= */
+  function overlayHTML() {
+    if (S.ov === 'pick') {
+      var p = S.pickPlay || { title: '这场戏' };
+      var isStory = S.pickMode === 'story';
+      var cs = contacts();
+      var rows = cs.length
+        ? cs.map(function (c) {
+          return [
+            '<button class="th-pick-row" type="button" data-cast="' + esc(c.id) + '">',
+            '  <span class="th-pick-face">' + avatarOf(c.name) + '</span>',
+            '  <span class="th-pick-txt">',
+            '    <b>' + esc(c.name) + '</b>',
+            '    <em>' + (c.persona ? (isStory ? '按 TA 的性子往下写' : '有人设，可以直接入戏') : (isStory ? '没写人设，也能写' : '还没写人设，也能演')) + '</em>',
+            '  </span>',
+            '</button>'
+          ].join('');
+        }).join('')
+        : '<p class="th-pick-empty">还没有联系人。先在聊天里建一个人，再回来。</p>';
+
+      return [
+        '<div class="th-dim" data-close-ov></div>',
+        '<div class="th-sheet">',
+        '  <div class="th-grab"></div>',
+        '  <div class="th-sheet-head">',
+        '    <b>' + (isStory ? '谁来往下写《' + esc(p.title) + '》' : '谁演《' + esc(p.title) + '》') + '</b>',
+        '    <em>' + (isStory ? '选一个人，按 TA 的性格把剧情往前推' : '选一个人，TA 会带着自己的人设入戏') + '</em>',
+        '  </div>',
+        '  <div class="th-pick-list">' + rows + '</div>',
+        '  <button class="th-sheet-cancel" type="button" data-close-ov>取消</button>',
+        '</div>'
+      ].join('');
+    }
+
+    if (S.ov === 'pmenu') {
+      var pp = S.pmenuPlay || {};
+      return [
+        '<div class="th-dim" data-close-ov></div>',
+        '<div class="th-sheet">',
+        '  <div class="th-grab"></div>',
+        '  <button class="th-row" type="button" data-pact="edit"><span class="th-row-ic">' + IC.pen + '</span><span class="th-row-tt">改前情提要<em>已经开演的场次不受影响</em></span></button>',
+        '  <button class="th-row is-danger" type="button" data-pact="del"><span class="th-row-ic">' + IC.trash + '</span><span class="th-row-tt">删掉这部戏<em>连它的场次一起删</em></span></button>',
+        '  <button class="th-sheet-cancel" type="button" data-close-ov>取消</button>',
+        '</div>'
+      ].join('');
+    }
+
+    if (S.ov === 'menu') {
+      var s = S.session;
+      var story = s && s.mode === 'story';
+      return [
+        '<div class="th-dim" data-close-ov></div>',
+        '<div class="th-sheet">',
+        '  <div class="th-grab"></div>',
+        '  <button class="th-row" type="button" data-act="end"><span class="th-row-ic">' + IC.flag + '</span><span class="th-row-tt">' + (story ? '收场并写日记' : '结束这场') + '<em>' + (story ? '把写完的剧情收进 TA 的日记' : '收成一段回忆，写进 TA 的日记') + '</em></span></button>',
+        '  <button class="th-row" type="button" data-act="restart"><span class="th-row-ic">' + IC.restart + '</span><span class="th-row-tt">重新开始<em>保留已写的日记，这场从头来</em></span></button>',
+        '  <button class="th-row" type="button" data-act="leave"><span class="th-row-ic">' + IC.book + '</span><span class="th-row-tt">先放着<em>回到剧场，下次接着' + (story ? '写' : '演') + '</em></span></button>',
+        '  <button class="th-sheet-cancel" type="button" data-close-ov>取消</button>',
+        '</div>'
+      ].join('');
+    }
+
+    if (S.ov === 'ask') {
+      var a = S.ask || {};
+      return [
+        '<div class="th-dim"></div>',
+        '<div class="th-ask">',
+        '  <p>' + esc(a.text || '') + '</p>',
+        '  <div class="th-ask-btns">',
+        '    <button type="button" data-ask-no>再说</button>',
+        '    <button type="button" class="is-danger" data-ask-yes>' + esc(a.ok || '确定') + '</button>',
+        '  </div>',
+        '</div>'
+      ].join('');
+    }
+
+    return '';
+  }
+
+  /* ======================= 演：场景 ======================= */
+  function sceneHTML() {
+    var s = S.session;
+    var turns = turnsOf(s);
+
+    var msgs = s.msgs.map(function (m) {
+      if (m.role === 'system') {
+        return '<div class="th-open">' + rich(m.text) + '</div>';
+      }
+      if (m.role === 'me') {
+        return [
+          '<div class="th-line is-me">',
+          '  <div class="th-bub">' + rich(m.text) + '</div>',
+          '</div>'
+        ].join('');
+      }
+      return [
+        '<div class="th-line is-char">',
+        '  <span class="th-face">' + avatarOf(s.charName) + '</span>',
+        '  <div class="th-bub">' + rich(m.text) + '</div>',
+        '</div>'
+      ].join('');
+    }).join('');
+
+    var busy = S.busy
+      ? '<div class="th-line is-char"><span class="th-face">' + avatarOf(s.charName) + '</span><div class="th-bub is-typing"><i></i><i></i><i></i></div></div>'
+      : '';
+
+    return [
+      '<div class="th-app th-scene">',
+      '  <header class="th-top">',
+      '    <button class="th-top-btn" type="button" data-back aria-label="返回">' + IC.back + '</button>',
+      '    <div class="th-top-mid">',
+      '      <b>《' + esc(s.title) + '》</b>',
+      '      <em>' + esc(s.charName) + ' · 第 ' + (turns + 1) + ' 轮</em>',
+      '    </div>',
+      '    <button class="th-top-btn" type="button" data-menu aria-label="更多">' + IC.more + '</button>',
+      '  </header>',
+      '  <div class="th-stage" data-stage>',
+      msgs,
+      busy,
+      '  </div>',
+      '  <div class="th-bar">',
+      '    <textarea class="th-input" data-input rows="1" placeholder="写下你这一步做什么…">' + esc(S.input) + '</textarea>',
+      '    <button class="th-send" type="button" data-send' + (S.input.trim() && !S.busy ? '' : ' disabled') + '>' + IC.send + '</button>',
+      '  </div>',
+      S.ov ? overlayHTML() : '',
+      '</div>'
+    ].join('');
+  }
+
+  /* ======================= 写：剧情 ======================= */
+  function storyHTML() {
+    var s = S.session;
+    var parts = s.msgs.filter(function (m) { return m.role === 'story'; });
+    var body = parts.map(function (m) {
+      return '<p class="th-story-p">' + rich(m.text) + '</p>';
+    }).join('');
+
+    var busy = S.busy
+      ? '<p class="th-story-busy"><i></i><i></i><i></i></p>'
+      : '';
+
+    return [
+      '<div class="th-app th-story">',
+      '  <header class="th-top">',
+      '    <button class="th-top-btn" type="button" data-back aria-label="返回">' + IC.back + '</button>',
+      '    <div class="th-top-mid">',
+      '      <b>《' + esc(s.title) + '》</b>',
+      '      <em>' + esc(s.charName) + ' · 已写 ' + (parts.length + (S.busy ? 1 : 0)) + ' 段</em>',
+      '    </div>',
+      '    <button class="th-top-btn" type="button" data-menu aria-label="更多">' + IC.more + '</button>',
+      '  </header>',
+      '  <div class="th-astage" data-stage>',
+      '    <div class="th-bsec">前情提要</div>',
+      '    <div class="th-abrief">' + rich(s.premise) + '</div>',
+      body,
+      busy,
+      '  </div>',
+      '  <div class="th-wbar">',
+      '    <button class="th-write" type="button" data-next' + (S.busy ? ' disabled' : '') + '>' + (parts.length ? '接着往下写' : '往下写') + '</button>',
+      '  </div>',
+      S.ov ? overlayHTML() : '',
+      '</div>'
+    ].join('');
+  }
+
+  function paint() {
+    if (!hostEl) return;
+    /* 首页走外壳那条返回栏（和日记 / 备忘录一致），其余页面自己撑满 */
+    hostEl.classList.toggle('is-full', S.page !== 'home');
+    var html;
+    if (S.page === 'scene') html = sceneHTML();
+    else if (S.page === 'story') html = storyHTML();
+    else if (S.page === 'edit') html = editHTML();
+    else if (S.page === 'brief') html = briefHTML();
+    else html = homeHTML();
+    hostEl.innerHTML = html;
+    bind();
+    syncShell();
+
+    if (S.page === 'scene' || S.page === 'story') {
+      var stage = hostEl.querySelector('[data-stage]');
+      if (stage) stage.scrollTop = stage.scrollHeight;
+    }
+    if (S.page === 'scene') {
+      var ta = hostEl.querySelector('[data-input]');
+      if (ta && !S.busy) {
+        var n = ta.value.length;
+        try { ta.setSelectionRange(n, n); } catch (e) { /* 忽略 */ }
+      }
+    }
+  }
+
+  /* ======================= 模型 ======================= */
+  function errText(r) {
+    var e = (r && r.error) || '';
+    if (e === 'not_configured') return '还没配对话接口，先去设置里填';
+    if (e === 'timeout' || e === 'http_504') return '想太久了，再来一次';
+    if (e === 'upstream_unreachable' || e === 'offline') return '连不上接口，检查一下网络';
+    if (r && r.message) return String(r.message).slice(0, 48);
+    return '没接上，再试一次';
+  }
+
+  function askOnce(messages, opts) {
+    if (typeof Miya.askAI !== 'function') {
+      return Promise.reject(new Error('NO_CHAT'));
+    }
+    return Miya.askAI(messages, opts || {}).then(function (r) {
+      if (!r || r.error) throw new Error(errText(r));
+      var t = String(r.reply || '').trim();
+      if (!t) throw new Error('模型没说话');
+      return t;
+    });
+  }
+
+  function personaOf(s) {
+    var c = charOf(s.charId);
+    return c && c.persona ? c.persona : '';
+  }
+
+  /* 扮演：每一轮接着演 */
+  function sceneSystem(s) {
+    var bits = [];
+    bits.push('你在扮演「' + s.charName + '」，和「' + s.userName + '」一起演一场戏。这不是聊天，是演。');
+    var ps = personaOf(s);
+    if (ps) bits.push('【人设】\n' + ps);
+    bits.push('【前情提要】\n' + s.premise);
+    bits.push([
+      '【输出契约】',
+      '每次 150~400 字。',
+      '用 *星号* 包住动作、神态、环境，例如：*她把伞收起来靠在门边*。',
+      '人物对话直接写，不加额外标记。',
+      '只写这一轮发生的事：不要总结，不要替对方说话、替对方做决定，不要问「你想怎么做」。'
+    ].join('\n'));
+    return bits.join('\n\n');
+  }
+
+  function sceneMessages(s) {
+    var out = [{ role: 'system', content: sceneSystem(s) }];
+    var real = s.msgs.filter(function (m) { return m.role !== 'system'; });
+    real.slice(-20).forEach(function (m) {
+      out.push({ role: m.role === 'char' ? 'assistant' : 'user', content: m.text });
+    });
+    if (out[out.length - 1].role === 'assistant') {
+      out.push({ role: 'user', content: '（继续演，接着往下走。）' });
+    }
+    return out;
+  }
+
+  function askScene(s) {
+    return askOnce(sceneMessages(s), { temperature: 0.85, maxTokens: 900 });
+  }
+
+  /* 写：第三人称往前推剧情 */
+  function storySystem(s) {
+    var bits = [];
+    bits.push('你在写一部戏的后续。戏里的主角是「' + s.charName + '」，读的人是「' + s.userName + '」。');
+    var ps = personaOf(s);
+    if (ps) bits.push('【' + s.charName + ' 的人设】\n' + ps);
+    bits.push('【前情提要】\n' + s.premise);
+    bits.push([
+      '【输出契约】',
+      '接着往下写一段，300~500 字。',
+      '用第三人称叙述，写清楚发生了什么、' + s.charName + ' 做了什么、说了什么、场面怎么变化。',
+      '对话直接写；*星号* 里放动作、神态和环境。',
+      '不要总结全文，不要写「未完待续」，不要解释你在做什么，也不要跳出故事跟读者说话。'
+    ].join('\n'));
+    return bits.join('\n\n');
+  }
+
+  function storyMessages(s) {
+    var out = [{ role: 'system', content: storySystem(s) }];
+    var parts = s.msgs.filter(function (m) { return m.role === 'story'; });
+    if (parts.length) {
+      var tail = parts.slice(-2).map(function (m) { return m.text; }).join('\n\n');
+      out.push({ role: 'user', content: '已经写出来的部分（接着这里往下写，不要重复）：\n\n' + tail + '\n\n接着往下写。' });
+    } else {
+      out.push({ role: 'user', content: '从前情提要停下的地方开始，往下写第一段。' });
+    }
+    return out;
+  }
+
+  function askStory(s) {
+    return askOnce(storyMessages(s), { temperature: 0.92, maxTokens: 1000 });
+  }
+
+  /* ======================= 开场 ======================= */
+  function startSession(playId, charId, mode) {
+    var p = playById(playId);
+    var c = charOf(charId);
+    if (!p || !c) { Miya.toast('找不到这部戏或这个人'); return; }
+
+    /* 同一部戏、同一个角色已经有一场没演完：直接接着，别开第二场 */
+    for (var i = 0; i < S.sessions.length; i++) {
+      var x = S.sessions[i];
+      if (x.playId === p.id && x.charId === c.id && x.status === 'active' && x.mode === mode) {
+        resume(x.id);
+        return;
+      }
+    }
+
+    var now = Date.now();
+    var s = {
+      id: newId(),
+      playId: p.id,
+      title: p.title,
+      premise: p.premise,
+      charId: c.id,
+      charName: c.name,
+      userName: meName(),
+      mode: mode || 'act',
+      status: 'active',
+      msgs: [],
+      summary: '',
+      startedAt: now,
+      updatedAt: now,
+      endedAt: 0
+    };
+
+    S.session = s;
+    S.ov = '';
+    S.input = '';
+    S.busy = '';
+
+    if (s.mode === 'story') {
+      S.page = 'story';
+      paint();
+      putRec(s).then(function () {
+        S.sessions.unshift(s);
+        nextPart(s);
+      }).catch(function () {
+        S.sessions.unshift(s);
+        nextPart(s);
+      });
+      return;
+    }
+
+    s.msgs = [{ role: 'system', text: p.premise, ts: now }];
+    S.page = 'scene';
+    paint();
+
+    putRec(s).then(function () {
+      S.sessions.unshift(s);
+      runTurn(s);
+    }).catch(function () {
+      S.sessions.unshift(s);
+      Miya.toast('存档失败，这场可能留不住');
+      runTurn(s);
+    });
+  }
+
+  /* ======================= 一轮对话 ======================= */
+  function runTurn(s) {
+    S.busy = '正在入戏…';
+    paint();
+
+    askScene(s).then(function (text) {
+      s.msgs.push({ role: 'char', text: text, ts: Date.now() });
+      s.updatedAt = Date.now();
+      S.busy = '';
+      paint();
+      return putRec(s);
+    }).catch(function (err) {
+      S.busy = '';
+      paint();
+      if (err && err.message === 'NO_CHAT') { Miya.toast('聊天模块没加载，剧场用不了'); return; }
+      Miya.toast(err && err.message ? err.message : '没接上，再试一次');
+    });
+  }
+
+  function sendAction() {
+    var s = S.session;
+    if (!s || S.busy) return;
+    var t = String(S.input || '').trim();
+    if (!t) { Miya.toast('先写下你要做什么'); return; }
+
+    s.msgs.push({ role: 'me', text: t, ts: Date.now() });
+    s.updatedAt = Date.now();
+    S.input = '';
+    S.busy = s.charName + ' 正在想…';
+    paint();
+
+    putRec(s).then(function () {
+      return askScene(s);
+    }).then(function (text) {
+      s.msgs.push({ role: 'char', text: text, ts: Date.now() });
+      s.updatedAt = Date.now();
+      S.busy = '';
+      paint();
+      return putRec(s);
+    }).catch(function (err) {
+      /* 没接上就把这一句退回去，别留半场 */
+      var last = s.msgs[s.msgs.length - 1];
+      if (last && last.role === 'me') s.msgs.pop();
+      S.input = t;
+      S.busy = '';
+      paint();
+      Miya.toast(err && err.message ? err.message : '没接上，再试一次');
+    });
+  }
+
+  /* ======================= 写下一段 ======================= */
+  function nextPart(s) {
+    s = s || S.session;
+    if (!s || S.busy) return;
+    S.busy = '正在往下写…';
+    paint();
+
+    askStory(s).then(function (text) {
+      s.msgs.push({ role: 'story', text: text, ts: Date.now() });
+      s.updatedAt = Date.now();
+      S.busy = '';
+      paint();
+      return putRec(s);
+    }).catch(function (err) {
+      S.busy = '';
+      paint();
+      if (err && err.message === 'NO_CHAT') { Miya.toast('聊天模块没加载，剧场用不了'); return; }
+      Miya.toast(err && err.message ? err.message : '没写出来，再试一次');
+    });
+  }
+
+  /* ======================= 结束 ======================= */
+  function ask(text, okText, onOk) {
+    S.ask = { text: text, ok: okText, onOk: onOk };
+    S.ov = 'ask';
+    paint();
+  }
+
+  function endScene() {
+    var s = S.session;
+    if (!s || S.busy) return;
+
+    if (s.mode === 'story') {
+      var parts = s.msgs.filter(function (m) { return m.role === 'story'; });
+      if (!parts.length) { Miya.toast('还没写，先点一下往下写'); return; }
+      S.ov = '';
+      s.status = 'ended';
+      s.summary = parts.map(function (m) { return m.text; }).join('\n\n');
+      s.endedAt = Date.now();
+      s.updatedAt = Date.now();
+      putRec(s).then(function () { return writeDiary(s, s.summary); }).then(function (written) {
+        S.page = 'home';
+        S.session = null;
+        return loadAll().then(function () {
+          paint();
+          Miya.toast(written ? '收好了，写进 ' + written + ' 的日记里了' : '这场收好了');
+        });
+      }).catch(function () {
+        Miya.toast('收场没成功，再试一次');
+      });
+      return;
+    }
+
+    var body = s.msgs.filter(function (m) { return m.role !== 'system'; });
+    if (!body.length) { Miya.toast('还没演，先写一句吧'); return; }
+
+    S.ov = '';
+    S.busy = '正在收场…';
+    paint();
+
+    var transcript = body.map(function (m) {
+      return (m.role === 'me' ? s.userName : s.charName) + '：' + m.text;
+    }).join('\n');
+
+    var ps = personaOf(s);
+    var msgs = [
+      {
+        role: 'system',
+        content: '你在扮演「' + s.charName + '」。' + (ps ? '你的人设：' + ps + '\n' : '') +
+          '刚才你和「' + s.userName + '」演完了一场叫《' + s.title + '》的戏。\n' +
+          '把这一场收成一段回忆，150 字以内，第一人称，只写你记住的那几个瞬间。\n只输出正文，不要标题，不要引号。'
+      },
+      { role: 'user', content: '这是刚才那一场：\n\n' + transcript + '\n\n现在写这段回忆。' }
+    ];
+
+    askOnce(msgs, { temperature: 0.35, maxTokens: 600 }).then(function (text) {
+      s.summary = text;
+      s.status = 'ended';
+      s.endedAt = Date.now();
+      s.updatedAt = Date.now();
+      return putRec(s).then(function () { return writeDiary(s, text); });
+    }).then(function (written) {
+      S.busy = '';
+      S.page = 'home';
+      S.session = null;
+      return loadAll().then(function () {
+        paint();
+        Miya.toast(written ? '收好了，写进 ' + written + ' 的日记里了' : '这场收好了');
+      });
+    }).catch(function (err) {
+      S.busy = '';
+      paint();
+      Miya.toast(err && err.message ? err.message : '收场没成功，再试一次');
+    });
+  }
+
+  /* 写成角色名下的一篇日记；日记模块不在就只留在这场里 */
+  function writeDiary(s, text) {
+    if (!Miya.Diary || typeof Miya.Diary.add !== 'function') return Promise.resolve(false);
+    return Miya.Diary.add({
+      title: '《' + s.title + '》',
+      body: text,
+      charId: s.charId,
+      charName: s.charName,
+      tags: ['剧场'],
+      kind: 'theater'
+    }).then(function () { return s.charName; }).catch(function () { return false; });
+  }
+
+  /* ======================= 交互 ======================= */
+  function openPick(playId, mode) {
+    S.pickPlay = playById(playId);
+    S.pickMode = mode || 'act';
+    S.ov = 'pick';
+    paint();
+  }
+
+  function resume(id) {
+    var s = sessionById(id);
+    if (!s) { Miya.toast('这场找不到了'); return; }
+    S.session = s;
+    S.page = s.mode === 'story' ? 'story' : 'scene';
+    S.input = '';
+    S.ov = '';
+    S.busy = '';
+    paint();
+    if (s.mode === 'story') {
+      if (!partsOf(s)) nextPart(s);
+      return;
+    }
+    var hasLine = s.msgs.some(function (m) { return m.role !== 'system'; });
+    if (!hasLine) runTurn(s);
+  }
+
+  function restart() {
+    var s = S.session;
+    if (!s) return;
+    var now = Date.now();
+    S.ov = '';
+    s.status = 'active';
+    s.summary = '';
+    s.endedAt = 0;
+    s.updatedAt = now;
+    S.input = '';
+    if (s.mode === 'story') {
+      s.msgs = [];
+      S.page = 'story';
+      paint();
+      putRec(s).then(function () { nextPart(s); });
+      return;
+    }
+    s.msgs = [{ role: 'system', text: s.premise, ts: now }];
+    S.page = 'scene';
+    paint();
+    putRec(s).then(function () { runTurn(s); });
+  }
+
+  function savePlay() {
+    var d = S.draft || {};
+    var premise = String(d.premise || '').trim();
+    if (!premise) { Miya.toast('先写点前情提要'); return; }
+    var title = String(d.title || '').trim();
+    if (!title) {
+      title = premise.replace(/\s+/g, '').slice(0, 10);
+      if (premise.replace(/\s+/g, '').length > 10) title += '…';
+    }
+    var list = S.plays.slice();
+    var now = Date.now();
+    if (d.id) {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === d.id) {
+          list[i] = Object.assign({}, list[i], { title: title, premise: premise, updatedAt: now });
+          break;
+        }
+      }
+    } else {
+      list.unshift({ id: newId(), title: title, premise: premise, createdAt: now, updatedAt: now });
+    }
+    savePlays(list);
+    S.draft = null;
+    S.page = 'home';
+    paint();
+    Miya.toast('存好了');
+  }
+
+  function deletePlay(id) {
+    var list = S.plays.filter(function (p) { return p.id !== id; });
+    savePlays(list);
+    var gone = S.sessions.filter(function (s) { return s.playId === id; });
+    Promise.all(gone.map(function (s) { return delRec(s.id).catch(function () {}); })).then(function () {
+      return loadAll();
+    }).then(function () {
+      S.page = 'home';
+      S.curPlay = null;
+      paint();
+      Miya.toast('删掉了');
+    });
+  }
+
+  function bind() {
+    var root = hostEl;
+    if (!root) return;
+
+    /* 回桌面 */
+    var quit = root.querySelector('[data-quit]');
+    if (quit) quit.addEventListener('click', function () { Miya.closeApp(); });
+
+    /* 打开一部戏 */
+    Miya.$$('[data-brief]', root).forEach(function (b) {
+      b.addEventListener('click', function () {
+        S.curPlay = playById(b.dataset.brief);
+        S.page = 'brief';
+        paint();
+      });
+    });
+
+    /* 剧本更多菜单 */
+    Miya.$$('[data-pmenu]', root).forEach(function (b) {
+      b.addEventListener('click', function (e) {
+        e.stopPropagation();
+        S.pmenuPlay = playById(b.dataset.pmenu);
+        S.ov = 'pmenu';
+        paint();
+      });
+    });
+
+    /* 新建 */
+    var nw = root.querySelector('[data-newplay]');
+    if (nw) nw.addEventListener('click', function () {
+      S.draft = { title: '', premise: '' };
+      S.page = 'edit';
+      S.ov = '';
+      paint();
+    });
+
+    /* 编辑页 */
+    var ec = root.querySelector('[data-edit-cancel]');
+    if (ec) ec.addEventListener('click', function () {
+      S.draft = null;
+      S.page = S.curPlay ? 'brief' : 'home';
+      paint();
+    });
+    var es = root.querySelector('[data-edit-save]');
+    if (es) es.addEventListener('click', savePlay);
+
+    var taPremise = root.querySelector('[data-f="premise"]');
+    if (taPremise) {
+      taPremise.addEventListener('input', function () {
+        S.draft = S.draft || {};
+        S.draft.premise = taPremise.value;
+      });
+      taPremise.style.height = 'auto';
+      taPremise.style.height = Math.max(220, taPremise.scrollHeight) + 'px';
+      taPremise.addEventListener('input', function () {
+        taPremise.style.height = 'auto';
+        taPremise.style.height = Math.max(220, taPremise.scrollHeight) + 'px';
+      });
+    }
+    var inTitle = root.querySelector('[data-f="title"]');
+    if (inTitle) inTitle.addEventListener('input', function () {
+      S.draft = S.draft || {};
+      S.draft.title = inTitle.value;
+    });
+
+    /* 详情页返回 */
+    var bb = root.querySelector('[data-brief-back]');
+    if (bb) bb.addEventListener('click', function () {
+      S.page = 'home';
+      S.curPlay = null;
+      paint();
+    });
+
+    /* 详情页两个动作 */
+    Miya.$$('[data-go]', root).forEach(function (b) {
+      b.addEventListener('click', function () {
+        if (!S.curPlay) return;
+        openPick(S.curPlay.id, b.dataset.go);
+      });
+    });
+
+    /* 继续一场 */
+    Miya.$$('[data-continue]', root).forEach(function (b) {
+      b.addEventListener('click', function () { resume(b.dataset.continue); });
+    });
+
+    /* 选角色 → 开场 */
+    Miya.$$('[data-cast]', root).forEach(function (b) {
+      b.addEventListener('click', function () {
+        if (!S.pickPlay) return;
+        startSession(S.pickPlay.id, b.dataset.cast, S.pickMode);
+      });
+    });
+
+    /* 剧本菜单动作 */
+    Miya.$$('[data-pact]', root).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var a = b.dataset.pact;
+        var p = S.pmenuPlay;
+        if (!p) return;
+        if (a === 'edit') {
+          S.draft = { id: p.id, title: p.title, premise: p.premise };
+          S.ov = '';
+          S.page = 'edit';
+          paint();
+          return;
+        }
+        if (a === 'del') {
+          S.ov = '';
+          ask('删掉《' + p.title + '》？连着它的场次一起删，删了就找不回来了。', '删掉', function () { deletePlay(p.id); });
+        }
+      });
+    });
+
+    /* 关层 */
+    Miya.$$('[data-close-ov]', root).forEach(function (b) {
+      b.addEventListener('click', function () { S.ov = ''; S.ask = null; paint(); });
+    });
+
+    /* 顶栏返回 */
+    var back = root.querySelector('[data-back]');
+    if (back) back.addEventListener('click', function () {
+      var s = S.session;
+      S.page = 'home';
+      if (s) {
+        S.curPlay = playById(s.playId) || S.curPlay;
+      }
+      S.session = null;
+      S.ov = '';
+      loadAll().then(paint);
+    });
+
+    var menu = root.querySelector('[data-menu]');
+    if (menu) menu.addEventListener('click', function () { S.ov = 'menu'; paint(); });
+
+    /* 写下一段 */
+    var next = root.querySelector('[data-next]');
+    if (next) next.addEventListener('click', function () { nextPart(); });
+
+    /* 菜单动作 */
+    Miya.$$('[data-act]', root).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var a = b.dataset.act;
+        var s = S.session;
+        if (a === 'end') {
+          S.ov = '';
+          if (!s) return;
+          if (s.mode === 'story') {
+            ask('收场？写完的剧情会收进 ' + s.charName + ' 的日记里。', '收场', endScene);
+          } else {
+            ask('结束这一场，会写一篇日记留在 ' + s.charName + ' 名下。', '结束', endScene);
+          }
+        }
+        if (a === 'restart') {
+          S.ov = '';
+          ask('重新开始？这一场已经写好的内容会清掉，已经写进日记的不动。', '重来', restart);
+        }
+        if (a === 'leave') {
+          S.page = 'home';
+          S.session = null;
+          S.ov = '';
+          loadAll().then(paint);
+        }
+      });
+    });
+
+    /* 确认层 */
+    var yes = root.querySelector('[data-ask-yes]');
+    if (yes) yes.addEventListener('click', function () {
+      var fn = S.ask && S.ask.onOk;
+      S.ov = '';
+      S.ask = null;
+      paint();
+      if (fn) fn();
+    });
+    var no = root.querySelector('[data-ask-no]');
+    if (no) no.addEventListener('click', function () { S.ov = ''; S.ask = null; paint(); });
+
+    /* 输入 */
+    var ta = root.querySelector('[data-input]');
+    var sendBtn = root.querySelector('[data-send]');
+    if (ta) {
+      ta.addEventListener('input', function () {
+        S.input = ta.value;
+        ta.style.height = 'auto';
+        ta.style.height = Math.min(120, ta.scrollHeight) + 'px';
+        if (sendBtn) sendBtn.disabled = !S.input.trim() || !!S.busy;
+      });
+      ta.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          sendAction();
+        }
+      });
+      ta.style.height = 'auto';
+      ta.style.height = Math.min(120, Math.max(24, ta.scrollHeight)) + 'px';
+    }
+    if (sendBtn) sendBtn.addEventListener('click', sendAction);
+  }
+
+  /* ======================= 外壳 ======================= */
+  function syncShell() {
+    var shell = document.getElementById('app-view-container');
+    if (!shell) return;
+    /* 三个全屏 App 共用一套外壳：谁的页面自己标了 is-full，外壳才铺满。
+       这里统一查三种页面，是为了让三个模块不管谁最后跑，结论都一样。 */
+    var app = shell.querySelector('.dy-app, .mm-app, .th-app');
+    var host = app ? app.parentElement : null;
+    var full = !!host && host.classList.contains('is-full');
+    shell.classList.toggle('is-full', full);
+    shell.classList.toggle('is-theater', !!shell.querySelector('.th-app'));
+  }
+
+  var watched = false;
+  function watchShell() {
+    if (watched) return;
+    var body = document.getElementById('app-view-body');
+    if (!body || !window.MutationObserver) return;
+    watched = true;
+    new MutationObserver(syncShell).observe(body, { childList: true });
+    window.addEventListener('hashchange', function () { setTimeout(syncShell, 60); });
+  }
+
+  /* ======================= 注册 ======================= */
+  Miya.register({
+    id: 'theater',
+    name: '剧场',
+    icon: 'theater',
+    subtitle: '写一段前情，找人演',
+    render: function (host) {
+      hostEl = host;
+      host.classList.add('th-host');
+      S.plays = loadPlays();
+      S.page = 'home';
+      S.session = null;
+      S.curPlay = null;
+      S.draft = null;
+      S.ov = '';
+      S.busy = '';
+      S.input = '';
+      paint();
+
+      loadAll().then(function () {
+        paint();
+      }).catch(function (err) {
+        host.innerHTML = '<div class="th-app"><div class="th-empty"><p>剧场没打开</p><span>' +
+          esc(err && err.message ? err.message : '未知错误') + '</span></div></div>';
+      });
+
+      watchShell();
+      syncShell();
+    }
+  });
+
+  Miya.Theater = {
+    open: function () { Miya.openApp('theater'); },
+    count: function () { return S.plays.length; },
+    playing: function () { return liveSessions().length; }
+  };
+})();

@@ -1,0 +1,3818 @@
+/* =========================================================
+ * js/chat.js
+ * 聊天模块（老版手机 QQ）：消息 / 联系人 / 动态 + 对话框
+ * ---------------------------------------------------------
+ * 结构参考 doremy1203/doremy.float.phone 的 contacts 实现：
+ *   - ChatContact 是一等公民（这里额外挂了消息与动态）
+ *   - 添加好友走「搜索 → 详细资料 → 朋友验证」三段，
+ *     成功后写一条系统消息再进会话
+ *   - 联系人按拼音首字母分组，右侧字母索引
+ *
+ * 路由：
+ *   #/app/chat              三页（消息 / 联系人 / 动态）
+ *   #/app/chat/new          添加朋友（搜索 → 资料 → 验证）
+ *   #/app/chat/requests     新的朋友
+ *   #/app/chat/<id>         和某人的对话框
+ *
+ * 前端不保存任何 API Key，AI 请求统一走 /.netlify/functions/chat
+ * =======================================================*/
+(function () {
+  'use strict';
+
+  /* ============ 0. 后端入口 ============ */
+  const AI_ENDPOINT = '/.netlify/functions/chat';
+
+  async function askAI(messages, opts) {
+    try {
+      /* api 只带「设置 → 对话模型」里填过的那套；没填就是空对象，后端回落环境变量 */
+      const api = (window.Miya && Miya.api) ? Miya.api.get('chat') : {};
+      const res = await fetch(AI_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign({ messages: messages, api: api }, opts || {}))
+      });
+      const data = await res.json().catch(() => null);
+      if (data && data.error) return { error: data.error, message: data.message || '' };
+      if (!res.ok) return { error: 'http_' + res.status };
+      return { reply: (data && data.reply) || '' };
+    } catch (err) {
+      console.warn('[chat] 后端函数不可用：', err);
+      return { error: 'offline' };
+    }
+  }
+
+  /* 人设 → system prompt。规则写死几条，能明显压掉「AI 味」 */
+  function systemPrompt(c) {
+    const bits = ['你正在扮演「' + (c.name || '一个人') + '」，用手机和「' + ME.name + '」聊天。'];
+    if (c.persona) bits.push('【人设】\n' + c.persona);
+    if (c.personality) bits.push('【性格】\n' + c.personality);
+    if (c.briefPersona) bits.push('【关系摘要】\n' + c.briefPersona);
+    if (c.tags && c.tags.length) bits.push('【标签】' + c.tags.join('、'));
+    bits.push([
+      '【聊天规则】',
+      '1. 只写这个人会发出来的消息，不要旁白、不要动作描写、不要括号里的心理活动。',
+      '2. 一次 1~2 句，短、口语，像真的在发手机消息。',
+      '3. 不要复述对方刚说的话，不要每句都反问。',
+      '4. 不知道的就含糊带过，不要编造设定以外的身份和经历。',
+      '5. 不要提你是 AI，也不要跳出角色解释自己。'
+    ].join('\n'));
+    if (c && c.memo && c.memo.text) {
+      bits.push('【长期记忆】\n以下是你们之前发生过的事，聊到相关的地方可以自然带出来，但不要整段复述：\n' + c.memo.text);
+    }
+    return bits.join('\n\n');
+  }
+
+  /* 角色级开关的三态解析：显式写了就用角色的，没写过就落回设置页的全局默认。
+     对应「设置 → 聊天」里的三个开关，以及「聊天信息」里的同名开关。 */
+  const OPT_GLOBAL = { status: 'showStatus', thinking: 'showThink', typewriter: 'typewriter' };
+
+  function optOn(c, key) {
+    const raw = c ? c[key] : undefined;
+    if (raw !== undefined && raw !== null) {
+      return (key === 'thinking') ? !!raw : raw !== false;
+    }
+    const g = (window.Miya && Miya.settings) ? Miya.settings[OPT_GLOBAL[key]] : undefined;
+    if (g === undefined) return key !== 'thinking';
+    return !!g;
+  }
+
+  /* 按字数预算从最新往回裁历史，比固定 14 轮更贴 token 预算：
+     - 至少保留最后 2 条，避免上下文被系统提示挤空
+     - 首条若是 assistant 就丢掉，免得部分接口要求 user 开头 */
+  function trimHistory(messages, budget) {
+    const flat = (messages || [])
+      .filter((m) => m.type !== 'system')
+      .map((m) => ({
+        role: m.from === 'me' ? 'user' : 'assistant',
+        content: m.type === 'text'
+          ? (m.text || '')
+          : '（发了一条' + (m.type === 'voice' ? '语音' : m.type === 'transfer' ? '转账' : '图片') + '）'
+      }));
+
+    const kept = [];
+    let total = 0;
+    for (let i = flat.length - 1; i >= 0; i--) {
+      const len = flat[i].content.length;
+      if (kept.length >= 2 && total + len > budget) break;
+      total += len;
+      kept.unshift(flat[i]);
+    }
+    while (kept.length && kept[0].role === 'assistant') kept.shift();
+    return kept;
+  }
+
+  /* ============ 0.5 记忆 / 主动行为 的常量与小工具 ============ */
+  const MEMO_TURNS_DEFAULT = 20;      /* 多少回合自动总结一次 */
+  const MEMO_TURNS_MIN = 4;
+  const NUDGE_SEC_DEFAULT = 60;       /* 发完最后一条后，第一次主动开口等多少秒 */
+  const NUDGE_STOPS = [10, 30];       /* 之后第 10 分钟、第 30 分钟各再来一次 */
+  const POST_GAP = 6 * 60 * 60 * 1000; /* 主动发动态的最小间隔：6 小时 */
+  const POST_MAX_DAY = 2;             /* 一天最多几条 */
+
+  /* 主动行为的状态单独存在两个小 key 里：
+     tick 每十几秒跑一次，只读这两个小对象，不去碰整张联系人表（里面可能有几 MB 的图） */
+  const NUDGE_KEY = 'chat.nudge.v1';
+  const POST_KEY = 'chat.post.v1';
+  let liveThread = null;              /* 当前打开的那个会话，主动消息好直接刷进去 */
+  let liveShell = null;               /* 当前停在「消息」列表时，好把新消息和未读点画上去 */
+
+  const readMap = (key) => {
+    const v = Miya.store.get(key, {});
+    return (v && typeof v === 'object' && !Array.isArray(v)) ? v : {};
+  };
+  const writeMap = (key, v) => { Miya.store.set(key, v); };
+
+  function nudgeSet(id, patch) {
+    const all = readMap(NUDGE_KEY);
+    all[id] = Object.assign({}, all[id] || {}, patch);
+    writeMap(NUDGE_KEY, all);
+  }
+  function nudgeDrop(id) {
+    const all = readMap(NUDGE_KEY);
+    if (!all[id]) return;
+    delete all[id];
+    writeMap(NUDGE_KEY, all);
+  }
+  function postSet(id, patch) {
+    const all = readMap(POST_KEY);
+    all[id] = Object.assign({}, all[id] || {}, patch);
+    writeMap(POST_KEY, all);
+  }
+
+  /* 一条消息压成一句话，摘要和旁白都用它 */
+  function briefOf(m) {
+    if (!m) return '';
+    if (m.type === 'text') return m.text || '';
+    if (m.type === 'voice') return '[语音]';
+    if (m.type === 'image') return '[图片]';
+    if (m.type === 'sticker') return '[表情]';
+    if (m.type === 'file') return '[文件] ' + (m.name || '');
+    if (m.type === 'red') return '[红包] ' + (m.note || '');
+    if (m.type === 'location') return '[位置] ' + (m.place || '');
+    if (m.type === 'system') return '';
+    return '[' + (m.type || '消息') + ']';
+  }
+
+  /* 记忆挂在联系人身上：{ text, upto, turns, ts }
+     upto = 已经总结到第几条消息，之后的原始记录才进上下文 */
+  function memoOf(c) {
+    if (!c.memo || typeof c.memo !== 'object') c.memo = { text: '', upto: 0, turns: 0, ts: 0 };
+    if (typeof c.memo.text !== 'string') c.memo.text = '';
+    if (typeof c.memo.upto !== 'number') c.memo.upto = 0;
+    if (typeof c.memo.turns !== 'number') c.memo.turns = 0;
+    return c.memo;
+  }
+
+  /* ============ 1. 数据 ============ */
+  /* Miya.store 内部会加 miya. 前缀，这里只写后半段 */
+  const KEY = 'chat.contacts.v5';
+  const REQ_KEY = 'chat.requests.v1';
+  /* 名字跟着「设置 → 我的身份」走。用取值器，免得模块加载时就把名字定死，
+     用户在设置里改完不用重进应用 */
+  const ME = {
+    id: 'me',
+    face: '我',
+    get name() {
+      return (window.Miya && window.Miya.Identity) ? window.Miya.Identity.name() : '(^_^)';
+    }
+  };
+
+  const esc = (s) => Miya.esc(s == null ? '' : s);
+  const nowText = () => Miya.hhmm(new Date());
+
+  /* 拍立得比例 / 尺寸常量：与 float 的 POLAROID_RATIOS、POLAROID_SIZE_WIDTHS 对齐 */
+  const POLAROID_RATIOS = [
+    { id: '1:1', w: 1, h: 1 },
+    { id: '3:4', w: 3, h: 4 },
+    { id: '4:3', w: 4, h: 3 },
+    { id: '16:9', w: 16, h: 9 },
+    { id: '9:16', w: 9, h: 16 }
+  ];
+  const SIZE_LABELS = [
+    { id: 'random', label: '随机' },
+    { id: 'small', label: '小' },
+    { id: 'medium', label: '中' },
+    { id: 'large', label: '大' }
+  ];
+
+  /* 字段归一化：兼容旧版本存下来的 number / ratio / size */
+  function normalizeContact(c) {
+    const o = Object.assign({}, c);
+    o.avatar = o.avatar || o.photo || '';
+    o.wechatID = o.wechatID || o.number || '';
+    o.tags = Array.isArray(o.tags) ? o.tags.slice() : [];
+    o.timeZone = o.timeZone || '';
+    if (typeof o.polaroidStyle !== 'number') {
+      const i = POLAROID_RATIOS.map((r) => r.id).indexOf(o.ratio);
+      o.polaroidStyle = i < 0 ? 0 : i;
+    }
+    if (!o.polaroidSize) {
+      const m = { '随机': 'random', '小': 'small', '中': 'medium', '大': 'large' };
+      o.polaroidSize = m[o.size] || 'random';
+    }
+    o.imageX = typeof o.imageX === 'number' ? o.imageX : 50;
+    o.imageY = typeof o.imageY === 'number' ? o.imageY : 50;
+    o.imageZoom = typeof o.imageZoom === 'number' ? o.imageZoom : 1;
+    o.persona = o.persona || '';
+    o.personality = o.personality || '';
+    o.briefPersona = o.briefPersona || '';
+    o.createdAt = o.createdAt || o.ts || Date.now();
+    o.updatedAt = o.updatedAt || o.ts || Date.now();
+    o.auto = o.auto !== false;
+    return o;
+  }
+
+  const load = () => (Miya.store.get(KEY, []) || []).map(normalizeContact);
+  const save = (list) => Miya.store.set(KEY, list);
+  const findContact = (list, id) => list.filter((c) => c.id === id)[0];
+
+  /* 可搜索到的人。
+     现在留空：一开始没有任何联系人，名字由你自己建。
+     以后接了后端搜索（像 float 的角色库），把搜索结果塞进这里即可，
+     搜索 → 详细资料 → 朋友验证 三段流程不用改。 */
+  const POOL = [];
+
+  /* ============ 2. 小工具 ============ */
+  const initial = (name) => {
+    const s = String(name || '?').trim();
+    return s ? s.slice(0, 1) : '?';
+  };
+
+  function hash(s) {
+    let h = 0;
+    s = String(s || '');
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
+    return Math.abs(h);
+  }
+
+  function faceOf(c) {
+    const raw = String((c && c.cls) || '');
+    if (/^is-[abc]$/.test(raw)) return raw;
+    return 'is-' + 'abc'[hash(c && c.id) % 3];
+  }
+
+  function summary(c) {
+    const list = c.messages || [];
+    if (!list.length) return c.wechatID ? ('WECHAT ' + c.wechatID) : '还没有聊过';
+    const m = list[list.length - 1];
+    if (m.type === 'system') return m.text;
+    if (m.type === 'voice') return '[语音] ' + (m.dur || '') + '"';
+    if (m.type === 'transfer') return '[转账] ' + m.amount;
+    return (m.from === 'me' ? '我: ' : '') + m.text;
+  }
+
+  const lastTime = (c) => {
+    const list = c.messages || [];
+    return list.length ? list[list.length - 1].t : '';
+  };
+
+  function sorted(list) {
+    return list.slice().sort((a, b) => {
+      if (!!b.pinned !== !!a.pinned) return b.pinned ? 1 : -1;
+      const am = (a.messages || []).length ? 1 : 0;
+      const bm = (b.messages || []).length ? 1 : 0;
+      if (bm !== am) return bm - am;
+      return (b.ts || 0) - (a.ts || 0);
+    });
+  }
+
+  function emptyBox(title, hint) {
+    return '<div class="oq-empty"><div>' + esc(title) + '</div><div>' + esc(hint) + '</div></div>';
+  }
+
+  function avatar(c, extra) {
+    const cls = 'oq-face ' + faceOf(c) + (extra ? ' ' + extra : '');
+    if (c && c.avatar) {
+      return '<span class="' + cls + '"><img class="oq-face-img" src="' + esc(c.avatar) + '" alt=""></span>';
+    }
+    return '<span class="' + cls + '">' + esc(initial(c ? c.name : '?')) + '</span>';
+  }
+
+  /* 自己的脸：身份卡里传过头像就用头像，否则退回「我」字（或调用方给的字） */
+  function meFace(fallback) {
+    const av = (window.Miya && Miya.Identity && Miya.Identity.avatar()) || '';
+    return av ? '<img class="oq-face-img" src="' + esc(av) + '" alt="">' : esc(fallback || ME.face);
+  }
+
+  /* 设置里改完身份，列表页顶栏立刻跟着换，不用退出重进 */
+  let meHeadBound = false;
+  function bindMeHead() {
+    if (meHeadBound) return;
+    meHeadBound = true;
+    window.addEventListener('user-identity-updated', () => {
+      const f = document.querySelector('.oq-host .oq-home');
+      if (f) f.innerHTML = meFace();
+      const nm = document.querySelector('.oq-host .oq-me-name');
+      if (nm && nm.firstChild && nm.firstChild.nodeType === 3) nm.firstChild.nodeValue = ME.name;
+    });
+  }
+
+  /* 拼音首字母：姓名常用字静态表，查不到归 # */
+  const PY_SOURCE = {
+    A: '阿安艾爱敖奥',
+    B: '白百柏班包宝鲍贝卞别宾冰波伯卜步毕边炳博',
+    C: '蔡曹岑柴常畅超陈成程池迟崔春楚储从丛淳传纯慈聪',
+    D: '戴单党邓狄刁丁董窦杜段端道德东冬旦迪典定栋都豆顿',
+    E: '鄂恩',
+    F: '范方房费冯凤符傅付富斐枫芳飞芬峰锋',
+    G: '甘高葛耿弓龚宫顾关管桂郭国谷古固冠光广果',
+    H: '韩郝何贺洪侯胡花华黄惠慧海涵汉航浩禾荷恒红宏虹虎化淮欢环辉汇会',
+    J: '姬纪季冀贾简江姜蒋焦解金靳景敬居鞠佳嘉建剑娇杰洁捷今津瑾京晶静久菊娟君俊',
+    K: '康孔寇匡邝柯可克凯楷珂科坤',
+    L: '赖蓝郎劳雷冷黎李厉利连莲梁廖林凌刘柳龙娄卢鲁陆路吕罗骆洛乐兰岚朗蕾莉丽礼力立联良亮列琳铃玲领流六露璐伦',
+    M: '马麦满毛茅梅孟米苗闵明莫牟穆玛曼漫芒茂眉美蒙梦迷密绵敏铭模默木沐',
+    N: '那纳南倪聂宁牛农努娜乃奈男楠妮年念凝妞暖诺',
+    O: '欧区',
+    P: '潘庞裴彭皮平蒲濮浦培佩朋鹏品萍朴',
+    Q: '戚齐祁钱强乔秦邱秋屈曲权全泉青清晴庆琼群琪琦启千茜倩巧芹琴沁卿',
+    R: '冉饶任荣容阮芮瑞蕊仁日融如茹汝锐润',
+    S: '萨赛桑沙山商尚邵佘申沈盛施石时史舒帅双水司松宋苏孙索素思斯四随岁穗莎珊善少绍深生圣诗世守书树霜顺硕丝',
+    T: '谈谭汤唐陶滕田佟童涂屠泰太棠涛桃特天甜亭婷彤桐同图团',
+    W: '万汪王卫魏温文翁巫邬吴伍武韦惟维伟纬未蔚味渭慰雯婉望',
+    X: '西奚习席夏鲜向项萧肖谢辛邢幸熊徐许薛旬雪璇轩宣玄学勋迅秀修欣心新星兴行杏雄旭绪续',
+    Y: '严言阎颜晏杨姚叶易殷尹应尤于余俞虞禹郁喻元袁岳云恽亚雅燕阳洋遥耀野业一衣依仪宜义艺忆亦奕益毅音银印英莹颖影永勇优幽悠友有又右幼愉宇雨语玉育裕誉渊缘远苑月悦越芸韵',
+    Z: '曾查翟詹章张赵甄郑支钟周朱诸祝庄卓邹祖左宗紫子自字梓竹主珠柱转壮准琢姿资滋总纵走族钻最尊佐作坐座'
+  };
+
+  /* 常用字补充表：称呼、日常字、常见名用字，减少落到 # 的情况 */
+  const PY_EXTRA = {
+    A: '啊哎唉唉俺按暗昂',
+    B: '八巴把爸吧拔罢白百摆败拜班般板半办伴帮包宝饱保报抱杯背悲北贝备被本笨逼比笔必毕闭边变便遍标表别宾冰兵并病拨波播伯博补不布步部',
+    C: '擦猜才材财采彩菜参餐残蚕灿仓藏操草册侧测层叉查茶察差拆柴馋缠产常长尝场畅唱抄超朝潮吵车彻尘沉衬称城成呈承诚乘惩橙吃池迟持尺齿赤翅冲充虫崇抽仇愁丑臭出初除厨楚处触川穿传船串窗床闯创吹垂春纯唇词慈此刺次聪从丛粗促醋催脆村存寸错',
+    D: '搭打大呆代带待袋戴单担心丹胆但担淡蛋当挡党荡刀导岛倒到道得德的灯等低敌底地第弟点电店垫殿叼吊调掉爹叠丁盯顶定丢东冬董懂动冻洞都斗豆逗督独读堵杜度渡端短段断堆队对吨蹲顿多朵躲',
+    E: '额恶饿儿而耳二',
+    F: '发罚法帆翻凡烦反返饭方房防访放飞非肥废费分纷粉份丰风封疯峰逢凤夫扶服浮符福府父付妇负附复副富',
+    G: '该改盖干甘敢感刚钢港高告哥歌格个各给根跟更工公功共勾姑孤古谷股骨鼓固故瓜挂乖怪关观官管惯光广归规鬼贵桂滚锅国果过',
+    H: '哈孩海害含寒喊汉汗好号浩喝合何和河荷核盒贺黑很恨恒红宏虹洪后厚候呼忽胡湖虎互户护花华划画话怀坏欢还环缓换黄灰挥辉回悔汇会惠昏婚混活火伙或货',
+    J: '击鸡积基激及吉级极即急集几己挤计记纪技季既继加夹家甲假价架尖坚间肩减检简见件建剑健渐江姜将讲奖匠交娇胶角脚叫教街节结姐解介界借今金津紧进近京经惊精井景警净静境九久酒旧救就居局举巨句具剧聚卷决绝军君俊珺',
+    K: '咖卡开凯刊看康抗考靠科棵可克刻客课肯空孔恐控口扣哭苦库裤夸块快宽款狂况亏昆困扩',
+    L: '拉来蓝篮懒烂郎狼朗浪劳老乐雷累冷离李里理力立丽利连莲脸练恋良凉梁两亮聊列林临淋灵玲铃零领令刘流留六龙楼露陆路鹿绿乱略伦轮论罗落',
+    M: '妈麻马吗埋买卖麦满慢忙猫毛没眉梅每美妹门们萌蒙梦迷米密蜜眠面苗秒妙民敏名明鸣命摸模摩磨末墨默母木目沐幕慕',
+    N: '拿哪那内嫩能你尼泥年念娘鸟您宁牛农弄努怒女暖诺',
+    O: '哦欧偶',
+    P: '爬怕拍排牌派盘判盼旁胖跑泡陪培赔佩配喷盆朋碰批皮疲匹偏篇漂票拼贫品平评苹凭瓶扑铺朴普谱',
+    Q: '七妻期齐其奇骑棋旗起气汽器千牵签前钱浅欠枪强墙抢敲桥巧悄切亲芹琴勤青轻清情晴请庆穷秋求球区曲屈取去圈全权泉拳劝缺却确裙群',
+    R: '然燃染让饶绕惹热人忍认任扔仍日荣容融柔肉如乳入软锐瑞润若弱',
+    S: '撒洒赛三伞散桑扫嫂色森杀沙啥傻晒山闪扇善伤商上尚烧少绍舌蛇舍设社射谁深身神沈审甚生声胜师诗施十石时识实拾食史使始世市式事试视是收手守首受书叔舒树数刷帅双水睡顺说丝司私思斯死四寺松送宋搜苏俗诉素速宿酸算虽随岁碎孙所索锁',
+    T: '他她它塔台太谈弹汤唐堂糖躺逃桃陶讨套特疼腾提题体替天添田甜挑条跳贴铁听亭庭停挺通同桐童头投图涂土兔团推腿退托拖脱',
+    W: '挖哇歪外弯完玩晚碗万王网往忘望危威为围唯维伟尾委卫未位味喂温文闻问我握屋无五午武舞务物',
+    X: '西吸希息稀席习洗喜系细下夏先仙鲜闲显现线相香想向像消小晓校笑些写谢心辛欣新信星兴行醒姓幸兄雄熊休修秀需徐许序续宣选学雪寻训小珺',
+    Y: '压呀牙芽雅亚烟严言岩眼演央羊阳杨洋养样邀摇咬药要爷也业叶夜一衣依医仪宜已以义艺忆议亦意因音银引饮印应英迎影硬用优忧悠尤由油游友有又右于余鱼愉与宇羽雨语玉育遇元园员原圆源远院愿约月悦越云允运韵雅燕',
+    Z: '杂再在咱赞早造则怎增扎炸摘窄粘展站张章涨招找照折者这真针珍阵振镇争征整正证支只知织直值职植止纸指至志制治质中忠终钟种众重州周洲粥朱珠猪竹主住助注祝专转庄装壮状追准捉桌资子紫字自走足族组祖钻嘴最罪醉尊昨左作坐做'
+  };
+
+  const PY_INDEX = (function () {
+    const map = {};
+    [PY_SOURCE, PY_EXTRA].forEach((src) => {
+      Object.keys(src).forEach((letter) => {
+        for (const ch of src[letter]) map[ch] = letter;
+      });
+    });
+    return map;
+  })();
+
+  function pyInitial(name) {
+    const s = String(name || '').trim();
+    if (!s) return '#';
+    const first = s[0];
+    if (/[A-Za-z]/.test(first)) return first.toUpperCase();
+    if (/[0-9]/.test(first)) return '#';
+    return PY_INDEX[first] || '#';
+  }
+
+  /* 备注查不到时退回昵称的首字母 */
+  function contactInitial(c) {
+    const a = pyInitial(c.note || c.name);
+    if (a !== '#') return a;
+    return pyInitial(c.name);
+  }
+
+  /* ============ 3. 三页骨架 ============ */
+  let currentTab = 'chat';
+  let filterText = '';
+
+  function enterFull() {
+    const c = Miya.$('#app-view-container');
+    if (c) c.classList.add('is-chat-full');
+  }
+
+  function headHTML(tab) {
+    if (tab === 'chat') {
+      return [
+        '<header class="oq-head">',
+        '  <span class="oq-face is-a oq-home" role="button" tabindex="0" data-home aria-label="回到桌面">' + meFace() + '</span>',
+        '  <div class="oq-me">',
+        '    <div class="oq-me-info">',
+        '      <span class="oq-me-name">' + esc(ME.name) + '<i class="oq-dot is-off"></i></span>',
+        '      <span class="oq-me-state">离线</span>',
+        '    </div>',
+        '  </div>',
+        '  <button class="oq-plus" type="button" data-new aria-label="添加朋友">' + plusIcon() + '</button>',
+        '</header>'
+      ].join('');
+    }
+    if (tab === 'moments') {
+      return [
+        '<header class="oq-head">',
+        '  <span class="oq-head-title">动态</span>',
+        '  <button class="oq-plus" type="button" data-postnew aria-label="发布动态">' + plusIcon() + '</button>',
+        '</header>'
+      ].join('');
+    }
+    return [
+      '<header class="oq-head is-plain">',
+      '  <span class="oq-head-title">联系人</span>',
+      '</header>'
+    ].join('');
+  }
+
+  function tabbarHTML(tab) {
+    const item = (key, icon, label) =>
+      '<button class="oq-tab' + (tab === key ? ' is-on' : '') + '" type="button" data-tab="' + key + '">' +
+      icon + '<span>' + label + '</span></button>';
+    return [
+      '<nav class="oq-tabbar">',
+      item('chat', msgIcon(), '消息'),
+      item('contacts', contactIcon(), '联系人'),
+      item('moments', starIcon(), '动态'),
+      '</nav>'
+    ].join('');
+  }
+
+  function shell(host) {
+    enterFull();
+    bindMeHead();
+    host.className = 'app-page oq-host';
+    const showSearch = currentTab === 'chat' || currentTab === 'contacts';
+    host.innerHTML = [
+      '<div class="oq-app">',
+      headHTML(currentTab),
+      showSearch
+        ? '<div class="oq-search">' + searchIcon() +
+          '<input type="text" data-filter placeholder="' + (currentTab === 'chat' ? '搜索' : '搜索联系人') + '" value="' + esc(filterText) + '">' +
+          '</div>'
+        : '',
+      '<div class="oq-body" data-list></div>',
+      tabbarHTML(currentTab),
+      '</div>'
+    ].join('');
+
+    Miya.$$('[data-tab]', host).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (currentTab === btn.dataset.tab) return;
+        currentTab = btn.dataset.tab;
+        filterText = '';
+        shell(host);
+      });
+    });
+
+    const addBtn = host.querySelector('[data-new]');
+    if (addBtn) addBtn.addEventListener('click', () => { location.hash = '#/app/chat/new'; });
+
+    const postNew = host.querySelector('[data-postnew]');
+    if (postNew) postNew.addEventListener('click', () => { location.hash = '#/app/chat/post'; });
+
+    /* 点左上角自己的头像 → 回桌面 */
+    const home = host.querySelector('[data-home]');
+    if (home) {
+      const goHome = () => {
+        currentTab = 'chat';
+        Miya.closeApp();
+      };
+      home.addEventListener('click', goHome);
+      home.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goHome(); }
+      });
+    }
+
+    const input = host.querySelector('[data-filter]');
+    if (input) {
+      input.addEventListener('input', () => {
+        filterText = input.value;
+        paint(host);
+      });
+    }
+
+    liveShell = { host: host, paint: () => paint(host) };
+    paint(host);
+  }
+
+  function paint(host) {
+    const list = host.querySelector('[data-list]');
+    if (!list) return;
+    list.className = 'oq-body';
+    const app = host.querySelector('.oq-app');
+    const oldAlpha = app.querySelector('.oq-alpha');
+    if (oldAlpha) oldAlpha.remove();
+
+    if (currentTab === 'moments') { momentsView(host, list); return; }
+    if (currentTab === 'contacts') { contactsView(list, app); return; }
+    chatView(list);
+  }
+
+  /* ---------- 3.1 消息 ---------- */
+  function chatView(list) {
+    const kw = filterText.trim().toLowerCase();
+    let all = sorted(load());
+    if (kw) all = all.filter((c) => ((c.name || '') + ' ' + (c.note || '') + ' ' + summary(c)).toLowerCase().indexOf(kw) >= 0);
+
+    list.innerHTML = all.length
+      ? all.map((c) => [
+        '<button class="oq-item" type="button" data-open="' + esc(c.id) + '">',
+        avatar(c),
+        '  <span class="oq-item-main">',
+        '    <span class="oq-item-top">',
+        '      <span class="oq-item-name">' + esc(c.note || c.name) +
+          (c.unread ? '<i class="oq-unread">' + (c.unread > 99 ? '99+' : c.unread) + '</i>' : '') +
+          '</span>',
+        '      <span class="oq-item-time">' + esc(lastTime(c)) + '</span>',
+        '    </span>',
+        '    <span class="oq-item-sub">' + esc(summary(c)) + '</span>',
+        '  </span>',
+        '</button>'
+      ].join('')).join('')
+      : emptyBox(kw ? '没有匹配的会话' : '还没有聊天', kw ? '换个词试试' : '点右上角的 +，先加一个人');
+
+    bindOpen(list);
+  }
+
+  /* ---------- 3.2 联系人 ---------- */
+  function contactsView(list, app) {
+    list.classList.add('is-contacts');
+    const kw = filterText.trim().toLowerCase();
+    const all = load();
+    const filtered = kw
+      ? all.filter((c) => ((c.name || '') + ' ' + (c.note || '') + ' ' + (c.number || '')).toLowerCase().indexOf(kw) >= 0)
+      : all;
+
+    const groups = {};
+    filtered.forEach((c) => {
+      const L = contactInitial(c);
+      (groups[L] = groups[L] || []).push(c);
+    });
+    const letters = Object.keys(groups).sort((a, b) => (a === '#' ? 1 : b === '#' ? -1 : a.localeCompare(b)));
+
+    let html = '';
+
+    if (!kw) {
+      html += [
+        '<button class="oq-item is-contacts" type="button" data-requests>',
+        '  <span class="oq-face is-new">' + contactIcon() + '</span>',
+        '  <span class="oq-item-main">',
+        '    <span class="oq-item-top"><span class="oq-item-name">新的朋友</span></span>',
+        '    <span class="oq-item-sub">' + (pendingCount() ? (pendingCount() + ' 条待处理') : '暂无待处理') + '</span>',
+        '  </span>',
+        '  <span class="oq-item-arrow">' + chevronRight() + '</span>',
+        '</button>'
+      ].join('');
+    }
+
+    if (!filtered.length) {
+      html += emptyBox(kw ? '没有找到这个人' : '还没有联系人', kw ? '换个名字试试' : '去「新的朋友」里加一个人');
+    } else {
+      letters.forEach((L) => {
+        html += '<div class="oq-letter-head" data-letter="' + L + '">' + L + '</div>';
+        groups[L].forEach((c) => {
+          html += [
+            '<button class="oq-item is-contacts" type="button" data-open="' + esc(c.id) + '">',
+            avatar(c),
+            '  <span class="oq-item-main">',
+            '    <span class="oq-item-top">',
+            '      <span class="oq-item-name">' + esc(c.note || c.name) + '</span>',
+            '      <span class="oq-item-time">' + esc(lastTime(c)) + '</span>',
+            '    </span>',
+            '    <span class="oq-item-sub">' + esc(c.note ? c.name : (c.number ? ('号码 ' + c.number) : '这个人很安静，什么也没写')) + '</span>',
+            '  </span>',
+            '  <span class="oq-item-arrow">' + chevronRight() + '</span>',
+            '</button>'
+          ].join('');
+        });
+      });
+    }
+
+    list.innerHTML = html;
+
+    const reqBtn = list.querySelector('[data-requests]');
+    if (reqBtn) reqBtn.addEventListener('click', () => { location.hash = '#/app/chat/requests'; });
+
+    bindOpen(list);
+
+    if (letters.length > 1 && !kw) {
+      const bar = document.createElement('div');
+      bar.className = 'oq-alpha';
+      bar.innerHTML = letters.map((L) => '<button type="button" data-letter-go="' + L + '">' + L + '</button>').join('');
+      app.appendChild(bar);
+      Miya.$$('[data-letter-go]', bar).forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const head = list.querySelector('[data-letter="' + btn.dataset.letterGo + '"]');
+          if (!head) return;
+          const delta = head.getBoundingClientRect().top - list.getBoundingClientRect().top;
+          list.scrollTop += delta - 1;
+        });
+      });
+    }
+  }
+
+  function pendingCount() {
+    return (Miya.store.get(REQ_KEY, []) || []).filter((r) => r.status === 'pending').length;
+  }
+
+  /* ---------- 3.3 动态 ---------- */
+  let momentKw = '';
+
+  function feedPool() {
+    const all = [];
+    load().forEach((c) => {
+      (c.moments || []).forEach((m) => all.push({ who: c, m: m }));
+    });
+    all.sort((a, b) => (b.m.ts || 0) - (a.m.ts || 0));
+    return all;
+  }
+
+  function feedHTML(kw) {
+    let all = feedPool();
+    const k = String(kw || '').trim().toLowerCase();
+    if (k) {
+      all = all.filter((it) =>
+        String(it.m.text || '').toLowerCase().indexOf(k) >= 0 ||
+        String(it.who.note || it.who.name || '').toLowerCase().indexOf(k) >= 0);
+    }
+    if (!all.length) {
+      return k
+        ? emptyBox('没有找到相关的动态', '换个词试试')
+        : emptyBox('还没有动态', '点右上角的 +，发第一条');
+    }
+    return all.map((it) => postHTML(it.who, it.m)).join('');
+  }
+
+  function bindLikes(root) {
+    Miya.$$('[data-like]', root).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const arr = load();
+        const owner = findContact(arr, btn.dataset.who);
+        if (!owner) return;
+        const one = (owner.moments || []).filter((x) => x.id === btn.dataset.like)[0];
+        if (!one) return;
+        one.liked = !one.liked;
+        one.likes = (one.likes || 0) + (one.liked ? 1 : -1);
+        save(arr);
+        btn.classList.toggle('is-on', one.liked);
+        btn.querySelector('span').textContent = one.likes;
+      });
+    });
+  }
+
+  function momentsView(host, list) {
+    list.classList.add('is-feed');
+    list.innerHTML = [
+      '<div class="oq-feed">',
+      '  <div class="oq-msearch">' + searchIcon() +
+        '<input type="text" data-msearch placeholder="搜索动态" value="' + esc(momentKw) + '" autocomplete="off" enterkeyhint="search">' +
+        '</div>',
+      '  <div class="oq-feed-list" data-mlist>' + feedHTML(momentKw) + '</div>',
+      '</div>'
+    ].join('');
+
+    const box = list.querySelector('[data-mlist]');
+    bindLikes(box);
+
+    const input = list.querySelector('[data-msearch]');
+    let timer = 0;
+    const apply = () => {
+      box.innerHTML = feedHTML(momentKw);
+      bindLikes(box);
+    };
+    input.addEventListener('input', () => {
+      momentKw = input.value;
+      clearTimeout(timer);
+      timer = setTimeout(apply, 120);
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      clearTimeout(timer);
+      apply();
+      input.blur();
+    });
+  }
+
+  function postHTML(who, m) {
+    const imgs = (m.images || []).filter(Boolean).slice(0, 9);
+    const grid = imgs.length
+      ? '  <div class="oq-post-imgs is-' + imgs.length + '">' +
+        imgs.map((src) => '<span class="oq-post-img"><img src="' + esc(src) + '" alt="" loading="lazy"></span>').join('') +
+        '</div>'
+      : '';
+    const isMe = who.id === ME.id;
+    return [
+      '<article class="oq-post">',
+      '  <div class="oq-post-top">',
+      '    <span class="oq-face ' + faceOf(who) + '">' + (isMe ? meFace(initial(who.name)) : esc(initial(who.name))) + '</span>',
+      '    <span class="oq-post-name">' + esc(isMe ? ME.name : (who.note || who.name)) + '</span>',
+      '    <span class="oq-post-time">' + esc(m.time || '') + '</span>',
+      '  </div>',
+      m.text ? '  <p class="oq-post-text">' + esc(m.text) + '</p>' : '',
+      grid,
+      m.system ? '' : [
+        '  <div class="oq-post-foot">',
+        '    <button class="oq-post-act' + (m.liked ? ' is-on' : '') + '" type="button" data-like="' + esc(m.id) + '" data-who="' + esc(who.id) + '">',
+        heartIcon(),
+        '      <span>' + (m.likes || 0) + '</span>',
+        '    </button>',
+        '  </div>'
+      ].join(''),
+      '</article>'
+    ].join('');
+  }
+
+  /* ---------- 3.4 发布动态（文字 / 图片 / 图文） ---------- */
+  function compressPic(file) {
+    return new Promise((resolve, reject) => {
+      if (!/^image\//.test(file.type || '')) { reject(new Error('不是图片')); return; }
+      const fr = new FileReader();
+      fr.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          const MAX = 1280;
+          let w = img.naturalWidth || img.width || 1;
+          let h = img.naturalHeight || img.height || 1;
+          const k = Math.min(1, MAX / Math.max(w, h));
+          w = Math.max(1, Math.round(w * k));
+          h = Math.max(1, Math.round(h * k));
+          const cv = document.createElement('canvas');
+          cv.width = w; cv.height = h;
+          const g = cv.getContext('2d');
+          g.fillStyle = '#ffffff';
+          g.fillRect(0, 0, w, h);
+          g.drawImage(img, 0, 0, w, h);
+          try { resolve(cv.toDataURL('image/jpeg', 0.82)); }
+          catch (e) { reject(e); }
+        };
+        img.onerror = () => reject(new Error('读不出来'));
+        img.src = fr.result;
+      };
+      fr.onerror = () => reject(new Error('读不出来'));
+      fr.readAsDataURL(file);
+    });
+  }
+
+  function postView(host) {
+    enterFull();
+    let pics = [];
+    let text = '';
+    let busy = false;
+    let aiBusy = false;
+
+    host.className = 'app-page oq-host';
+    host.innerHTML = [
+      '<div class="oq-app oq-pub">',
+      '  <header class="pub-top">',
+      '    <button class="pub-back" type="button" data-cancel aria-label="返回">' + chevronLeft() + '</button>',
+      '    <span class="pub-title">发布动态</span>',
+      '    <button class="pub-send" type="button" data-send disabled>发布</button>',
+      '  </header>',
+      '  <div class="pub-scroll">',
+      '    <textarea class="pub-text" data-text maxlength="800" rows="6" placeholder="这一刻想留下什么…"></textarea>',
+      '    <div class="pub-pics" data-pics></div>',
+      '    <input type="file" accept="image/*" multiple hidden data-file>',
+      '  </div>',
+      '</div>'
+    ].join('');
+
+    const ta = host.querySelector('[data-text]');
+    const picsBox = host.querySelector('[data-pics]');
+    const file = host.querySelector('[data-file]');
+    const send = host.querySelector('[data-send]');
+
+    const sync = () => { send.disabled = busy || (!text.trim() && !pics.length); };
+
+    function drawPics() {
+      const cells = pics.map((src, i) => [
+        '<span class="pub-pic">',
+        '  <img src="' + src + '" alt="">',
+        '  <button class="pub-pic-del" type="button" data-del="' + i + '" aria-label="删掉">' + closeIcon() + '</button>',
+        '</span>'
+      ].join('')).join('');
+      const adder = pics.length < 9
+        ? '<button class="pub-add" type="button" data-pick aria-label="添加图片">' + imageIcon() + '<em>' + (pics.length ? '' : '图片') + '</em></button>'
+        : '';
+      const aiBtn = pics.length < 9
+        ? '<button class="pub-ai' + (aiBusy ? ' is-wait' : '') + '" type="button" data-aigen' +
+          (aiBusy ? ' disabled' : '') + ' aria-label="AI 配图">' +
+          '<span>' + (aiBusy ? '···' : 'AI') + '</span><em>' + (aiBusy ? '在画' : '配图') + '</em></button>'
+        : '';
+      picsBox.innerHTML = cells + adder + aiBtn;
+      sync();
+    }
+
+    /* 按上面写的文字让 AI 配一张图 */
+    function aiPic() {
+      if (aiBusy) return;
+      if (!Miya.Face) { Miya.toast('画像模块还没加载'); return; }
+      if (!Miya.api.ready('image')) { Miya.toast('先去设置 → 生图模型里填接口'); return; }
+      if (pics.length >= 9) { Miya.toast('最多 9 张'); return; }
+
+      aiBusy = true;
+      drawPics();
+      Miya.toast('正在配图…');
+
+      const t = text.trim();
+      Miya.Face.make({
+        refs: ['me'],
+        meKey: true,
+        scene: (t ? '照片拍的是：' + t : '一张生活里随手拍下的照片') +
+          '。像自己拿手机拍下来发朋友圈的那种，不摆拍',
+        log: () => {}
+      }).then((src) => {
+        aiBusy = false;
+        pics.push(src);
+        drawPics();
+        Miya.toast('配好了，可以删掉或再配一张');
+        if (Miya.Photos) Miya.Photos.save(src, { name: '朋友圈配图', kind: 'ai' }).catch(() => {});
+      }).catch((err) => {
+        aiBusy = false;
+        drawPics();
+        Miya.toast(String((err && err.message) || err).slice(0, 40));
+      });
+    }
+
+    ta.addEventListener('input', () => { text = ta.value; sync(); });
+    setTimeout(() => { try { ta.focus(); } catch (e) {} }, 60);
+
+    host.querySelector('[data-cancel]').addEventListener('click', () => {
+      if ((text.trim() || pics.length) && !window.confirm('放弃这条动态？')) return;
+      location.hash = '#/app/chat';
+    });
+
+    picsBox.addEventListener('click', (e) => {
+      const del = e.target.closest('[data-del]');
+      if (del) { pics.splice(Number(del.dataset.del), 1); drawPics(); return; }
+      if (e.target.closest('[data-aigen]')) { aiPic(); return; }
+      if (e.target.closest('[data-pick]')) file.click();
+    });
+
+    file.addEventListener('change', () => {
+      const files = Array.prototype.slice.call(file.files || []).slice(0, 9 - pics.length);
+      file.value = '';
+      if (!files.length) return;
+      busy = true; sync();
+      Promise.all(files.map((f) => compressPic(f).catch(() => ''))).then((arr) => {
+        const ok = arr.filter(Boolean);
+        ok.forEach((src) => { if (pics.length < 9) pics.push(src); });
+        busy = false;
+        drawPics();
+        if (!ok.length) Miya.toast('这几张图读不出来');
+      });
+    });
+
+    send.addEventListener('click', () => {
+      const t = text.trim();
+      if (!t && !pics.length) { Miya.toast('写点什么再发吧'); return; }
+
+      const arr = load();
+      if (!findContact(arr, ME.id)) {
+        arr.push({ id: ME.id, name: ME.name, cls: 'is-a', note: '', number: '', messages: [], moments: [], ts: Date.now() });
+      }
+      findContact(arr, ME.id).moments.unshift({
+        id: 'my' + Date.now(),
+        ts: Date.now(),
+        time: '刚刚',
+        text: t,
+        images: pics.slice(),
+        likes: 0,
+        liked: false
+      });
+      try { save(arr); }
+      catch (e) { Miya.toast('图片太大，存不下了'); return; }
+
+      momentKw = '';
+      currentTab = 'moments';
+      Miya.toast('已发布');
+      location.hash = '#/app/chat';
+    });
+
+    drawPics();
+  }
+
+  function bindOpen(root) {
+    Miya.$$('[data-open]', root).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        location.hash = '#/app/chat/' + btn.dataset.open;
+      });
+    });
+  }
+
+/* ============ 4. 档案视图：同一个组件承载查看 / 编辑 / 新建 ============ */
+
+  /* float 用 Intl.supportedValuesOf('timeZone') 补全 IANA 全表，老浏览器退回常用表 */
+  const ARC_TIMEZONES = (function () {
+    const base = [
+      'UTC', 'Asia/Shanghai', 'Asia/Hong_Kong', 'Asia/Taipei', 'Asia/Tokyo', 'Asia/Seoul',
+      'Asia/Singapore', 'Asia/Bangkok', 'Asia/Kolkata', 'Asia/Dubai',
+      'Europe/London', 'Europe/Paris', 'Europe/Berlin', 'Europe/Moscow',
+      'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles',
+      'America/Sao_Paulo', 'Australia/Sydney', 'Pacific/Auckland'
+    ];
+    try {
+      if (typeof Intl.supportedValuesOf === 'function') {
+        const all = Intl.supportedValuesOf('timeZone');
+        if (all && all.length) return all;
+      }
+    } catch (e) { /* 忽略，用常用表 */ }
+    return base;
+  })();
+
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+
+  const ARC_CAM = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M3 8.5A1.5 1.5 0 0 1 4.5 7h2l1.2-1.8A1.5 1.5 0 0 1 8.9 4.5h6.2a1.5 1.5 0 0 1 1.2.7L17.5 7h2A1.5 1.5 0 0 1 21 8.5v9A1.5 1.5 0 0 1 19.5 19h-15A1.5 1.5 0 0 1 3 17.5z"/>' +
+    '<circle cx="12" cy="12.5" r="3.2"/></svg>';
+
+  /* 建档时随机生成伪微信号，表单只读，和 float 的 generateWechatID 一致 */
+  function genWechatID() {
+    const pre = ['138', '139', '150', '151', '158', '186', '188', '135', '136', '137', '182', '183', '189'];
+    let s = pre[Math.floor(Math.random() * pre.length)];
+    while (s.length < 11) s += Math.floor(Math.random() * 10);
+    return s;
+  }
+
+  function dateText(ts) {
+    if (!ts) return 'N/A';
+    const d = new Date(ts);
+    const p = (n) => (n < 10 ? '0' + n : '' + n);
+    return d.getFullYear() + '/' + p(d.getMonth() + 1) + '/' + p(d.getDate());
+  }
+
+  function normalizeTZ(v) {
+    if (!v) return '';
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: v });
+      return v;
+    } catch (e) { return ''; }
+  }
+
+  /* 头像压缩：1280/0.86 起，超 700k 字符逐级降档，存 WebP dataURL */
+  function fileToDataUrl(file, cb) {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = function () {
+      const steps = [[1280, 0.86], [1024, 0.8], [768, 0.74], [512, 0.66], [384, 0.6]];
+      let out = '';
+      for (let i = 0; i < steps.length; i++) {
+        const scale = Math.min(1, steps[i][0] / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const cv = document.createElement('canvas');
+        cv.width = w;
+        cv.height = h;
+        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+        try { out = cv.toDataURL('image/webp', steps[i][1]); } catch (e) { out = ''; }
+        if (!out) { try { out = cv.toDataURL('image/jpeg', steps[i][1]); } catch (e2) { out = ''; } }
+        if (out && out.length < 700000) break;
+      }
+      URL.revokeObjectURL(url);
+      cb(out);
+    };
+    img.onerror = function () { URL.revokeObjectURL(url); cb(''); };
+    img.src = url;
+  }
+
+  function fileToCallImage(file, cb) {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = function () {
+      const max = 1024;
+      const scale = Math.min(1, max / Math.max(img.width, img.height));
+      const w = Math.max(1, Math.round(img.width * scale));
+      const h = Math.max(1, Math.round(img.height * scale));
+      const cv = document.createElement('canvas');
+      cv.width = w;
+      cv.height = h;
+      cv.getContext('2d').drawImage(img, 0, 0, w, h);
+      let out = '';
+      try { out = cv.toDataURL('image/webp', 0.8); } catch (e) { out = ''; }
+      if (!out) { try { out = cv.toDataURL('image/jpeg', 0.8); } catch (e2) { out = ''; } }
+      URL.revokeObjectURL(url);
+      cb(out);
+    };
+    img.onerror = function () { URL.revokeObjectURL(url); cb(''); };
+    img.src = url;
+  }
+
+  function archiveView(host, id) {
+    enterFull();
+
+    const isNew = !id;
+    const list = load();
+    const origin = isNew
+      ? {
+        id: '',
+        name: '',
+        avatar: '',
+        wechatID: genWechatID(),
+        tags: [],
+        timeZone: '',
+        polaroidStyle: 0,
+        polaroidSize: 'random',
+        imageX: 50,
+        imageY: 50,
+        imageZoom: 1,
+        persona: '',
+        personality: '',
+        briefPersona: '',
+        cls: 'is-a',
+        online: true,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        messages: [],
+        moments: []
+      }
+      : findContact(list, id);
+
+    if (!origin) { location.hash = '#/app/chat'; return; }
+
+    let src = Object.assign({}, origin);
+    let form = Object.assign({}, origin);
+    let isEditing = isNew;
+    let step = 'sheet';
+    let greeting = '我是' + ME.name;
+
+    host.className = 'app-page oq-host';
+    host.innerHTML = [
+      '<div class="oq-app oq-arc">',
+      '  <header class="arc-top"><button class="arc-back" type="button" data-back aria-label="返回">' + chevronLeft() + '</button></header>',
+      '  <div class="arc-scroll" data-scroll></div>',
+      '  <div class="arc-foot" data-foot></div>',
+      '</div>'
+    ].join('');
+
+    const scroll = host.querySelector('[data-scroll]');
+    const foot = host.querySelector('[data-foot]');
+
+    function shortId(s) {
+      const t = String(s || 'DRAFT').replace(/[^0-9a-z_]/gi, '');
+      return (t.slice(0, 8) || 'DRAFT').toUpperCase();
+    }
+
+    function leave() {
+      if (isNew) {
+        currentTab = 'contacts';
+        location.hash = '#/app/chat';
+        return;
+      }
+      location.hash = '#/app/chat/' + src.id;
+    }
+
+    function dialog(title, tip, okText, onOk) {
+      const mask = document.createElement('div');
+      mask.className = 'arc-mask';
+      mask.innerHTML = [
+        '<div class="arc-dialog">',
+        '  <p>' + esc(title) + '</p>',
+        '  <span>' + esc(tip) + '</span>',
+        '  <div class="arc-dialog-btns">',
+        '    <button type="button" data-no>再想想</button>',
+        '    <button type="button" data-yes>' + esc(okText) + '</button>',
+        '  </div>',
+        '</div>'
+      ].join('');
+      host.appendChild(mask);
+      mask.querySelector('[data-no]').addEventListener('click', () => mask.remove());
+      mask.querySelector('[data-yes]').addEventListener('click', () => { mask.remove(); onOk(); });
+    }
+
+    function isDirty() {
+      const keys = ['name', 'avatar', 'tags', 'timeZone', 'polaroidStyle', 'polaroidSize',
+        'imageX', 'imageY', 'imageZoom', 'persona', 'personality', 'briefPersona'];
+      return keys.some((k) => JSON.stringify(form[k]) !== JSON.stringify(src[k]));
+    }
+
+    host.querySelector('[data-back]').addEventListener('click', () => {
+      if (step === 'greet') { finishChat(''); return; }
+      if (isEditing && isDirty()) {
+        dialog('还有没保存的改动', '现在离开会丢掉这次编辑的内容。', '放弃', () => {
+          if (src.id) { isEditing = false; form = Object.assign({}, src); paint(); }
+          else leave();
+        });
+        return;
+      }
+      if (isEditing && src.id) { isEditing = false; form = Object.assign({}, src); paint(); return; }
+      leave();
+    });
+
+    /* ---------- 渲染 ---------- */
+    function tagHTML(removable) {
+      return form.tags.map((t, i) =>
+        '<span class="arc-tag">' + esc(t) +
+        (removable ? '<button type="button" data-untag="' + i + '">×</button>' : '') +
+        '</span>'
+      ).join('');
+    }
+
+    function sheetHTML() {
+      const ratio = POLAROID_RATIOS[form.polaroidStyle] || POLAROID_RATIOS[0];
+      const pvH = Math.round(96 * ratio.h / ratio.w);
+      const edit = isEditing;
+
+      return [
+        '<section class="arc-sheet">',
+        '  <div class="arc-head">',
+        '    <h1 class="arc-h1' + (edit ? '' : ' is-view') + '">' + (edit ? 'EDITING ARCHIVE' : 'ARCHIVAL INFORMATION') + '</h1>',
+        '    <p class="arc-sub">THE INTELLIGENCE DATABASE</p>',
+        '    <span class="arc-id">ID: ' + esc(shortId(src.id || form.id)) + '</span>',
+        '    <span class="arc-stamp">CLASSIFIED</span>',
+        '  </div>',
+
+        '  <div class="arc-photo-row">',
+        '    <div class="arc-photo-wrap">',
+        '      <button class="arc-photo" type="button" data-photo' + (edit ? '' : ' disabled') + '>' +
+               (form.avatar
+                 ? '<img src="' + esc(form.avatar) + '" alt="">'
+                 : ARC_CAM + '<span>' + (edit ? 'Change Photo' : 'No Photo') + '</span>') +
+             '</button>',
+        edit ? '      <button class="arc-imgurl" type="button" data-imgurl>Use IMG URL</button>' : '',
+        '    </div>',
+        edit
+          ? [
+            '    <label class="arc-name">',
+            '      <span class="arc-label">TARGET NAME / CODENAME</span>',
+            '      <input type="text" data-name maxlength="16" placeholder="Name or Codename" value="' + esc(form.name) + '" autocomplete="off">',
+            '    </label>'
+          ].join('')
+          : [
+            '    <div class="arc-name">',
+            '      <span class="arc-label">TARGET NAME / CODENAME</span>',
+            '      <h2 class="arc-name-text">' + esc(form.name || 'UNNAMED') + '</h2>',
+            '    </div>'
+          ].join(''),
+        '  </div>',
+
+        '  <div class="arc-facts">',
+        '    <div><span class="arc-label">STATUS</span><b>' + (edit ? 'EDITING' : 'ACTIVE') + '</b></div>',
+        '    <div><span class="arc-label">WECHAT</span><b class="arc-ro">' + esc(form.wechatID || 'N/A') + '</b></div>',
+        '    <div><span class="arc-label">UPDATE</span><b>' + dateText(form.updatedAt) + '</b></div>',
+        '  </div>',
+
+        '  <div class="arc-row2">',
+        '    <div class="arc-tags">',
+        '      <span class="arc-label">TAGS</span>',
+        edit
+          ? '      <div class="arc-tagline"><input type="text" data-taginput maxlength="40" placeholder="Add tag..."><button class="arc-add" type="button" data-addtag>ADD</button></div>'
+          : '',
+        '      <div class="arc-taglist" data-taglist>' +
+               (form.tags.length ? tagHTML(edit) : (edit ? '' : '<span class="arc-na">N/A</span>')) +
+             '</div>',
+        '    </div>',
+        '    <div class="arc-tz">',
+        '      <span class="arc-label">TIMEZONE</span>',
+        edit
+          ? '      <button class="arc-box is-btn" type="button" data-tz>' + esc(form.timeZone || 'SYSTEM') + '</button>'
+          : '      <div class="arc-box">' + esc(form.timeZone || 'SYSTEM') + '</div>',
+        '    </div>',
+        '  </div>',
+
+        '  <div class="arc-ratio-row">',
+        '    <div class="arc-ratio">',
+        '      <span class="arc-label">PHOTO WALL RATIO</span>',
+        '      <div class="arc-chips">' + POLAROID_RATIOS.map((r, i) =>
+                 '<button class="arc-chip' + (form.polaroidStyle === i ? ' is-on' : '') + '" type="button" data-ratio="' + i + '">' + r.id + '</button>'
+               ).join('') + '</div>',
+        '      <span class="arc-label">CARD SIZE</span>',
+        '      <div class="arc-chips">' + SIZE_LABELS.map((s) =>
+                 '<button class="arc-chip' + (form.polaroidSize === s.id ? ' is-on' : '') + '" type="button" data-size="' + s.id + '">' + s.label + '</button>'
+               ).join('') + '</div>',
+        '      <span class="arc-hint">' + (edit ? (form.avatar ? '拖动预览调整取景 · 双指缩放' : '还没有照片，灰块就是占位') : '') + '</span>',
+        '    </div>',
+        '    <div class="arc-preview' + (edit ? ' is-edit' : '') + '" data-preview style="height:' + pvH + 'px">',
+        form.avatar
+          ? '<img class="arc-pv-img" data-pv src="' + esc(form.avatar) + '" style="object-position:' + form.imageX + '% ' + form.imageY + '%;transform:scale(' + form.imageZoom + ')" alt="">'
+          : '<span class="arc-pv-q">?</span>',
+        '    </div>',
+        '  </div>',
+
+        '  <div class="arc-block">',
+        '    <span class="arc-tab">PERSONA / TRAITS</span>',
+        edit
+          ? '    <textarea data-persona maxlength="1200" placeholder="Describe background, personality...">' + esc(form.persona) + '</textarea>'
+          : '    <p class="arc-text">' + (form.persona ? esc(form.persona) : '<i class="arc-na">NO DATA AVAILABLE.</i>') + '</p>',
+        '  </div>',
+
+        (edit || form.personality) ? [
+          '  <div class="arc-block">',
+          '    <span class="arc-tab">PERSONALITY</span>',
+          edit
+            ? '    <textarea data-personality maxlength="400" placeholder="Character personality traits...">' + esc(form.personality) + '</textarea>'
+            : '    <p class="arc-text">' + esc(form.personality) + '</p>',
+          '  </div>'
+        ].join('') : '',
+
+        (edit || form.briefPersona) ? [
+          '  <div class="arc-block">',
+          '    <span class="arc-tab">BRIEF PERSONA</span>',
+          edit
+            ? '    <textarea data-brief maxlength="300" placeholder="100-200 字简量人设，给同世界的角色防 OOC 用…">' + esc(form.briefPersona) + '</textarea>'
+            : '    <p class="arc-text">' + esc(form.briefPersona) + '</p>',
+          '  </div>'
+        ].join('') : '',
+
+        '</section>'
+      ].join('');
+    }
+
+    function greetHTML() {
+      return [
+        '<section class="arc-sheet">',
+        '  <div class="arc-head">',
+        '    <h1 class="arc-h1">FRIEND REQUEST</h1>',
+        '    <p class="arc-sub">SEND A GREETING</p>',
+        '    <span class="arc-id">TO: ' + esc(form.name || 'UNKNOWN') + '</span>',
+        '  </div>',
+        '  <div class="arc-block" style="border-top:0;padding-top:10px">',
+        '    <span class="arc-tab">MESSAGE</span>',
+        '    <textarea class="arc-ta" data-greeting maxlength="80">' + esc(greeting) + '</textarea>',
+        '  </div>',
+        '</section>'
+      ].join('');
+    }
+
+    /* ---------- 取景预览：拖动 / 捏合 / Ctrl+滚轮 ---------- */
+    function bindPreview() {
+      const box = scroll.querySelector('[data-preview]');
+      const pv = scroll.querySelector('[data-pv]');
+      if (!box || !pv) return;
+
+      const pointers = {};
+      let dragging = false;
+      let lx = 0;
+      let ly = 0;
+      let pinchStart = 0;
+      let zoomStart = 1;
+
+      function apply() {
+        pv.style.objectPosition = form.imageX + '% ' + form.imageY + '%';
+        pv.style.transform = 'scale(' + form.imageZoom + ')';
+      }
+
+      function up(e) {
+        delete pointers[e.pointerId];
+        if (!Object.keys(pointers).length) { dragging = false; pinchStart = 0; }
+      }
+
+      box.addEventListener('pointerdown', function (e) {
+        if (!isEditing) return;
+        pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+        const ids = Object.keys(pointers);
+        if (ids.length === 2) {
+          const a = pointers[ids[0]];
+          const b = pointers[ids[1]];
+          pinchStart = Math.hypot(a.x - b.x, a.y - b.y);
+          zoomStart = form.imageZoom;
+          dragging = false;
+        } else {
+          dragging = true;
+          lx = e.clientX;
+          ly = e.clientY;
+        }
+        try { box.setPointerCapture(e.pointerId); } catch (err) { /* 忽略 */ }
+      });
+
+      box.addEventListener('pointermove', function (e) {
+        if (!isEditing || !pointers[e.pointerId]) return;
+        pointers[e.pointerId] = { x: e.clientX, y: e.clientY };
+        const ids = Object.keys(pointers);
+
+        if (ids.length >= 2) {
+          const a = pointers[ids[0]];
+          const b = pointers[ids[1]];
+          const d = Math.hypot(a.x - b.x, a.y - b.y);
+          if (pinchStart > 0) {
+            form.imageZoom = clamp(+(zoomStart * (d / pinchStart)).toFixed(2), 1, 3);
+            apply();
+          }
+          return;
+        }
+
+        if (!dragging) return;
+        const r = box.getBoundingClientRect();
+        const dx = e.clientX - lx;
+        const dy = e.clientY - ly;
+        lx = e.clientX;
+        ly = e.clientY;
+        form.imageX = clamp(+(form.imageX - (dx / r.width) * 100).toFixed(1), 0, 100);
+        form.imageY = clamp(+(form.imageY - (dy / r.height) * 100).toFixed(1), 0, 100);
+        apply();
+      });
+
+      box.addEventListener('pointerup', up);
+      box.addEventListener('pointercancel', up);
+      box.addEventListener('pointerleave', up);
+      box.addEventListener('wheel', function (e) {
+        if (!isEditing || !e.ctrlKey) return;
+        e.preventDefault();
+        form.imageZoom = clamp(+(form.imageZoom - e.deltaY * 0.002).toFixed(2), 1, 3);
+        apply();
+      }, { passive: false });
+    }
+
+    /* ---------- 时区面板 ---------- */
+    function openTZ() {
+      const mask = document.createElement('div');
+      mask.className = 'arc-mask is-sheet';
+      mask.innerHTML = [
+        '<div class="arc-tzpanel">',
+        '  <div class="arc-tzhead"><span>TIMEZONE</span><button type="button" data-close aria-label="关闭">' + closeIcon() + '</button></div>',
+        '  <div class="arc-tzsearch"><input type="text" data-tzq placeholder="Filter zone..." autocomplete="off"></div>',
+        '  <div class="arc-tzlist" data-tzlist></div>',
+        '</div>'
+      ].join('');
+      host.appendChild(mask);
+
+      const listBox = mask.querySelector('[data-tzlist]');
+      const q = mask.querySelector('[data-tzq]');
+
+      function paintList() {
+        const kw = (q.value || '').trim().toLowerCase();
+        const rows = ['<button class="arc-tzitem' + (!form.timeZone ? ' is-on' : '') + '" type="button" data-tzpick="">SYSTEM<span>跟随系统</span></button>'];
+        ARC_TIMEZONES
+          .filter((z) => !kw || z.toLowerCase().replace(/_/g, ' ').indexOf(kw) >= 0)
+          .slice(0, 80)
+          .forEach((z) => {
+            rows.push('<button class="arc-tzitem' + (form.timeZone === z ? ' is-on' : '') + '" type="button" data-tzpick="' + esc(z) + '">' + esc(z) + '</button>');
+          });
+        listBox.innerHTML = rows.join('');
+      }
+
+      paintList();
+      q.addEventListener('input', paintList);
+      mask.querySelector('[data-close]').addEventListener('click', () => mask.remove());
+      mask.addEventListener('click', (e) => { if (e.target === mask) mask.remove(); });
+      listBox.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-tzpick]');
+        if (!b) return;
+        form.timeZone = b.dataset.tzpick || '';
+        mask.remove();
+        paint(true);
+      });
+      setTimeout(() => q.focus(), 60);
+    }
+
+    /* ---------- 绑定 ---------- */
+    function autoGrow(el) {
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight, 340) + 'px';
+    }
+
+    function bindSheet() {
+      bindPreview();
+      if (!isEditing) return;
+
+      const name = scroll.querySelector('[data-name]');
+      if (name) name.addEventListener('input', () => { form.name = name.value; });
+
+      const photo = scroll.querySelector('[data-photo]');
+      if (photo) {
+        photo.addEventListener('click', () => {
+          const input = document.createElement('input');
+          input.type = 'file';
+          input.accept = 'image/*';
+          input.addEventListener('change', () => {
+            const file = input.files && input.files[0];
+            if (!file) return;
+            Miya.toast('正在处理图片');
+            fileToDataUrl(file, (url) => {
+              if (!url) { Miya.toast('这张图读不出来'); return; }
+              form.avatar = url;
+              form.imageX = 50;
+              form.imageY = 50;
+              form.imageZoom = 1;
+              paint(true);
+            });
+          });
+          input.click();
+        });
+      }
+
+      const imgurl = scroll.querySelector('[data-imgurl]');
+      if (imgurl) {
+        imgurl.addEventListener('click', () => {
+          const url = window.prompt('粘贴图片地址（http / https）', /^data:/.test(form.avatar) ? '' : form.avatar);
+          if (url === null) return;
+          const v = url.trim();
+          if (v && !/^(data:image\/|https?:\/\/)/i.test(v)) {
+            Miya.toast('只认 http(s) 或图片 dataURL');
+            return;
+          }
+          form.avatar = v;
+          form.imageX = 50;
+          form.imageY = 50;
+          form.imageZoom = 1;
+          paint(true);
+        });
+      }
+
+      const ti = scroll.querySelector('[data-taginput]');
+      function addTags() {
+        const raw = (ti.value || '').trim();
+        if (!raw) return;
+        raw.split(/[,，;；\s]+/).map((s) => s.trim()).filter(Boolean).forEach((p) => {
+          if (form.tags.length < 8 && form.tags.indexOf(p) < 0) form.tags.push(p);
+        });
+        ti.value = '';
+        const box = scroll.querySelector('[data-taglist]');
+        if (box) box.innerHTML = tagHTML(true);
+        bindUntag();
+      }
+      if (ti) {
+        scroll.querySelector('[data-addtag]').addEventListener('click', addTags);
+        ti.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') { e.preventDefault(); addTags(); }
+        });
+        bindUntag();
+      }
+
+      const tz = scroll.querySelector('[data-tz]');
+      if (tz) tz.addEventListener('click', openTZ);
+
+      Miya.$$('[data-ratio]', scroll).forEach((b) => {
+        b.addEventListener('click', () => { form.polaroidStyle = Number(b.dataset.ratio); paint(true); });
+      });
+      Miya.$$('[data-size]', scroll).forEach((b) => {
+        b.addEventListener('click', () => { form.polaroidSize = b.dataset.size; paint(true); });
+      });
+
+      const persona = scroll.querySelector('[data-persona]');
+      if (persona) {
+        autoGrow(persona);
+        persona.addEventListener('input', () => { form.persona = persona.value; autoGrow(persona); });
+      }
+      const pers = scroll.querySelector('[data-personality]');
+      if (pers) {
+        autoGrow(pers);
+        pers.addEventListener('input', () => { form.personality = pers.value; autoGrow(pers); });
+      }
+      const brief = scroll.querySelector('[data-brief]');
+      if (brief) {
+        autoGrow(brief);
+        brief.addEventListener('input', () => { form.briefPersona = brief.value; autoGrow(brief); });
+      }
+    }
+
+    function bindUntag() {
+      Miya.$$('[data-untag]', scroll).forEach((b) => {
+        b.addEventListener('click', () => {
+          form.tags.splice(Number(b.dataset.untag), 1);
+          const box = scroll.querySelector('[data-taglist]');
+          if (box) box.innerHTML = tagHTML(true);
+          bindUntag();
+        });
+      });
+    }
+
+    /* ---------- 底部 ---------- */
+    function paintFoot() {
+      if (step === 'greet') {
+        foot.innerHTML = '<button class="arc-ghost" type="button" data-skip>跳过</button>' +
+          '<button class="arc-primary" type="button" data-send>发送</button>';
+        foot.querySelector('[data-skip]').addEventListener('click', () => finishChat(''));
+        foot.querySelector('[data-send]').addEventListener('click', () => {
+          const area = scroll.querySelector('[data-greeting]');
+          finishChat((area ? area.value : '').trim());
+        });
+        return;
+      }
+
+      if (isEditing) {
+        foot.innerHTML = '<button class="arc-ghost" type="button" data-cancel>取消</button>' +
+          '<button class="arc-primary" type="button" data-save>保存</button>';
+        foot.querySelector('[data-cancel]').addEventListener('click', () => {
+          if (isDirty()) {
+            dialog('还有没保存的改动', '取消会丢掉这次的编辑。', '放弃', () => {
+              if (src.id) { isEditing = false; form = Object.assign({}, src); paint(); }
+              else leave();
+            });
+          } else if (src.id) {
+            isEditing = false;
+            form = Object.assign({}, src);
+            paint();
+          } else {
+            leave();
+          }
+        });
+        foot.querySelector('[data-save]').addEventListener('click', commit);
+        return;
+      }
+
+      foot.innerHTML = [
+        '<button class="arc-ghost is-danger" type="button" data-del>删除</button>',
+        '<button class="arc-primary" type="button" data-edit>编辑档案</button>'
+      ].join('');
+
+      foot.querySelector('[data-edit]').addEventListener('click', () => {
+        isEditing = true;
+        form = Object.assign({}, src);
+        paint();
+      });
+      foot.querySelector('[data-del]').addEventListener('click', () => {
+        dialog('删掉「' + (src.name || 'UNNAMED') + '」？', '聊天记录和动态会一起消失，不能恢复。', '删除', () => {
+          const arr = load().filter((x) => x.id !== src.id);
+          save(arr);
+          Miya.toast('已删除');
+          currentTab = 'contacts';
+          location.hash = '#/app/chat';
+        });
+      });
+    }
+
+    /* ---------- 保存 ---------- */
+    function commit() {
+      const now = Date.now();
+      const clean = {
+        name: (form.name || '').trim() || src.name || 'UNNAMED',
+        avatar: form.avatar || '',
+        tags: form.tags.slice(0, 8),
+        timeZone: normalizeTZ(form.timeZone),
+        polaroidStyle: clamp(form.polaroidStyle | 0, 0, 4),
+        polaroidSize: form.polaroidSize || 'random',
+        imageX: clamp(Number(form.imageX) || 0, 0, 100),
+        imageY: clamp(Number(form.imageY) || 0, 0, 100),
+        imageZoom: clamp(Number(form.imageZoom) || 1, 1, 3),
+        persona: form.persona || '',
+        personality: form.personality || '',
+        briefPersona: form.briefPersona || ''
+      };
+
+      const arr = load();
+
+      if (isNew) {
+        const newId = 'char_' + now.toString(36);
+        const c = Object.assign({}, clean, {
+          id: newId,
+          wechatID: form.wechatID || genWechatID(),
+          cls: 'is-' + 'abc'[hash(clean.name) % 3],
+          online: true,
+          auto: true,
+          ts: now,
+          createdAt: now,
+          updatedAt: now,
+          messages: [],
+          moments: []
+        });
+        c.messages.push({
+          type: 'system',
+          text: ME.name + ' 已添加了 ' + c.name + '，现在可以开始聊天了。',
+          t: nowText(), ts: Date.now()
+        });
+        c.moments.push({
+          id: 'sys' + now, ts: now, time: '刚刚',
+          text: '加入了小手机', system: true, likes: 0, liked: false
+        });
+        arr.push(c);
+        save(arr);
+
+        src = c;
+        form = Object.assign({}, c);
+        isEditing = false;
+        Miya.toast('档案已保存');
+        step = 'greet';
+        paint();
+        return;
+      }
+
+      const idx = arr.findIndex((x) => x.id === src.id);
+      if (idx < 0) { leave(); return; }
+      arr[idx] = Object.assign({}, arr[idx], clean, { updatedAt: now });
+      save(arr);
+
+      src = Object.assign({}, arr[idx]);
+      form = Object.assign({}, arr[idx]);
+      isEditing = false;
+      Miya.toast('已保存');
+      paint();
+    }
+
+    function finishChat(text) {
+      const arr = load();
+      const i = arr.findIndex((x) => x.id === src.id);
+      if (i >= 0) {
+        arr[i].messages = arr[i].messages || [];
+        if (text) arr[i].messages.push({ from: 'me', type: 'text', text: text, t: nowText(), ts: Date.now() });
+        save(arr);
+      }
+      currentTab = 'chat';
+      location.hash = '#/app/chat/' + src.id;
+    }
+
+    function paint(keep) {
+      const top = scroll.scrollTop;
+      scroll.innerHTML = step === 'greet' ? greetHTML() : sheetHTML();
+      if (step === 'greet') {
+        const g = scroll.querySelector('[data-greeting]');
+        g.addEventListener('input', () => { greeting = g.value; });
+        setTimeout(() => g.focus(), 60);
+      } else {
+        bindSheet();
+      }
+      paintFoot();
+      scroll.scrollTop = keep ? top : 0;
+    }
+
+    paint();
+  }
+  /* ============ 5. 新的朋友 ============ */
+  function requestsView(host) {
+    enterFull();
+    host.className = 'app-page oq-host';
+    const list = Miya.store.get(REQ_KEY, []) || [];
+    const pending = list.filter((r) => r.status === 'pending');
+
+    host.innerHTML = [
+      '<div class="oq-app oq-new">',
+      '  <header class="oq-nav">',
+      '    <button class="oq-nav-btn" type="button" data-back>' + chevronLeft() + '</button>',
+      '    <div class="oq-nav-mid"><span class="oq-nav-name">新的朋友</span></div>',
+      '    <button class="oq-nav-btn is-end" type="button" data-new>添加</button>',
+      '  </header>',
+      '  <div class="oq-body" data-list>',
+      pending.length
+        ? pending.map((r) => [
+          '<div class="oq-item">',
+          '  <span class="oq-face is-a">' + esc(initial(r.name)) + '</span>',
+          '  <span class="oq-item-main">',
+          '    <span class="oq-item-top"><span class="oq-item-name">' + esc(r.name) + '</span>',
+          '      <span class="oq-item-time">' + esc(r.t || '') + '</span></span>',
+          '    <span class="oq-item-sub">' + esc(r.text || '请求添加你为朋友') + '</span>',
+          '  </span>',
+          '</div>'
+        ].join('')).join('')
+        : emptyBox('暂无新的朋友', '有人加你的时候会出现在这里'),
+      '  </div>',
+      '</div>'
+    ].join('');
+
+    host.querySelector('[data-back]').addEventListener('click', () => {
+      currentTab = 'contacts';
+      location.hash = '#/app/chat';
+    });
+    host.querySelector('[data-new]').addEventListener('click', () => {
+      location.hash = '#/app/chat/new';
+    });
+  }
+
+  /* ============ 6. 对话框 ============ */
+  function threadView(host, id) {
+    enterFull();
+    const c = findContact(load(), id);
+    if (!c) { location.hash = '#/app/chat'; return; }
+
+    host.className = 'app-page oq-host';
+    host.innerHTML = [
+      '<div class="oq-app oq-thread">',
+      '  <header class="oq-nav">',
+      '    <button class="oq-nav-btn" type="button" data-back aria-label="返回">' + chevronLeft() + '</button>',
+      '    <div class="oq-nav-mid" data-profile>',
+      '      <span class="oq-nav-name">' + esc(c.note || c.name) + '</span>',
+      '      <span class="oq-nav-state"><i class="oq-dot' + (c.online === false ? ' is-off' : '') + '"></i>' + (c.online === false ? '离线' : '在线') + '</span>',
+      '    </div>',
+      '    <div class="oq-nav-end">',
+      '      <button class="oq-nav-btn" type="button" data-call aria-label="语音通话">' + phoneIcon() + '</button>',
+      '      <button class="oq-nav-btn is-end" type="button" data-menu aria-label="更多">' + menuIcon() + '</button>',
+      '    </div>',
+      '  </header>',
+      '  <div class="oq-log" data-log></div>',
+      '  <div class="oq-bar" data-bar hidden></div>',
+      '  <div class="oq-compose">',
+      '    <form class="oq-field" data-form>',
+      '      <input type="text" name="text" placeholder="发消息…" autocomplete="off" maxlength="200">',
+      '      <button class="oq-reply" type="button" data-reply aria-label="让对方回一条" title="让对方回一条">' + replyIcon() + '</button>',
+      '      <button class="oq-send" type="submit" aria-label="发送" title="发送">' + sendIcon() + '</button>',
+      '    </form>',
+      '    <div class="oq-tools">',
+      '      <button class="oq-tool" type="button" data-act="voice" aria-label="语音">' + micIcon() + '</button>',
+      '      <button class="oq-tool" type="button" data-act="image" aria-label="图片">' + imageIcon() + '</button>',
+      '      <button class="oq-tool" type="button" data-act="camera" aria-label="相机">' + cameraIcon() + '</button>',
+      '      <button class="oq-tool" type="button" data-act="emoji" aria-label="表情">' + stickerIcon() + '</button>',
+      '      <button class="oq-tool" type="button" data-act="plus" aria-label="更多">' + plusCircle() + '</button>',
+      '    </div>',
+      '    <div class="oq-panel" data-panel hidden></div>',
+      '  </div>',
+      '  <input type="file" accept="image/*" data-pickimg hidden>',
+      '  <input type="file" data-pickfile hidden>',
+      '  <input type="file" accept="image/*" data-pickstk hidden>',
+      '</div>'
+    ].join('');
+
+    const log = host.querySelector('[data-log]');
+    let twOnce = null;
+
+    function renderLog() {
+      const fresh = findContact(load(), id);
+      if (!fresh) return;
+      const msgs = fresh.messages || [];
+      const parts = [];
+      if (!msgs.length) {
+        parts.push('<div class="oq-day">还没有消息，说点什么吧</div>');
+      } else {
+        parts.push('<div class="oq-day">今天</div>');
+        let prev = null;
+        msgs.forEach((m, i) => {
+          if (prev && gapMinutes(prev, m.t) >= 10) parts.push('<div class="oq-day">' + esc(m.t) + '</div>');
+          parts.push(rowHTML(fresh, m, i));
+          prev = m.t;
+        });
+      }
+      log.innerHTML = parts.join('');
+      log.scrollTop = log.scrollHeight;
+
+      /* 通话挂断后要刷新这一页（通话层不在路由里） */
+      Miya.refreshThread = () => {
+        if (document.body.contains(log) && location.hash.indexOf('/app/chat/' + id) >= 0) renderLog();
+      };
+
+      /* 逐字显示：只对刚收到的那条跑一次，重绘不重播 */
+      if (twOnce) {
+        const job = twOnce;
+        twOnce = null;
+        const node = log.querySelector('[data-msg="' + job.idx + '"] .oq-text');
+        if (node && node.textContent.length === job.len) {
+          const full = node.textContent;
+          let n = 0;
+          node.classList.add('is-typing-in');
+          const tick = () => {
+            n += 1 + Math.floor(Math.random() * 2);
+            node.textContent = full.slice(0, n);
+            log.scrollTop = log.scrollHeight;
+            if (n < full.length) setTimeout(tick, 42);
+            else node.classList.remove('is-typing-in');
+          };
+          tick();
+        }
+      }
+    }
+
+    host.querySelector('[data-back]').addEventListener('click', () => {
+      currentTab = 'chat';
+      location.hash = '#/app/chat';
+    });
+
+    host.querySelector('[data-profile]').addEventListener('click', () => {
+      location.hash = '#/app/chat/char/' + c.id;
+    });
+
+    host.querySelector('[data-menu]').addEventListener('click', () => {
+      location.hash = '#/app/chat/info/' + c.id;
+    });
+
+    const callBtn = host.querySelector('[data-call]');
+    if (callBtn) callBtn.addEventListener('click', () => {
+      if (c.blocked) { Miya.toast('你已把 TA 拉黑'); return; }
+      if (window.Miya && Miya.Call) Miya.Call.pick(c.id);
+      else Miya.toast('通话模块没加载');
+    });
+
+    /* ============ 输入栏：五个图标都真跑 ============ */
+    document.querySelectorAll('.oq-menu,.oq-mask,.oq-cam').forEach((n) => { n.remove(); });
+
+    const formEl = host.querySelector('[data-form]');
+    const inp = formEl.querySelector('input');
+    const replyBtn = host.querySelector('[data-reply]');
+    const barEl = host.querySelector('[data-bar]');
+    const panelEl = host.querySelector('[data-panel]');
+    const pickEl = host.querySelector('[data-pickimg]');
+    const voiceBtn = host.querySelector('[data-act="voice"]');
+    const pickFileEl = host.querySelector('[data-pickfile]');
+    const pickStk = host.querySelector('[data-pickstk]');
+
+    /* 自定义表情包：只存 dataURL 列表 */
+    const STK_KEY = 'chat.stickers.v1';
+    const loadStk = () => {
+      const v = Miya.store.get(STK_KEY, []);
+      return Array.isArray(v) ? v : [];
+    };
+
+    let quoting = null;
+    let editing = null;
+    let rec = null;
+    let recChunks = [];
+    let recStream = null;
+    let recT0 = 0;
+    let recTick = null;
+    let recCancel = false;
+    let holdY = 0;
+    let wantRec = false;
+
+    function commit(fn) {
+      const arr = load();
+      const t = findContact(arr, id);
+      if (!t) return;
+      const before = (t.messages || []).length;
+      fn(t);
+      /* 我这边一开口，主动消息的计时就从头来 */
+      if ((t.messages || []).slice(before).some((m) => m.from === 'me')) {
+        t.nudgeStage = 0;
+        if (t.nudgeOn) {
+          nudgeSet(id, {
+            base: Date.now(), stage: 0,
+            first: Math.max(10, Number(t.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000
+          });
+        }
+      }
+      t.ts = Date.now();
+      save(arr);
+      renderLog();
+    }
+
+    /* 发一条文字（引用/被拉黑/触发回复都在这里） */
+    function sendText(text) {
+      const arr = load();
+      const target = findContact(arr, id);
+      if (!target) return;
+      const q = quoting;
+      quoting = null;
+      editing = null;
+      paintBar();
+      target.messages.push({ from: 'me', type: 'text', text: text, t: nowText(), ts: Date.now(), quote: q || undefined });
+      target.ts = Date.now();
+      target.nudgeStage = 0;
+      save(arr);
+      if (target.nudgeOn) {
+        nudgeSet(id, {
+          base: Date.now(), stage: 0,
+          first: Math.max(10, Number(target.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000
+        });
+      }
+      renderLog();
+
+      if (target.blocked) {
+        const arr0 = load();
+        const t0 = findContact(arr0, id);
+        if (t0) {
+          t0.messages.push({ type: 'system', text: '消息已发出，但被对方拒收了。', t: nowText(), ts: Date.now() });
+          save(arr0);
+          renderLog();
+        }
+        return;
+      }
+      /* 发出去就完了，回不回由输入框右边那个「让对方回一条」决定 */
+    }
+
+    function paintBar() {
+      if (rec) {
+        barEl.hidden = false;
+        barEl.className = 'oq-bar is-rec';
+        barEl.innerHTML = '<div class="oq-bar-in"><b>录音中 ' + Math.floor((Date.now() - recT0) / 1000) + 's</b>' +
+          '<span>松手发送，上滑取消</span></div>';
+        return;
+      }
+      if (editing) {
+        barEl.hidden = false;
+        barEl.className = 'oq-bar';
+        barEl.innerHTML = '<div class="oq-bar-in"><b>编辑这条消息</b><span>' + esc(editing.text) + '</span></div>' +
+          '<button class="oq-bar-x" type="button" data-x aria-label="取消">' + closeIcon() + '</button>';
+        return;
+      }
+      if (quoting) {
+        barEl.hidden = false;
+        barEl.className = 'oq-bar';
+        barEl.innerHTML = '<div class="oq-bar-in"><b>引用 ' + esc(quoting.name) + '</b><span>' + esc(quoting.text) + '</span></div>' +
+          '<button class="oq-bar-x" type="button" data-x aria-label="取消">' + closeIcon() + '</button>';
+        return;
+      }
+      barEl.hidden = true;
+      barEl.className = 'oq-bar';
+      barEl.innerHTML = '';
+    }
+
+    barEl.addEventListener('click', (e) => {
+      if (!e.target.closest('[data-x]')) return;
+      editing = null;
+      quoting = null;
+      inp.value = '';
+      paintBar();
+    });
+
+    /* ---------- 底部面板：语音 / 表情包 / 更多 ---------- */
+    function paintPanel(kind, force) {
+      const cur = panelEl.dataset.kind || '';
+      if (!kind || (cur === kind && !force)) {
+        panelEl.hidden = true;
+        panelEl.dataset.kind = '';
+        panelEl.innerHTML = '';
+        return;
+      }
+      panelEl.dataset.kind = kind;
+      panelEl.hidden = false;
+
+      if (kind === 'voice') {
+        panelEl.className = 'oq-panel is-voice';
+        panelEl.innerHTML = [
+          '<button class="oq-hold" type="button" data-hold>',
+          '  <span>按住 说话</span>',
+          '  <i></i>',
+          '</button>',
+          '<div class="oq-vtype">',
+          '  <input type="text" placeholder="也可以打字发过去…" maxlength="200" data-vtext autocomplete="off">',
+          '  <button type="button" data-vsend aria-label="发送">' + sendIcon() + '</button>',
+          '</div>'
+        ].join('');
+      } else if (kind === 'sticker') {
+        const list = loadStk();
+        panelEl.className = 'oq-panel is-stk';
+        panelEl.innerHTML = '<div class="oq-stk-grid">' +
+          '<button class="oq-stk-add" type="button" data-stk-add aria-label="上传表情">' + plusIcon() + '</button>' +
+          list.map((src, i) => '<div class="oq-stk-cell">' +
+            '<button type="button" class="oq-stk-btn" data-stk="' + i + '"><img src="' + esc(src) + '" alt=""></button>' +
+            '<button type="button" class="oq-stk-del" data-stkdel="' + i + '" aria-label="删除">' + closeIcon() + '</button>' +
+            '</div>').join('') +
+          '</div>' +
+          (list.length ? '' : '<p class="oq-stk-empty">还没有表情，点左边 + 上传你自己的图</p>');
+      } else {
+        panelEl.className = 'oq-panel is-grid';
+        panelEl.innerHTML = [
+          ['doc', '文档文件', fileIcon()],
+          ['red', '红包', redIcon()],
+          ['mphone', 'TA的手机', mobileIcon()],
+          ['loc', '位置', locIcon()]
+        ].map((it) => '<button type="button" class="oq-grid-item" data-g="' + it[0] + '">' +
+          '<span class="oq-grid-ic">' + it[2] + '</span><b>' + it[1] + '</b></button>').join('');
+      }
+      log.scrollTop = log.scrollHeight;
+    }
+
+    panelEl.addEventListener('click', (e) => {
+      /* 上传表情 */
+      if (e.target.closest('[data-stk-add]')) { pickStk.click(); return; }
+
+      /* 删除表情 */
+      const del = e.target.closest('[data-stkdel]');
+      if (del) {
+        const list = loadStk();
+        list.splice(parseInt(del.dataset.stkdel, 10), 1);
+        Miya.store.set(STK_KEY, list);
+        paintPanel('sticker', true);
+        return;
+      }
+
+      /* 发一个表情 */
+      const st = e.target.closest('[data-stk]');
+      if (st) {
+        const src = loadStk()[parseInt(st.dataset.stk, 10)];
+        if (!src) return;
+        commit((t) => t.messages.push({ from: 'me', type: 'sticker', img: src, t: nowText(), ts: Date.now() }));
+        return;
+      }
+
+      /* 语音卡片里自己打字发 */
+      if (e.target.closest('[data-vsend]')) {
+        const vi = panelEl.querySelector('[data-vtext]');
+        const text = (vi && vi.value || '').trim();
+        if (!text) { Miya.toast('先写点什么'); return; }
+        vi.value = '';
+        sendText(text);
+        return;
+      }
+
+      const g = e.target.closest('[data-g]');
+      if (!g) return;
+      const k = g.dataset.g;
+      paintPanel(null);
+      if (k === 'doc') {
+        pickFileEl.click();
+      } else if (k === 'red') {
+        openRed();
+      } else if (k === 'mphone') {
+        openPhone();
+      } else if (k === 'loc') {
+        openLoc();
+      }
+    });
+
+    /* 按住说话 */
+    panelEl.addEventListener('pointerdown', (e) => {
+      const hold = e.target.closest('[data-hold]');
+      if (!hold) return;
+      e.preventDefault();
+      try { hold.setPointerCapture(e.pointerId); } catch (err) {}
+      holdY = e.clientY;
+      recCancel = false;
+      wantRec = true;
+      hold.classList.add('is-down');
+      hold.classList.remove('is-cancel');
+      startVoice();
+    });
+
+    panelEl.addEventListener('pointermove', (e) => {
+      const hold = e.target.closest('[data-hold]');
+      if (!hold || !rec) return;
+      const up = holdY - e.clientY;
+      if (up > 56 && !recCancel) {
+        recCancel = true;
+        hold.classList.add('is-cancel');
+      } else if (up <= 56 && recCancel) {
+        recCancel = false;
+        hold.classList.remove('is-cancel');
+      }
+    });
+
+    function endHold(e) {
+      wantRec = false;
+      const hold = panelEl.querySelector('[data-hold]');
+      if (hold) {
+        hold.classList.remove('is-down');
+        hold.classList.remove('is-cancel');
+      }
+      if (rec) {
+        const cancel = recCancel;
+        recCancel = false;
+        stopVoice(cancel);
+      }
+    }
+
+    panelEl.addEventListener('pointerup', endHold);
+    panelEl.addEventListener('pointercancel', () => {
+      recCancel = true;
+      endHold();
+    });
+
+    /* ---------- 图片 ---------- */
+    pickEl.addEventListener('change', () => {
+      const f = pickEl.files && pickEl.files[0];
+      pickEl.value = '';
+      if (!f) return;
+      fileToDataUrl(f, (out) => {
+        if (!out) { Miya.toast('这张图读不出来'); return; }
+        sendImage(out);
+      });
+    });
+
+    function sendImage(data) {
+      commit((t) => t.messages.push({ from: 'me', type: 'image', img: data, t: nowText(), ts: Date.now() }));
+    }
+
+    /* ---------- 表情包：上传自己的图 ---------- */
+    pickStk.addEventListener('change', () => {
+      const f = pickStk.files && pickStk.files[0];
+      pickStk.value = '';
+      if (!f) return;
+      const img = new Image();
+      const url = URL.createObjectURL(f);
+      img.onload = function () {
+        const max = 240;
+        const scale = Math.min(1, max / Math.max(img.width, img.height));
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
+        const cv = document.createElement('canvas');
+        cv.width = w;
+        cv.height = h;
+        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+        let out = '';
+        try { out = cv.toDataURL('image/webp', 0.9); } catch (e) { out = ''; }
+        if (!out) { try { out = cv.toDataURL('image/png'); } catch (e2) { out = ''; } }
+        URL.revokeObjectURL(url);
+        if (!out) { Miya.toast('这张图读不出来'); return; }
+        const list = loadStk();
+        if (list.length >= 60) { Miya.toast('最多存 60 个表情'); return; }
+        list.push(out);
+        Miya.store.set(STK_KEY, list);
+        paintPanel('sticker', true);
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); Miya.toast('这张图读不出来'); };
+      img.src = url;
+    });
+
+    /* ---------- 文档文件 ---------- */
+    pickFileEl.addEventListener('change', () => {
+      const f = pickFileEl.files && pickFileEl.files[0];
+      pickFileEl.value = '';
+      if (!f) return;
+      if (f.size > 2 * 1024 * 1024) { Miya.toast('文件超过 2MB，浏览器里存不下'); return; }
+      const fr = new FileReader();
+      fr.onload = () => {
+        commit((t) => t.messages.push({
+          from: 'me', type: 'file',
+          name: f.name, size: f.size, mime: f.type || '',
+          data: fr.result, t: nowText(), ts: Date.now()
+        }));
+      };
+      fr.onerror = () => Miya.toast('这个文件读不出来');
+      fr.readAsDataURL(f);
+    });
+
+    /* ---------- 通用底部卡片 ---------- */
+    function openSheet(html, cls) {
+      const mask = document.createElement('div');
+      mask.className = 'oq-sheet-mask';
+      const box = document.createElement('div');
+      box.className = 'oq-sheet' + (cls ? ' ' + cls : '');
+      box.innerHTML = html;
+      mask.appendChild(box);
+      document.body.appendChild(mask);
+      requestAnimationFrame(() => mask.classList.add('is-in'));
+      const close = () => {
+        mask.classList.remove('is-in');
+        setTimeout(() => { if (mask.parentNode) mask.parentNode.removeChild(mask); }, 180);
+      };
+      mask.addEventListener('click', (e) => {
+        if (e.target === mask || e.target.closest('[data-close]')) close();
+      });
+      return { mask: mask, box: box, close: close };
+    }
+
+    /* ---------- 红包 ---------- */
+    function openRedCard(m) {
+      openSheet([
+        '<div class="oq-red-detail">',
+        '  <span class="oq-red-face">' + esc((c.note || c.name || '红').slice(0, 1)) + '</span>',
+        '  <p>' + esc(m.note || '恭喜发财，大吉大利') + '</p>',
+        '  <b>¥' + esc(m.amount) + '</b>',
+        '  <em>已存入零钱</em>',
+        '</div>',
+        '<button class="oq-sheet-cancel" type="button" data-close>知道了</button>'
+      ].join(''), 'is-red');
+    }
+
+    function openRed() {
+      const sh = openSheet([
+        '<h3 class="oq-sheet-t">发红包</h3>',
+        '<div class="oq-red-amt"><span>¥</span><input type="text" inputmode="decimal" placeholder="0.00" data-red-amt></div>',
+        '<input class="oq-sheet-in" type="text" maxlength="16" value="恭喜发财，大吉大利" data-red-note>',
+        '<button class="oq-sheet-btn" type="button" data-red-go>塞钱进红包</button>',
+        '<button class="oq-sheet-cancel" type="button" data-close>取消</button>'
+      ].join(''));
+
+      sh.box.querySelector('[data-red-go]').addEventListener('click', () => {
+        const raw = (sh.box.querySelector('[data-red-amt]').value || '').trim();
+        const num = parseFloat(raw);
+        if (!num || num <= 0) { Miya.toast('金额要大于 0'); return; }
+        if (num > 2000) { Miya.toast('单个红包最多 2000'); return; }
+        const note = (sh.box.querySelector('[data-red-note]').value || '').trim() || '恭喜发财，大吉大利';
+        sh.close();
+        commit((t) => t.messages.push({ from: 'me', type: 'red', amount: num.toFixed(2), note: note, t: nowText(), ts: Date.now() }));
+      });
+    }
+
+    /* ---------- 位置 ---------- */
+    function openLoc() {
+      const sh = openSheet([
+        '<h3 class="oq-sheet-t">发送位置</h3>',
+        '<input class="oq-sheet-in" type="text" maxlength="24" placeholder="地点名称，比如「钟楼」" data-loc-name>',
+        '<p class="oq-sheet-tip" data-loc-tip>正在取当前位置…</p>',
+        '<button class="oq-sheet-btn" type="button" data-loc-go>发送</button>',
+        '<button class="oq-sheet-cancel" type="button" data-close>取消</button>'
+      ].join(''));
+
+      let coords = '';
+      const tip = sh.box.querySelector('[data-loc-tip]');
+      if (navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (p) => {
+            coords = p.coords.latitude.toFixed(4) + ', ' + p.coords.longitude.toFixed(4);
+            if (tip) tip.textContent = '当前位置 ' + coords;
+          },
+          () => { if (tip) tip.textContent = '拿不到定位，只发地名也可以'; },
+          { timeout: 6000 }
+        );
+      } else if (tip) {
+        tip.textContent = '这台设备不支持定位，只发地名也可以';
+      }
+
+      sh.box.querySelector('[data-loc-go]').addEventListener('click', () => {
+        const place = (sh.box.querySelector('[data-loc-name]').value || '').trim();
+        if (!place) { Miya.toast('写个地名吧'); return; }
+        sh.close();
+        commit((t) => t.messages.push({ from: 'me', type: 'location', place: place, addr: coords, t: nowText(), ts: Date.now() }));
+      });
+    }
+
+    /* ---------- TA 的手机（只读） ---------- */
+    function mpRow(m) {
+      if (m.type === 'system') return '<div class="oq-mp-sys">' + esc(m.text) + '</div>';
+      if (m.retracted) return '<div class="oq-mp-sys">' + (m.from === 'me' ? '你' : 'TA') + '撤回了一条消息</div>';
+      const mine = m.from === 'me';
+      let body = '';
+      if (m.type === 'image') body = '<img class="oq-mp-img" src="' + esc(m.img || '') + '" alt="">';
+      else if (m.type === 'sticker') body = '<img class="oq-mp-stk" src="' + esc(m.img || '') + '" alt="">';
+      else if (m.type === 'voice') body = '<span class="oq-mp-mini">语音 ' + esc(m.dur) + '"</span>';
+      else if (m.type === 'file') body = '<span class="oq-mp-mini">' + esc(m.name) + '</span>';
+      else if (m.type === 'red') body = '<span class="oq-mp-mini">红包 ¥' + esc(m.amount) + '</span>';
+      else if (m.type === 'location') body = '<span class="oq-mp-mini">位置 ' + esc(m.place) + '</span>';
+      else body = esc(m.text || '');
+      return '<div class="oq-mp-row ' + (mine ? 'me' : 'them') + '"><div class="oq-mp-bubble">' + body + '</div></div>';
+    }
+
+    function openPhone() {
+      const c2 = findContact(load(), id) || c;
+      const name = c2.note || c2.name || 'TA';
+      const msgs = c2.messages || [];
+      const last = msgs.slice(-3).reverse();
+
+      const sh = openSheet('', 'is-phone');
+
+      const home = () => {
+        sh.box.innerHTML = [
+          '<div class="oq-mp">',
+          '  <div class="oq-mp-status"><span>' + nowText() + '</span><span class="oq-mp-bat"><i></i></span></div>',
+          '  <div class="oq-mp-clock"><b>' + nowText() + '</b><span>12月5日 星期六</span></div>',
+          '  <div class="oq-mp-apps">',
+          '    <button class="oq-mp-app" type="button" data-mp-chat>',
+          '      <span class="oq-mp-ic">' + msgIcon() + '</span><b>信息</b>',
+          (last.length ? '<em>' + last.length + '</em>' : ''),
+          '    </button>',
+          '  </div>',
+          '  <div class="oq-mp-foot">' + esc(name) + ' 的手机 · 只能看</div>',
+          '</div>',
+          '<button class="oq-sheet-cancel" type="button" data-close>收起</button>'
+        ].join('');
+        const btn = sh.box.querySelector('[data-mp-chat]');
+        if (btn) btn.addEventListener('click', chat);
+      };
+
+      const chat = () => {
+        sh.box.classList.add('is-chat');
+        sh.box.innerHTML = [
+          '<div class="oq-mp-nav"><button type="button" data-mp-back aria-label="返回">' + chevronLeft() + '</button>' +
+          '<span>' + esc(name) + '</span><i></i></div>',
+          '<div class="oq-mp-log">',
+          (msgs.length ? msgs.map(mpRow).join('') : '<div class="oq-mp-sys">还没有聊天记录</div>'),
+          '</div>',
+          '<div class="oq-mp-note">这是 TA 手机里和你的对话，只读</div>'
+        ].join('');
+        const back = sh.box.querySelector('[data-mp-back]');
+        if (back) back.addEventListener('click', () => { sh.box.classList.remove('is-chat'); home(); });
+        const lg = sh.box.querySelector('.oq-mp-log');
+        if (lg) lg.scrollTop = lg.scrollHeight;
+      };
+
+      home();
+    }
+
+    /* ---------- 相机 ---------- */
+    async function openCamera() {
+      let stream = null;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'user' } }, audio: false });
+      } catch (e1) {
+        try { stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false }); }
+        catch (e2) { Miya.toast('没拿到摄像头权限'); return; }
+      }
+      const box = document.createElement('div');
+      box.className = 'oq-cam';
+      box.innerHTML = '<video autoplay playsinline muted></video>' +
+        '<div class="oq-cam-bar">' +
+        '<button class="oq-cam-x" type="button" data-cam-x aria-label="取消">' + closeIcon() + '</button>' +
+        '<button class="oq-cam-shot" type="button" data-cam-shot aria-label="拍照"><i></i></button>' +
+        '<span class="oq-cam-gap"></span>' +
+        '</div>';
+      document.body.appendChild(box);
+
+      const v = box.querySelector('video');
+      v.srcObject = stream;
+
+      const stop = () => {
+        stream.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} });
+        if (box.parentNode) box.parentNode.removeChild(box);
+      };
+      box.querySelector('[data-cam-x]').addEventListener('click', stop);
+      box.querySelector('[data-cam-shot]').addEventListener('click', () => {
+        const w = v.videoWidth || 720;
+        const h = v.videoHeight || 960;
+        const scale = Math.min(1, 1024 / Math.max(w, h));
+        const cv = document.createElement('canvas');
+        cv.width = Math.max(1, Math.round(w * scale));
+        cv.height = Math.max(1, Math.round(h * scale));
+        cv.getContext('2d').drawImage(v, 0, 0, cv.width, cv.height);
+        let out = '';
+        try { out = cv.toDataURL('image/jpeg', 0.88); } catch (e) { out = ''; }
+        stop();
+        if (!out) { Miya.toast('拍照失败了'); return; }
+        sendImage(out);
+      });
+    }
+
+    /* ---------- 语音条：按住说话，松手发送，上滑取消 ---------- */
+    function stopRecStream() {
+      if (recStream) {
+        recStream.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} });
+        recStream = null;
+      }
+      clearInterval(recTick);
+      recTick = null;
+    }
+
+    async function startVoice() {
+      if (rec) return;
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+        Miya.toast('这个浏览器录不了音，用文字吧');
+        return;
+      }
+      try {
+        recStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      } catch (e) {
+        Miya.toast('没拿到麦克风权限');
+        return;
+      }
+      /* 授权弹窗期间手指已经松了：不录 */
+      if (!wantRec) {
+        stopRecStream();
+        return;
+      }
+      recChunks = [];
+      recT0 = Date.now();
+      let mr = null;
+      try { mr = new MediaRecorder(recStream); }
+      catch (e) { stopRecStream(); Miya.toast('录音起不来'); return; }
+      rec = mr;
+      voiceBtn.classList.add('is-rec');
+
+      mr.ondataavailable = (ev) => { if (ev.data && ev.data.size) recChunks.push(ev.data); };
+      mr.onstop = () => {
+        const dur = Math.max(1, Math.round((Date.now() - recT0) / 1000));
+        const type = mr.mimeType || 'audio/webm';
+        const blob = new Blob(recChunks, { type: type });
+        const cancelled = !!mr.cancelled;
+        recChunks = [];
+        rec = null;
+        voiceBtn.classList.remove('is-rec');
+        stopRecStream();
+        paintBar();
+        if (cancelled) { Miya.toast('已取消'); return; }
+        if (!blob.size) { Miya.toast('这段没录到声音'); return; }
+        const fr = new FileReader();
+        fr.onload = () => {
+          commit((t) => t.messages.push({ from: 'me', type: 'voice', dur: dur, audio: fr.result, t: nowText(), ts: Date.now() }));
+        };
+        fr.readAsDataURL(blob);
+      };
+
+      try { mr.start(); } catch (e) { rec = null; stopRecStream(); Miya.toast('录音起不来'); return; }
+      paintBar();
+      recTick = setInterval(paintBar, 500);
+      setTimeout(() => { if (rec && rec === mr) { try { mr.stop(); } catch (e) {} } }, 30000);
+    }
+
+    function stopVoice(cancel) {
+      if (!rec) return;
+      if (cancel) rec.cancelled = true;
+      try { rec.stop(); } catch (e) {}
+      paintBar();
+    }
+
+    /* ---------- 长按悬浮菜单 ---------- */
+    let menuEl = null;
+    let menuMask = null;
+    let lpTimer = null;
+    let lpFrom = null;
+    let lpFired = false;
+    let lpAt = 0;
+
+    function closeMenu() {
+      clearTimeout(lpTimer);
+      lpTimer = null;
+      lpFrom = null;
+      if (menuEl && menuEl.parentNode) menuEl.parentNode.removeChild(menuEl);
+      if (menuMask && menuMask.parentNode) menuMask.parentNode.removeChild(menuMask);
+      menuEl = null;
+      menuMask = null;
+    }
+
+    function copyText(s) {
+      const fb = () => {
+        const ta = document.createElement('textarea');
+        ta.value = s;
+        ta.style.position = 'fixed';
+        ta.style.top = '-999px';
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        document.body.removeChild(ta);
+        Miya.toast(ok ? '已复制' : '复制失败');
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(s).then(() => Miya.toast('已复制'), fb);
+      } else fb();
+    }
+
+    function menuItem(k, label, danger) {
+      return '<button type="button" class="oq-menu-item' + (danger ? ' is-danger' : '') +
+        '" data-m="' + k + '">' + label + '</button>';
+    }
+
+    function openMenu(idx, x, y) {
+      closeMenu();
+      const t = findContact(load(), id);
+      if (!t) return;
+      const m = (t.messages || [])[idx];
+      if (!m || m.type === 'system' || m.retracted) return;
+      const mine = m.from === 'me';
+
+      let html = '';
+      if ((m.type === 'image' || m.type === 'sticker') && m.img) html += menuItem('savephoto', '存入相册');
+      if (m.type === 'text') html += menuItem('copy', '复制');
+      html += menuItem('quote', '引用');
+      if (mine && m.type === 'text') html += menuItem('edit', '编辑');
+      if (mine) html += menuItem('retract', '撤回');
+      if (!mine && m.type === 'text') html += menuItem('retry', '重新回复');
+      html += '<i class="oq-menu-hr"></i>';
+      html += menuItem('del', '删除', true);
+      html += menuItem('delAfter', '删除以下', true);
+
+      const mask = document.createElement('div');
+      mask.className = 'oq-mask';
+      mask.addEventListener('click', closeMenu);
+      document.body.appendChild(mask);
+      menuMask = mask;
+
+      const el = document.createElement('div');
+      el.className = 'oq-menu';
+      el.innerHTML = html + '<i class="oq-menu-tri"></i>';
+      document.body.appendChild(el);
+      menuEl = el;
+
+      const r = el.getBoundingClientRect();
+      let left = x - r.width / 2;
+      left = Math.max(8, Math.min(window.innerWidth - r.width - 8, left));
+      let top = y - r.height - 14;
+      if (top < 10) {
+        top = y + 20;
+        el.classList.add('is-below');
+      }
+      el.style.left = Math.round(left) + 'px';
+      el.style.top = Math.round(top) + 'px';
+
+      const tri = el.querySelector('.oq-menu-tri');
+      const tx = Math.max(16, Math.min(r.width - 16, x - left));
+      tri.style.left = Math.round(tx - 6) + 'px';
+
+      el.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-m]');
+        if (!b) return;
+        closeMenu();
+        runMenuAction(b.dataset.m, idx, t);
+      });
+    }
+
+    function runMenuAction(act, idx, t) {
+      const m = (t.messages || [])[idx];
+      if (!m) return;
+
+      if (act === 'copy') { copyText(m.text || ''); return; }
+
+      if (act === 'savephoto') {
+        if (!Miya.Photos) { Miya.toast('相册还没加载好'); return; }
+        Miya.Photos.save(m.img, { kind: 'chat', name: t.name }).catch((err) => {
+          Miya.toast('没存上：' + String((err && err.message) || err));
+        });
+        return;
+      }
+
+      if (act === 'quote') {
+        const label = m.type === 'voice' ? '[语音]' : m.type === 'image' ? '[图片]' : m.text || '';
+        quoting = { name: m.from === 'me' ? ME.name : (t.note || t.name), text: label };
+        editing = null;
+        paintBar();
+        inp.focus();
+        return;
+      }
+
+      if (act === 'edit') {
+        editing = { idx: idx, text: m.text || '' };
+        quoting = null;
+        paintBar();
+        inp.value = m.text || '';
+        inp.focus();
+        return;
+      }
+
+      if (act === 'retract') {
+        commit((x) => { const mm = x.messages[idx]; if (mm) mm.retracted = true; });
+        Miya.toast('已撤回');
+        return;
+      }
+
+      if (act === 'retry') {
+        let last = '';
+        for (let k = idx - 1; k >= 0; k--) {
+          const mm = t.messages[k];
+          if (mm && mm.from === 'me' && mm.type === 'text' && !mm.retracted) { last = mm.text || ''; break; }
+        }
+        commit((x) => { x.messages.splice(idx); });
+        if (last) {
+          inp.value = last;
+          inp.focus();
+          Miya.toast('已删掉这条，要说的话放进输入框了');
+        } else {
+          Miya.toast('已删除');
+        }
+        return;
+      }
+
+      if (act === 'del') { commit((x) => { x.messages.splice(idx, 1); }); return; }
+
+      if (act === 'delAfter') {
+        commit((x) => { x.messages.splice(idx); });
+        Miya.toast('已删除这条及之后');
+      }
+    }
+
+    log.addEventListener('pointerdown', (e) => {
+      if (menuEl) { closeMenu(); return; }
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const row = e.target.closest('.oq-row[data-msg]');
+      if (!row) return;
+      const idx = parseInt(row.dataset.msg, 10);
+      if (isNaN(idx)) return;
+      lpFrom = { x: e.clientX, y: e.clientY };
+      lpFired = false;
+      clearTimeout(lpTimer);
+      lpTimer = setTimeout(() => {
+        lpTimer = null;
+        if (!lpFrom) return;
+        const px = lpFrom.x;
+        const py = lpFrom.y;
+        lpFired = true;
+        lpAt = Date.now();
+        openMenu(idx, px, py);
+      }, 500);
+    });
+
+    log.addEventListener('pointermove', (e) => {
+      if (!lpFrom) return;
+      if (Math.abs(e.clientX - lpFrom.x) > 10 || Math.abs(e.clientY - lpFrom.y) > 10) {
+        clearTimeout(lpTimer);
+        lpTimer = null;
+        lpFrom = null;
+      }
+    });
+
+    ['pointerup', 'pointercancel', 'pointerleave'].forEach((ev) => {
+      log.addEventListener(ev, () => {
+        clearTimeout(lpTimer);
+        lpTimer = null;
+        lpFrom = null;
+      });
+    });
+
+    log.addEventListener('contextmenu', (e) => {
+      const row = e.target.closest('.oq-row[data-msg]');
+      if (!row) return;
+      e.preventDefault();
+      const idx = parseInt(row.dataset.msg, 10);
+      if (!isNaN(idx)) openMenu(idx, e.clientX, e.clientY);
+    });
+
+    /* ---------- 工具按钮分发 ---------- */
+    Miya.$$('[data-act]', host).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.act;
+        if (k === 'voice') {
+          paintPanel('voice');
+        } else if (k === 'image') {
+          pickEl.click();
+        } else if (k === 'camera') {
+          openCamera();
+        } else if (k === 'emoji') {
+          paintPanel('sticker');
+        } else if (k === 'plus') {
+          paintPanel('plus');
+        }
+      });
+    });
+
+    /* ---------- 对方回复（发送文字/图片/语音都走这里） ---------- */
+    /* 聊天里张口要照片，就让 TA 拍一张发过来（不放按钮） */
+    let photoBusy = false;
+
+    function photoAsk(t) {
+      const list = (t && t.messages) || [];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const m = list[i];
+        if (m.from !== 'me') continue;
+        if (m.type !== 'text' || m.ph) return '';
+        const s = String(m.text || '');
+        /* 得是「跟对方要照片」的口气，随口提一句不算 */
+        if (!/你|吗|吧|呢|？|\?|给我/.test(s)) return '';
+        const want = /(发|拍|来|给|想看|看看|有没有).{0,6}(照片|自拍|图|一张)/.test(s) ||
+          /(自拍|合照|合影)/.test(s) || /看看你/.test(s);
+        if (!want) return '';
+        const kind = /合照|合影|一起拍|一起照/.test(s) ? 'both'
+          : /拍我|拍一下我|拍张我|给我拍/.test(s) ? 'you'
+            : 'self';
+        return { idx: i, kind: kind };
+      }
+      return '';
+    }
+
+    function maybePhoto() {
+      if (photoBusy) return;
+      if (!Miya.Face || !Miya.api.ready('image')) return;
+      const t = findContact(load(), id);
+      if (!t) return;
+      const ask = photoAsk(t);
+      if (!ask) return;
+      if (!Miya.Face.has(id) && !Miya.Face.has('me')) return;
+
+      photoBusy = true;
+      /* 这条消息打过标记，别再出第二张 */
+      commit((tt) => { if (tt.messages[ask.idx]) tt.messages[ask.idx].ph = ask.kind; });
+      Miya.toast('TA 正在拍…');
+
+      const cName = t.note || t.name || 'TA';
+      Miya.Face.make({
+        refs: ask.kind === 'self' ? [id] : ['me', id],
+        meKey: ask.kind !== 'self',
+        otherKey: id,
+        meName: ME.name,
+        otherName: cName,
+        scene: Miya.Face.shut(ask.kind, { cName: cName, meName: ME.name }),
+        log: () => {}
+      }).then((src) => {
+        photoBusy = false;
+        commit((tt) => tt.messages.push({
+          from: 'them', type: 'image', img: src,
+          t: nowText(), ts: Date.now()
+        }));
+        if (Miya.Photos) {
+          Miya.Photos.save(src, { name: ask.kind === 'both' ? '合照' : '照片', kind: 'ai' }).catch(() => {});
+        }
+      }).catch((err) => {
+        photoBusy = false;
+        Miya.toast('照片没拍成：' + String((err && err.message) || err).slice(0, 30));
+      });
+    }
+
+    async function requestReply() {
+      if (sending) return;
+      const t0 = findContact(load(), id);
+      if (!t0 || t0.blocked) return;
+
+      sending = true;
+      if (replyBtn) replyBtn.classList.add('is-busy');
+      const typing = document.createElement('div');
+      typing.className = 'oq-row them';
+      typing.innerHTML = avatar(t0) + '<div class="oq-cell"><div class="oq-bubble is-typing"><i></i><i></i><i></i></div></div>';
+      log.appendChild(typing);
+      log.scrollTop = log.scrollHeight;
+
+      const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
+      const messages = buildFor(t0, memoHistory(t0, budget));
+
+      const started = Date.now();
+      const result = await askAI(messages, (window.Miya && Miya.World) ? Miya.World.sampling() : null);
+      const waited = Date.now() - started;
+      if (waited < 700) await new Promise((r) => setTimeout(r, 700 - waited));
+
+      sending = false;
+      if (replyBtn) replyBtn.classList.remove('is-busy');
+      if (typing.parentNode) typing.parentNode.removeChild(typing);
+      if (!document.body.contains(log)) return;
+
+      if (!result.reply) {
+        Miya.toast(result.error === 'not_configured' ? '后端还没配 key'
+          : result.error === 'offline' ? '后端函数没起来'
+            : result.error === 'timeout' ? '对方想了太久'
+              : '对方还没上线');
+        return;
+      }
+
+      const parsed = (window.Miya && Miya.World)
+        ? Miya.World.parseReply(result.reply, t0.name)
+        : { text: result.reply, status: '', inner: '', think: '' };
+      if (!parsed.text) return;
+
+      const arr2 = load();
+      const t2 = findContact(arr2, id);
+      if (!t2) return;
+      t2.messages.push({
+        from: 'them', type: 'text', text: parsed.text,
+        st: parsed.status || '', inner: parsed.inner || '',
+        think: parsed.think || '',
+        t: nowText(), ts: Date.now()
+      });
+      t2.ts = Date.now();
+      memoOf(t2).turns = (memoOf(t2).turns || 0) + 1;
+      save(arr2);
+      /* TA 回过话了，这一轮「主动再说一句」就作废 */
+      nudgeDrop(id);
+      maybeMemo(id);
+
+      twOnce = optOn(t2, 'typewriter') ? { idx: t2.messages.length - 1, len: parsed.text.length } : null;
+      renderLog();
+
+      /* 我要是张口要了照片，TA 说完话再看心情拍一张 */
+      maybePhoto();
+    }
+
+    let playing = null;
+
+    log.addEventListener('click', (e) => {
+      /* 长按刚弹过菜单：这一次 click 是抬手带出来的，吞掉 */
+      if (lpFired && Date.now() - lpAt < 800) { lpFired = false; return; }
+
+      const play = e.target.closest('[data-play]');
+      if (play) {
+        const tt = findContact(load(), id);
+        const idx = parseInt(play.dataset.play, 10);
+        const mm = tt && tt.messages && tt.messages[idx];
+        if (mm && mm.audio) {
+          try {
+            if (playing) { playing.pause(); playing = null; }
+            playing = new Audio(mm.audio);
+            playing.play().catch(() => Miya.toast('这段放不出来'));
+          } catch (err) { Miya.toast('这段放不出来'); }
+        }
+        return;
+      }
+
+      const voice = e.target.closest('[data-voice]');
+      if (voice) Miya.toast('语音 ' + voice.dataset.voice + '" · 播放中…');
+
+      /* 文档：点一下另存 */
+      const fileEl = e.target.closest('[data-file]');
+      if (fileEl) {
+        const tt = findContact(load(), id);
+        const fm = tt && tt.messages && tt.messages[parseInt(fileEl.dataset.file, 10)];
+        if (fm && fm.data) {
+          const a = document.createElement('a');
+          a.href = fm.data;
+          a.download = fm.name || 'file';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          Miya.toast('已另存一份');
+        }
+        return;
+      }
+
+      /* 红包：点开看领取详情 */
+      const redEl = e.target.closest('[data-red]');
+      if (redEl) {
+        const tt = findContact(load(), id);
+        const rm = tt && tt.messages && tt.messages[parseInt(redEl.dataset.red, 10)];
+        if (rm) openRedCard(rm);
+        return;
+      }
+
+      const st = e.target.closest('[data-st]');
+      if (st) {
+        const box = st.parentNode.querySelector('.oq-inner');
+        if (!box) return;
+        box.hidden = !box.hidden;
+        st.classList.toggle('is-open', !box.hidden);
+      }
+
+      /* 思维链 */
+      const th = e.target.closest('[data-think]');
+      if (th) {
+        const box = th.parentNode.querySelector('.oq-think');
+        if (!box) return;
+        box.hidden = !box.hidden;
+        th.classList.toggle('is-open', !box.hidden);
+      }
+    });
+
+    const form = host.querySelector('[data-form]');
+    let sending = false;
+
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+
+      const input = form.querySelector('input');
+      const text = input.value.trim();
+      if (!text) return;
+
+      /* 编辑态：替换原消息，不发新消息、不触发回复 */
+      if (editing) {
+        const k = editing.idx;
+        editing = null;
+        paintBar();
+        input.value = '';
+        commit((t) => {
+          const mm = t.messages[k];
+          if (mm) { mm.text = text; mm.edited = true; }
+        });
+        return;
+      }
+
+      input.value = '';
+      panelEl.hidden = true;
+      panelEl.dataset.kind = '';
+      sendText(text);
+    });
+
+    /* 第二个按钮：不发送任何内容，只是让对方开口回一条 */
+    if (replyBtn) {
+      replyBtn.addEventListener('click', () => {
+        if (sending) { Miya.toast('还在等上一条'); return; }
+        const t0 = findContact(load(), id);
+        if (!t0) return;
+        if (t0.blocked) { Miya.toast('对方把你拉黑了'); return; }
+        if (t0.auto === false) { Miya.toast('这个人的回复开关是关的'); return; }
+        if (!(t0.messages || []).some((m) => m.from === 'me')) { Miya.toast('先说点什么吧'); return; }
+        requestReply();
+      });
+    }
+
+    if (c.chatBg) log.style.backgroundImage = 'url("' + c.chatBg + '")';
+
+    renderLog();
+
+    /* 主动消息要用它把新气泡直接刷进来 */
+    liveThread = { id: id, render: renderLog, log: log };
+
+    /* 进来就算看过了 */
+    if (c.unread) {
+      const arr0 = load();
+      const t0 = findContact(arr0, id);
+      if (t0) { t0.unread = 0; save(arr0); }
+    }
+
+    /* 从「查找聊天记录」跳回来：滚到那条并闪一下 */
+    if (ciJump && ciJump.id === id) {
+      const target = ciJump.idx;
+      ciJump = null;
+      const node = log.querySelector('[data-msg="' + target + '"]');
+      if (node) {
+        node.scrollIntoView({ block: 'center' });
+        node.classList.add('is-hit');
+        setTimeout(() => node.classList.remove('is-hit'), 1600);
+      }
+    }
+  }
+
+  /* ================= 聊天信息（会话设置面板） ================= */
+  /* 只留这套单机架构里真能改行为的项。float 的状态栏、双语、流式、
+     思维链、线下模式、群聊、通话音背景，都依赖我们没有的模块，不做。 */
+  const ci = { id: '', sub: '', kw: '', note: false };
+  let ciJump = null;
+
+  function ciToggle(attr, label, on) {
+    return '<label class="ci-row"><span class="ci-label">' + esc(label) + '</span>' +
+      '<input type="checkbox" data-sw="' + attr + '"' + (on ? ' checked' : '') + '>' +
+      '<span class="ci-switch"></span></label>';
+  }
+
+  function infoView(host, id) {
+    enterFull();
+    const c0 = findContact(load(), id);
+    if (!c0) { location.hash = '#/app/chat'; return; }
+    if (ci.id !== id) { ci.sub = ''; ci.kw = ''; ci.note = false; }
+    ci.id = id;
+    host.className = 'app-page oq-host';
+    paintInfo(host);
+  }
+
+  function paintInfo(host) {
+    const c = findContact(load(), ci.id);
+    if (!c) { location.hash = '#/app/chat'; return; }
+
+    const title = ci.sub === 'search' ? '查找聊天记录' : ci.sub === 'books' ? '世界书' : ci.sub === 'memory' ? '记忆' : '聊天信息';
+    host.innerHTML = [
+      '<div class="oq-app oq-info">',
+      '  <header class="oq-nav">',
+      '    <button class="oq-nav-btn" type="button" data-back aria-label="返回">' + chevronLeft() + '</button>',
+      '    <div class="oq-nav-mid"><span class="oq-nav-name">' + esc(title) + '</span></div>',
+      '    <button class="oq-nav-btn is-end" type="button" data-close aria-label="关闭">' + closeIcon() + '</button>',
+      '  </header>',
+      ci.sub === 'search' ? searchPane(c) : ci.sub === 'books' ? booksPane(c) : ci.sub === 'memory' ? memoryPane(c) : mainPane(c),
+      '</div>'
+    ].join('');
+
+    bindInfo(host, c);
+  }
+
+  function mainPane(c) {
+    const hasWorld = !!(window.Miya && Miya.World);
+    const books = hasWorld ? Miya.World.loadBooks() : [];
+    const bound = hasWorld ? ((Miya.World.loadBindings().byCharacter[c.id] || {}).worldBookIds || []) : [];
+    const bookText = !books.length ? '还没有书'
+      : bound.length ? bound.length + ' 本'
+        : '全部 ' + books.length + ' 本';
+
+    return [
+      '<div class="ci-wrap">',
+      '  <div class="ci-hero">',
+      avatar(c),
+      '    <div class="ci-hero-main"><b>' + esc(c.name || '未命名') + '</b>',
+      '      <span>微信号 ' + esc(c.wechatID || '—') + '</span></div>',
+      '  </div>',
+
+      '  <p class="ci-title">聊天</p>',
+      '  <div class="ci-group">',
+      ci.note
+        ? '    <div class="ci-row"><span class="ci-label">备注</span>' +
+          '<input class="ci-note" type="text" data-note value="' + esc(c.note || '') + '" maxlength="16" placeholder="给 TA 起个名字"></div>'
+        : '    <button class="ci-row" type="button" data-act="note"><span class="ci-label">备注</span>' +
+          '<span class="ci-value">' + esc(c.note || '未设置') + '</span><span class="ci-arrow">›</span></button>',
+      ciToggle('auto', 'AI 自动回复', c.auto !== false),
+      ciToggle('status', '状态与内心', optOn(c, 'status')),
+      ciToggle('thinking', '思维链', optOn(c, 'thinking')),
+      ciToggle('typewriter', '逐字显示', optOn(c, 'typewriter')),
+      ciToggle('pinned', '置顶聊天', !!c.pinned),
+      ciToggle('blocked', '拉黑 TA', !!c.blocked),
+      '  </div>',
+
+      '  <p class="ci-title">记忆</p>',
+      '  <div class="ci-group">',
+      '    <button class="ci-row" type="button" data-act="memory"><span class="ci-label">长期记忆</span>',
+      '      <span class="ci-value">' + ((c.memo && c.memo.text) ? (c.memo.text.length + ' 字') : '还没有') + '</span>' +
+           '<span class="ci-arrow">›</span></button>',
+      '  </div>',
+
+      '  <p class="ci-title">主动</p>',
+      '  <div class="ci-group">',
+      ciToggle('nudgeOn', '没回就自己再说一句', c.nudgeOn === true),
+      '    <label class="ci-row"><span class="ci-label">第一次等</span>' +
+        '<input class="ci-num" type="number" data-nudge-sec min="10" max="600" step="10" value="' +
+        Math.max(10, Number(c.nudgeSec) || NUDGE_SEC_DEFAULT) + '"><span class="ci-unit">秒</span></label>',
+      ciToggle('postOn', '主动发朋友圈', c.postOn === true),
+      '  </div>',
+      '  <p class="ci-hint">主动发消息：你发完最后一条后，第 N 秒、第 10 分钟、第 30 分钟各主动说一句，每次都会调一次接口；从后台切回来最多补一句。主动发朋友圈：每 6 小时最多一条，一天不超过 2 条。</p>',
+
+      '  <p class="ci-title">外观</p>',
+      '  <div class="ci-group">',
+      '    <label class="ci-row"><span class="ci-label">聊天背景</span>',
+      '      <span class="ci-value">' + (c.chatBg ? '点击更换' : '选择图片') + '</span>',
+      '      <span class="ci-thumb"' + (c.chatBg ? ' style="background-image:url(\'' + c.chatBg + '\')"' : '') + '></span>',
+      '      <input type="file" accept="image/*" data-bg hidden>',
+      '    </label>',
+      c.chatBg ? '    <button class="ci-row is-danger" type="button" data-act="clearbg"><span class="ci-label">清除背景</span></button>' : '',
+      '  </div>',
+
+      '  <p class="ci-title">通话</p>',
+      '  <div class="ci-group">',
+      ciToggle('callAuto', '通话时自动搭话', c.callAuto !== false),
+      ciToggle('callMic', '通话可以使用麦克风', c.callMic !== false),
+      ciToggle('callCam', '视频通话可以使用摄像头', c.callCam !== false),
+      '  </div>',
+
+      '  <div class="ci-group">',
+      '    <label class="ci-row">',
+      '      <span class="ci-label">视频画面 · 对方</span>',
+      '      <span class="ci-value">' + (c.callVideoPeer ? '点击更换' : '选择图片') + '</span>',
+      '      <span class="ci-thumb"' + (c.callVideoPeer ? ' style="background-image:url(\'' + c.callVideoPeer + '\')"' : '') + '></span>',
+      '      <input type="file" accept="image/*" data-vpeer hidden>',
+      '    </label>',
+      '    <label class="ci-row">',
+      '      <span class="ci-label">视频画面 · 我</span>',
+      '      <span class="ci-value">' + (c.callVideoSelf ? '点击更换' : '选择图片') + '</span>',
+      '      <span class="ci-thumb"' + (c.callVideoSelf ? ' style="background-image:url(\'' + c.callVideoSelf + '\')"' : '') + '></span>',
+      '      <input type="file" accept="image/*" data-vself hidden>',
+      '    </label>',
+      '  </div>',
+      (c.callVideoPeer || c.callVideoSelf)
+        ? '  <div class="ci-group"><button class="ci-row is-danger" type="button" data-act="clearvideo"><span class="ci-label">清除视频画面</span></button></div>'
+        : '',
+
+      '  <p class="ci-title">世界</p>',
+      '  <div class="ci-group">',
+      '    <button class="ci-row" type="button" data-act="books"><span class="ci-label">世界书</span>',
+      '      <span class="ci-value">' + esc(bookText) + '</span><span class="ci-arrow">›</span></button>',
+      '  </div>',
+
+      '  <p class="ci-title">记录</p>',
+      '  <div class="ci-group">',
+      '    <button class="ci-row" type="button" data-act="search"><span class="ci-label">查找聊天记录</span>',
+      '      <span class="ci-value">' + ((c.messages || []).length) + ' 条</span><span class="ci-arrow">›</span></button>',
+      '    <button class="ci-row is-danger" type="button" data-act="clear"><span class="ci-label">清空聊天记录</span></button>',
+      '  </div>',
+
+      '  <p class="ci-title">危险操作</p>',
+      '  <div class="ci-group">',
+      '    <button class="ci-row is-danger" type="button" data-act="delete"><span class="ci-label">删除好友</span></button>',
+      '  </div>',
+      '  <p class="ci-hint">备注只改显示名，不动人设。删除好友会把角色卡、聊天记录和朋友圈一起删掉。</p>',
+      '</div>'
+    ].join('');
+  }
+
+  function booksPane(c) {
+    if (!(window.Miya && Miya.World)) {
+      return '<div class="ci-wrap"><p class="ci-hint">世界层没加载，先确认 js/world.js 引对了。</p></div>';
+    }
+    const books = Miya.World.loadBooks();
+    if (!books.length) {
+      return '<div class="ci-wrap"><div class="ci-group"><div class="ci-row"><span class="ci-label">还没有世界书</span></div></div>' +
+        '<p class="ci-hint">去桌面上的「世界书」建一本。</p></div>';
+    }
+    const bound = (Miya.World.loadBindings().byCharacter[c.id] || {}).worldBookIds || [];
+
+    return [
+      '<div class="ci-wrap">',
+      '  <div class="ci-group">',
+      books.map((b) =>
+        '<label class="ci-row"><span class="ci-label">' + esc(b.name || '未命名') + '</span>' +
+        '<input type="checkbox" data-book="' + esc(b.id) + '"' + (bound.indexOf(b.id) >= 0 ? ' checked' : '') + '>' +
+        '<span class="ci-switch"></span></label>'
+      ).join(''),
+      '  </div>',
+      '  <p class="ci-hint">全不勾 = 这个角色用全部世界书；勾了就只用勾中的。下一次发消息立刻生效。</p>',
+      '</div>'
+    ].join('');
+  }
+
+  /* 长期记忆：看一下现在记住了什么、多少回合整理一次 */
+  function memoryPane(c) {
+    const memo = memoOf(c);
+    const limit = Math.max(MEMO_TURNS_MIN, Number(c.memoTurns) || MEMO_TURNS_DEFAULT);
+    const when = memo.ts ? Miya.hhmm(new Date(memo.ts)) : '';
+    return [
+      '<div class="ci-wrap">',
+      memo.text
+        ? '  <div class="ci-memo">' + esc(memo.text) + '</div>'
+        : '  <div class="ci-group"><div class="ci-row"><span class="ci-label">还没有整理过</span>' +
+          '<span class="ci-value">' + (memo.turns || 0) + ' / ' + limit + ' 回合</span></div></div>',
+      '  <p class="ci-hint">' + (memo.text
+        ? '记到第 ' + (memo.upto || 0) + ' 条消息' + (when ? '，上次整理于 ' + esc(when) : '') +
+          '。之后只把这段话加上最近的原始对话一起发出去，聊得再久也不会丢掉前面的设定。'
+        : '前面的对话会被压成一段话，代替原记录进上下文，防止聊久了跑偏。') + '</p>',
+
+      '  <p class="ci-title">自动整理</p>',
+      '  <div class="ci-group">',
+      '    <label class="ci-row"><span class="ci-label">每聊多少回合</span>' +
+        '<input class="ci-num" type="number" data-memo-turns min="' + MEMO_TURNS_MIN + '" max="200" step="1" value="' +
+        limit + '"><span class="ci-unit">回合</span></label>',
+      '    <button class="ci-row" type="button" data-act="memo-now"><span class="ci-label">现在整理一次</span>' +
+        '<span class="ci-value">' + (memo.turns || 0) + ' / ' + limit + '</span></button>',
+      memo.text ? '    <button class="ci-row is-danger" type="button" data-act="memo-clear"><span class="ci-label">清空记忆</span></button>' : '',
+      '  </div>',
+      '  <p class="ci-hint">回合 = TA 回你一次。到数后会在后台悄悄整理一次，不打断你聊天。</p>',
+      '</div>'
+    ].join('');
+  }
+
+  function markHit(text, kw) {
+    const safe = esc(text);
+    if (!kw) return safe;
+    const re = new RegExp('(' + kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'ig');
+    return safe.replace(re, '<mark>$1</mark>');
+  }
+
+  function hitsHTML(c) {
+    const kw = ci.kw.trim().toLowerCase();
+    if (!kw) return '';
+    const hits = [];
+    (c.messages || []).forEach((m, i) => {
+      const text = m.type === 'text' ? (m.text || '')
+        : m.type === 'voice' ? '[语音] ' + (m.dur || '')
+          : m.type === 'transfer' ? '[转账] ' + (m.amount || '')
+            : '[图片]';
+      if (String(text).toLowerCase().indexOf(kw) >= 0) hits.push({ i: i, t: m.t || '', x: text });
+    });
+    if (!hits.length) return '<div class="ci-hit"><span class="ci-hit-x">没有找到</span></div>';
+    return hits.slice(-80).reverse().map((h) =>
+      '<button class="ci-hit" type="button" data-jump="' + h.i + '">' +
+      '<span class="ci-hit-t">' + esc(h.t) + '</span>' +
+      '<span class="ci-hit-x">' + markHit(h.x, ci.kw.trim()) + '</span></button>'
+    ).join('');
+  }
+
+  function searchPane(c) {
+    return [
+      '<div class="ci-wrap">',
+      '  <div class="ci-search">' + searchIcon() +
+      '<input type="text" data-kw value="' + esc(ci.kw) + '" placeholder="搜索这个聊天的消息"></div>',
+      '  <div class="ci-hits">' + hitsHTML(c) + '</div>',
+      '</div>'
+    ].join('');
+  }
+
+  function bindInfo(host, c) {
+    function patch(fn) {
+      const arr = load();
+      const t = findContact(arr, c.id);
+      if (!t) return;
+      fn(t);
+      t.updatedAt = Date.now();
+      save(arr);
+    }
+
+    host.querySelector('[data-close]').addEventListener('click', () => {
+      location.hash = '#/app/chat/' + c.id;
+    });
+
+    host.querySelector('[data-back]').addEventListener('click', () => {
+      if (ci.sub) { ci.sub = ''; ci.kw = ''; paintInfo(host); return; }
+      location.hash = '#/app/chat/' + c.id;
+    });
+
+    Miya.$$('[data-sw]', host).forEach((el) => {
+      el.addEventListener('change', () => {
+        const key = el.dataset.sw;
+        const on = el.checked;
+        patch((t) => { t[key] = on; });
+        if (key === 'blocked') Miya.toast(on ? '已拉黑，TA 不会再回你' : '已解除拉黑');
+        if (key === 'auto') Miya.toast(on ? '收到消息会自动回' : '已关掉自动回复');
+        if (key === 'pinned') Miya.toast(on ? '已置顶' : '已取消置顶');
+        if (key === 'status') Miya.toast(on ? 'TA 会带上心情和内心' : '已关掉状态与内心');
+        if (key === 'thinking') Miya.toast(on ? '每轮会先想一遍再回' : '已关掉思维链');
+        if (key === 'typewriter') Miya.toast(on ? '回复会一个字一个字出来' : '回复会整段出现');
+        if (key === 'callAuto') Miya.toast(on ? '电话里安静太久 TA 会自己开口' : '已关掉自动搭话');
+        if (key === 'callMic') Miya.toast(on ? '通话时第一次用麦克风会再问一次' : '通话时不会用麦克风，只能打字');
+        if (key === 'callCam') Miya.toast(on ? '视频通话时可以开摄像头' : '视频通话只显示上传的画面');
+
+        if (key === 'nudgeOn') {
+          if (on) {
+            const cc = findContact(load(), c.id);
+            const mine = ((cc && cc.messages) || []).filter((m) => m.from === 'me');
+            const base = mine.length ? (mine[mine.length - 1].ts || Date.now()) : Date.now();
+            nudgeSet(c.id, {
+              base: base, stage: 0,
+              first: Math.max(10, Number(cc && cc.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000
+            });
+            Miya.toast('TA 会在你停下之后自己找你');
+          } else {
+            nudgeDrop(c.id);
+            Miya.toast('已关掉主动发消息');
+          }
+        }
+
+        if (key === 'postOn') {
+          if (on) {
+            postSet(c.id, { last: 0 });
+            Miya.toast('TA 会自己发动态');
+          } else {
+            const all = readMap(POST_KEY);
+            delete all[c.id];
+            writeMap(POST_KEY, all);
+            Miya.toast('已关掉主动发朋友圈');
+          }
+        }
+      });
+    });
+
+    /* 主动发消息：第一次等多少秒 */
+    const secInput = host.querySelector('[data-nudge-sec]');
+    if (secInput) {
+      secInput.addEventListener('change', () => {
+        const v = Math.min(600, Math.max(10, Math.round(Number(secInput.value) || NUDGE_SEC_DEFAULT)));
+        secInput.value = v;
+        patch((t) => { t.nudgeSec = v; });
+        Miya.toast('第一次等 ' + v + ' 秒');
+      });
+    }
+
+    /* 记忆：多少回合整理一次 */
+    const turnsInput = host.querySelector('[data-memo-turns]');
+    if (turnsInput) {
+      turnsInput.addEventListener('change', () => {
+        const v = Math.min(200, Math.max(MEMO_TURNS_MIN, Math.round(Number(turnsInput.value) || MEMO_TURNS_DEFAULT)));
+        turnsInput.value = v;
+        patch((t) => { t.memoTurns = v; });
+        Miya.toast('每 ' + v + ' 回合整理一次记忆');
+      });
+    }
+
+    const noteInput = host.querySelector('[data-note]');
+    if (noteInput) {
+      let done = false;
+      const commit = () => {
+        if (done) return;
+        done = true;
+        const v = noteInput.value.trim();
+        patch((t) => { t.note = v; });
+        ci.note = false;
+        paintInfo(host);
+      };
+      noteInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); commit(); }
+        if (e.key === 'Escape') { ci.note = false; paintInfo(host); }
+      });
+      noteInput.addEventListener('blur', commit);
+      noteInput.focus();
+      noteInput.select();
+    }
+
+    const bg = host.querySelector('[data-bg]');
+    if (bg) {
+      bg.addEventListener('change', () => {
+        const f = bg.files && bg.files[0];
+        if (!f) return;
+        fileToDataUrl(f, (url) => {
+          if (!url) { Miya.toast('这张图读不了'); return; }
+          patch((t) => { t.chatBg = url; });
+          Miya.toast('背景换好了');
+          paintInfo(host);
+        });
+      });
+    }
+
+    /* 视频通话画面：对方铺满、自己挂小窗 */
+    [['[data-vpeer]', 'callVideoPeer', '对方画面'], ['[data-vself]', 'callVideoSelf', '我的画面']].forEach((pair) => {
+      const input = host.querySelector(pair[0]);
+      if (!input) return;
+      input.addEventListener('change', () => {
+        const f = input.files && input.files[0];
+        if (!f) return;
+        Miya.toast('正在处理图片…');
+        fileToCallImage(f, (url) => {
+          if (!url) { Miya.toast('这张图读不了'); return; }
+          patch((t) => { t[pair[1]] = url; });
+          Miya.toast(pair[2] + '换好了');
+          paintInfo(host);
+        });
+      });
+    });
+
+    Miya.$$('[data-book]', host).forEach((el) => {
+      el.addEventListener('change', () => {
+        const picked = Miya.$$('[data-book]', host).filter((x) => x.checked).map((x) => x.dataset.book);
+        Miya.World.setBinding(c.id, { worldBookIds: picked });
+        Miya.toast(picked.length ? '已绑定 ' + picked.length + ' 本' : '恢复用全部世界书');
+      });
+    });
+
+    const kwInput = host.querySelector('[data-kw]');
+    if (kwInput) {
+      kwInput.addEventListener('input', () => {
+        ci.kw = kwInput.value;
+        const box = host.querySelector('.ci-hits');
+        if (box) box.innerHTML = hitsHTML(c);
+      });
+      kwInput.focus();
+    }
+
+    Miya.$$('[data-jump]', host).forEach((b) => {
+      b.addEventListener('click', () => {
+        ciJump = { id: c.id, idx: Number(b.dataset.jump) };
+        location.hash = '#/app/chat/' + c.id;
+      });
+    });
+
+    Miya.$$('[data-act]', host).forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const act = btn.dataset.act;
+
+        if (act === 'note') { ci.note = true; paintInfo(host); return; }
+
+        if (act === 'memory') { ci.sub = 'memory'; paintInfo(host); return; }
+
+        if (act === 'memo-now') {
+          if (btn.dataset.busy === '1') return;
+          btn.dataset.busy = '1';
+          const val = btn.querySelector('.ci-value');
+          if (val) val.textContent = '整理中…';
+          summarize(c.id, { force: true }).then((r) => {
+            if (r && r.text) { Miya.toast('记好了'); paintInfo(host); return; }
+            if (r && r.error === 'short') Miya.toast('内容太少，先聊两句再来');
+            else Miya.toast('没整理成，接口没通？');
+            btn.dataset.busy = '';
+            paintInfo(host);
+          });
+          return;
+        }
+
+        if (act === 'memo-clear') {
+          patch((t) => { t.memo = { text: '', upto: 0, turns: 0, ts: 0 }; });
+          Miya.toast('记忆清空了，原始记录还在');
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'books') {
+          if (!(window.Miya && Miya.World)) { Miya.toast('世界层没加载'); return; }
+          ci.sub = 'books';
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'search') { ci.sub = 'search'; ci.kw = ''; paintInfo(host); return; }
+
+        if (act === 'clearbg') {
+          patch((t) => { t.chatBg = ''; });
+          Miya.toast('背景已清掉');
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'clearvideo') {
+          patch((t) => { t.callVideoPeer = ''; t.callVideoSelf = ''; });
+          Miya.toast('视频画面已清掉');
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'clear') {
+          if (!window.confirm('清空和 TA 的全部聊天记录？世界书和设定不受影响。')) return;
+          patch((t) => { t.messages = []; t.memo = { text: '', upto: 0, turns: 0, ts: 0 }; });
+          Miya.toast('记录清空了');
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'delete') {
+          if (!window.confirm('删除好友？角色卡、聊天记录、朋友圈会一起消失。')) return;
+          save(load().filter((x) => x.id !== c.id));
+          Miya.toast('已删除');
+          location.hash = '#/app/chat';
+        }
+      });
+    });
+  }
+
+  /* 文件大小：文档气泡用 */
+  function fmtSize(n) {
+    if (!n) return '0 B';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
+    return (n / 1024 / 1024).toFixed(1) + ' MB';
+  }
+
+  function rowHTML(c, m, idx) {
+    if (m.type === 'system') {
+      return '<div class="oq-sys">' + esc(m.text) + '</div>';
+    }
+    if (m.retracted) {
+      return '<div class="oq-sys">' + (m.from === 'me' ? '你' : esc(c.note || c.name)) + '撤回了一条消息</div>';
+    }
+
+    const side = m.from === 'me' ? 'me' : 'them';
+    const ava = side === 'me' ? '<span class="oq-face is-a">' + meFace() + '</span>' : avatar(c);
+
+    let inner = '';
+    if (m.type === 'voice') {
+      inner = [
+        '<div class="oq-bubble is-voice' + (m.audio ? ' has-audio' : '') + '" data-voice="' + esc(m.dur) + '"' +
+          (m.audio ? ' data-play="' + (idx == null ? '' : idx) + '"' : '') +
+          ' style="min-width:' + Math.min(200, 90 + (m.dur || 0) * 5) + 'px">',
+        '  <span class="oq-wave">' + '<i></i>'.repeat(6) + '</span>',
+        '  <span class="oq-dur">' + esc(m.dur) + '"</span>',
+        '</div>'
+      ].join('');
+    } else if (m.type === 'image') {
+      inner = '<div class="oq-bubble is-img"><img src="' + esc(m.img || '') + '" alt=""></div>';
+    } else if (m.type === 'sticker') {
+      inner = '<div class="oq-bubble is-stk"><img src="' + esc(m.img || '') + '" alt=""></div>';
+    } else if (m.type === 'file') {
+      inner = [
+        '<div class="oq-bubble is-file" data-file="' + (idx == null ? '' : idx) + '">',
+        '  <span class="oq-file-ic">' + fileIcon() + '</span>',
+        '  <span class="oq-file-body">',
+        '    <b>' + esc(m.name) + '</b>',
+        '    <span>' + esc(fmtSize(m.size)) + '</span>',
+        '  </span>',
+        '</div>'
+      ].join('');
+    } else if (m.type === 'red') {
+      inner = [
+        '<div class="oq-bubble is-red" data-red="' + (idx == null ? '' : idx) + '">',
+        '  <span class="oq-red-top">' + redIcon() + '<b>' + esc(m.note || '恭喜发财，大吉大利') + '</b></span>',
+        '  <span class="oq-red-money">¥' + esc(m.amount) + '</span>',
+        '  <span class="oq-red-foot">红包</span>',
+        '</div>'
+      ].join('');
+    } else if (m.type === 'location') {
+      inner = [
+        '<div class="oq-bubble is-loc">',
+        '  <div class="oq-loc-body">',
+        '    <b>' + esc(m.place) + '</b>',
+        '    <span>' + esc(m.addr || '未取到坐标') + '</span>',
+        '  </div>',
+        '  <div class="oq-loc-map"><i></i><i></i><i></i></div>',
+        '</div>'
+      ].join('');
+    } else if (m.type === 'transfer') {
+      inner = [
+        '<div class="oq-bubble is-transfer">',
+        '  <span class="oq-tr-icon">' + bankIcon() + '</span>',
+        '  <span class="oq-tr-body">',
+        '    <span class="oq-tr-title">' + esc(m.note || '转账') + '</span>',
+        '    <span class="oq-tr-amt">' + esc(m.amount) + '</span>',
+        '  </span>',
+        '</div>'
+      ].join('');
+    } else {
+      const en = /^[\x20-\x7E]+$/.test(m.text || '');
+      const q = m.quote
+        ? '<div class="oq-quote"><b>' + esc(m.quote.name) + '</b><span>' + esc(m.quote.text) + '</span></div>'
+        : '';
+      inner = '<div class="oq-bubble' + (en ? ' is-en' : '') + '">' + q +
+        '<span class="oq-text">' + esc(m.text) + '</span>' +
+        '</div>';
+    }
+
+    /* 思维链挂在气泡上方，默认折叠，不占正文位置。全局关掉就不出按钮 */
+    const thinkBox = (m.think && !(Miya.settings && Miya.settings.showThink === false))
+      ? [
+        '<div class="oq-think-wrap">',
+        '  <button class="oq-think-btn" type="button" data-think><i></i>思考</button>',
+        '  <div class="oq-think" hidden>' + esc(m.think) + '</div>',
+        '</div>'
+      ].join('')
+      : '';
+
+    const meta = (side === 'them' && (m.st || m.inner) &&
+      !(Miya.settings && Miya.settings.showStatus === false))
+      ? [
+        '<div class="oq-meta">',
+        '  <button class="oq-st" type="button" data-st="' + (idx == null ? '' : idx) + '">',
+        '    <span>' + esc(m.st || '内心') + '</span>',
+        m.inner ? '<i>⌄</i>' : '',
+        '  </button>',
+        m.inner ? '<div class="oq-inner" hidden>' + esc(m.inner) + '</div>' : '',
+        '</div>'
+      ].join('')
+      : '';
+
+    /* 气泡下面贴着头像那一侧的时间 */
+    const stamp = timeLabel(m);
+    const timeHtml = stamp ? '<div class="oq-time">' + esc(stamp) + '</div>' : '';
+
+    return [
+      '<div class="oq-row ' + side + '" data-msg="' + (idx == null ? '' : idx) + '">',
+      ava,
+      '  <div class="oq-cell">',
+      thinkBox,
+      inner,
+      meta,
+      timeHtml,
+      '  </div>',
+      '</div>'
+    ].join('');
+  }
+
+  /* 有 ts 用 ts，老消息只有 HH:MM 就退回它 */
+  function timeLabel(m) {
+    const ts = Number(m && m.ts) || 0;
+    if (!ts) return m && m.t ? String(m.t) : '';
+    const d = new Date(ts);
+    const hh = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    if (sameDay) return hh;
+    const y = new Date(now.getTime());
+    y.setDate(y.getDate() - 1);
+    const isY = d.getFullYear() === y.getFullYear() && d.getMonth() === y.getMonth() && d.getDate() === y.getDate();
+    if (isY) return '昨天 ' + hh;
+    const sameYear = d.getFullYear() === now.getFullYear();
+    return (sameYear ? '' : d.getFullYear() + '年') + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hh;
+  }
+
+  function gapMinutes(a, b) {
+    const pa = String(a || '').split(':');
+    const pb = String(b || '').split(':');
+    if (pa.length < 2 || pb.length < 2) return 0;
+    const d = ((+pb[0]) * 60 + (+pb[1])) - ((+pa[0]) * 60 + (+pa[1]));
+    return d < 0 ? 0 : d;
+  }
+
+  /* ============ 7. 图标 ============ */
+  const S = (d) => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' + d + '</svg>';
+
+  const chevronLeft = () => S('<path d="M15 4.5 7.5 12 15 19.5"/>');
+  const chevronRight = () => S('<path d="M9.5 5 16 12l-6.5 7"/>');
+  const plusIcon = () => S('<path d="M12 5v14M5 12h14"/>');
+  const plusCircle = () => S('<circle cx="12" cy="12" r="8.6"/><path d="M12 8.4v7.2M8.4 12h7.2"/>');
+  const closeIcon = () => S('<path d="m6 6 12 12M18 6 6 18"/>');
+  const phoneIcon = () => S('<path d="M6.4 4.2h2.7l1.5 3.8-1.9 1.4a10.6 10.6 0 0 0 5.9 5.9l1.4-1.9 3.8 1.5v2.7a1.8 1.8 0 0 1-2 1.8A15.4 15.4 0 0 1 4.6 6.2a1.8 1.8 0 0 1 1.8-2z"/>');
+  const searchIcon = () => S('<circle cx="10.8" cy="10.8" r="6.2"/><path d="m15.6 15.6 4 4"/>');
+  const menuIcon = () => S('<path d="M4 7h16M4 12h16M4 17h16"/>');
+  const videoIcon = () => S('<rect x="2.6" y="6.4" width="12.4" height="11.2" rx="2.4"/><path d="m15.4 11.4 4.6-2.6a.7.7 0 0 1 1 .6v5.2a.7.7 0 0 1-1 .6l-4.6-2.6z"/>');
+  const fileIcon = () => S('<path d="M13.6 3.4H7.2A1.8 1.8 0 0 0 5.4 5.2v13.6a1.8 1.8 0 0 0 1.8 1.8h9.6a1.8 1.8 0 0 0 1.8-1.8V8.2z"/><path d="M13.4 3.6v4.4h4.6"/>');
+  const redIcon = () => S('<rect x="5" y="4" width="14" height="16" rx="2.4"/><path d="M5 9.4h14"/><circle cx="12" cy="14.4" r="2.2"/>');
+  const locIcon = () => S('<path d="M12 21s6.6-6.1 6.6-10.4A6.6 6.6 0 0 0 5.4 10.6C5.4 14.9 12 21 12 21z"/><circle cx="12" cy="10.4" r="2.4"/>');
+  const mobileIcon = () => S('<rect x="6.6" y="2.8" width="10.8" height="18.4" rx="2.4"/><path d="M10.6 5.2h2.8"/>');
+  const sendIcon = () => S('<path d="M5 12h13M12.5 6.5 18.5 12l-6 5.5"/>');
+  const replyIcon = () => S('<path d="M20 11.6c0 3.4-3.6 6.1-8 6.1-.9 0-1.8-.1-2.6-.4L5 19.6l1.1-3C4.6 15.3 4 13.5 4 11.6 4 8.2 7.6 5.5 12 5.5s8 2.7 8 6.1z"/><path d="M9.4 11.6h5.2M12.9 9.3l2.3 2.3-2.3 2.3"/>');
+  const msgIcon = () => S('<path d="M20 12.3c0 3.6-3.6 6.5-8 6.5-.9 0-1.8-.1-2.6-.4L5.2 20l1.1-3.1C5 15.6 4 14.1 4 12.3 4 8.7 7.6 5.8 12 5.8s8 2.9 8 6.5z"/>');
+  const contactIcon = () => S('<circle cx="12" cy="8.6" r="3.8"/><path d="M4.8 20c0-3.6 3.2-6 7.2-6s7.2 2.4 7.2 6"/>');
+  const starIcon = () => '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="m12 3.6 2.5 5.4 5.9.7-4.4 4 1.2 5.8L12 16.6 6.8 19.5 8 13.7l-4.4-4 5.9-.7z"/></svg>';
+  const heartIcon = () => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20s-7.4-4.6-7.4-9.3A4.1 4.1 0 0 1 12 8a4.1 4.1 0 0 1 7.4 2.7C19.4 15.4 12 20 12 20z"/></svg>';
+  const micIcon = () => S('<rect x="9" y="3.2" width="6" height="10.6" rx="3"/><path d="M5.6 11.2a6.4 6.4 0 0 0 12.8 0M12 17.6V21"/>');
+  const imageIcon = () => S('<rect x="3.4" y="4.8" width="17.2" height="14.4" rx="2.6"/><circle cx="8.8" cy="9.6" r="1.5"/><path d="m4.6 17.2 5-5 3.4 3.4 2.2-2.2 4.2 4.2"/>');
+  const cameraIcon = () => S('<path d="M4.4 8.6h2.6l1.4-2.2h7.2l1.4 2.2h2.6a1.6 1.6 0 0 1 1.6 1.6v7.4a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6v-7.4a1.6 1.6 0 0 1 1.6-1.6z"/><circle cx="12" cy="13.8" r="3.1"/>');
+  const stickerIcon = () => S('<rect x="3.6" y="3.6" width="16.8" height="16.8" rx="4.2"/><path d="M8.4 10.2h.01M15.6 10.2h.01"/><path d="M8.8 14.6c.9 1 1.9 1.5 3.2 1.5s2.3-.5 3.2-1.5"/>');
+  const bankIcon = () => S('<rect x="3" y="6" width="18" height="12" rx="2.4"/><path d="M3 10.4h18M6.6 14.6h3.2"/>');
+
+  /* ---------- 长期记忆：把一大段对话压成一段自述，防止聊久了 OOC ---------- */
+  function memoHistory(c, budget) {
+    const memo = memoOf(c);
+    const from = Math.min(memo.upto || 0, (c.messages || []).length);
+    return trimHistory((c.messages || []).slice(from), budget);
+  }
+
+  function buildFor(c, history) {
+    const hasWorld = !!(window.Miya && Miya.World);
+    const messages = hasWorld
+      ? Miya.World.buildMessages(c, history, ME.name)
+      : [{ role: 'system', content: systemPrompt(c) }].concat(history);
+    const memoText = String((c.memo && c.memo.text) || '').trim();
+    if (memoText && hasWorld && messages[0] && messages[0].role === 'system') {
+      messages[0] = {
+        role: 'system',
+        content: messages[0].content +
+          '\n\n【长期记忆】\n以下是你们之前发生过的事，聊到相关的地方可以自然带出来，但不要整段复述：\n' + memoText
+      };
+    }
+    const peekText = (window.Miya && Miya.CheckPhonePeek && Miya.CheckPhonePeek.textFor)
+      ? String(Miya.CheckPhonePeek.textFor(c.id, ME.name) || '').trim()
+      : '';
+    if (peekText && hasWorld && messages[0] && messages[0].role === 'system') {
+      messages[0] = {
+        role: 'system',
+        content: messages[0].content +
+          '\n\n【你手机上的事】\n' + ME.name + '翻过你的手机。你心里大概有数——你知道哪几样被动过，但不知道看到了多少。' +
+          '下面这些是你察觉到的：\n' + peekText +
+          '\n翻得越久、看得越细的，你越觉得已经被看穿了；只是扫一眼的，你也许只当是自己多心。' +
+          '\n不用主动招供，也别逐条复述；聊到相关的地方，让情绪和措辞自然受一点影响就好。'
+      };
+    }
+    const wxText = weatherNote();
+    if (wxText && messages[0] && messages[0].role === 'system') {
+      messages[0] = {
+        role: 'system',
+        content: messages[0].content + '\n\n' + wxText
+      };
+    }
+    return messages;
+  }
+
+  /* 天气：接上和风后，让 TA 知道「对方那边」今天什么天气 */
+  function weatherNote() {
+    if (!window.Miya || !Miya.weather || !Miya.weather.note) return '';
+    try { return String(Miya.weather.note() || '').trim(); } catch (e) { return ''; }
+  }
+
+  async function summarize(id, opts) {
+    const o = opts || {};
+    const c = findContact(load(), id);
+    if (!c) return { error: 'no_contact' };
+
+    const memo = memoOf(c);
+    const from = Math.min(memo.upto || 0, (c.messages || []).length);
+    const batch = (c.messages || []).slice(from).filter((m) => m.type !== 'system');
+    if (batch.length < 4 && !o.force) return { error: 'short' };
+    if (!batch.length) return { error: 'short' };
+
+    const lines = batch.slice(-200)
+      .map((m) => (m.from === 'me' ? ME.name : (c.note || c.name || 'TA')) + '：' + briefOf(m))
+      .filter((x) => x.trim().length > 2)
+      .join('\n');
+
+    const sys = [
+      '你是一个对话记忆整理器，只输出整理结果，不要任何解释和前缀。',
+      '把给你的聊天记录压缩成一份「长期记忆」，供这个角色之后继续扮演时参考。',
+      '必须保留：人物关系与称呼的变化、约定和承诺、发生过的具体事件与地点、对方明确说过的喜好和雷区、情绪的转折。',
+      '可以丢掉：寒暄、重复、没有信息量的附和。',
+      '用第三人称陈述句，条目之间用分号隔开，不要换行，总长不超过 500 字。',
+      '不许编造记录里没有的内容。'
+    ].join('\n');
+
+    const oldMemo = String(memo.text || '').trim();
+    const user = (oldMemo ? '【已有记忆，请把新内容合并进来，旧信息不要丢】\n' + oldMemo + '\n\n' : '') +
+      '【新的聊天记录】\n' + lines;
+
+    const r = await askAI([
+      { role: 'system', content: sys },
+      { role: 'user', content: user }
+    ], { maxTokens: 800 });
+
+    if (!r.reply) return r;
+
+    const text = String(r.reply).replace(/\s*\n+\s*/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 900);
+    const arr2 = load();
+    const c2 = findContact(arr2, id);
+    if (!c2) return { error: 'no_contact' };
+    const m2 = memoOf(c2);
+    m2.text = text;
+    m2.upto = (c2.messages || []).length;
+    m2.turns = 0;
+    m2.ts = Date.now();
+    save(arr2);
+    return { text: text };
+  }
+
+  /* 每回复一次就记一轮，到阈值后在后台悄悄总结一次 */
+  function maybeMemo(id) {
+    const c = findContact(load(), id);
+    if (!c) return;
+    const memo = memoOf(c);
+    const limit = Math.max(MEMO_TURNS_MIN, Number(c.memoTurns) || MEMO_TURNS_DEFAULT);
+    if (memo.turns < limit) return;
+    setTimeout(() => { summarize(id).catch(() => {}); }, 1500);
+  }
+
+  /* ============ 7.5 主动行为：TA 自己开口、自己发动态 ============ */
+  let tickTimer = 0;
+  const nudging = {};
+  let postingBusy = false;
+
+  /* 把一条「TA 主动发来」的消息落库，顺手处理未读和界面刷新 */
+  function landTheirs(id, parsed) {
+    const arr = load();
+    const t = findContact(arr, id);
+    if (!t || !parsed || !parsed.text) return null;
+    t.messages = t.messages || [];
+    t.messages.push({
+      from: 'them', type: 'text', text: parsed.text,
+      st: parsed.status || '', inner: parsed.inner || '', think: parsed.think || '',
+      t: nowText(), ts: Date.now(), active: true
+    });
+    t.ts = Date.now();
+    const here = !!(liveThread && liveThread.id === id && liveThread.log && document.body.contains(liveThread.log));
+    if (!here) t.unread = (t.unread || 0) + 1;
+    save(arr);
+    if (here && liveThread.render) {
+      liveThread.render();
+    } else if (liveShell && document.body.contains(liveShell.host)) {
+      try { liveShell.paint(); } catch (e) {}
+    }
+    return t;
+  }
+
+  function cleanSay(raw, name) {
+    return (window.Miya && Miya.World)
+      ? Miya.World.parseReply(raw, name)
+      : { text: String(raw == null ? '' : raw).trim(), status: '', inner: '', think: '' };
+  }
+
+  /* 你没回，TA 主动再说一句 */
+  async function fireNudge(id, stage, gapMin) {
+    const c = findContact(load(), id);
+    if (!c) return;
+    const baseAt = ((readMap(NUDGE_KEY)[id] || {}).base) || 0;
+    const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
+    const memo = memoOf(c);
+    const upto = Math.min(memo.upto || 0, (c.messages || []).length);
+    const history = trimHistory((c.messages || []).slice(upto), budget);
+    const hasWorld = !!(window.Miya && Miya.World);
+    const messages = hasWorld
+      ? Miya.World.buildMessages(c, history, ME.name)
+      : [{ role: 'system', content: systemPrompt(c) }].concat(history);
+    if (memo.text && hasWorld && messages[0] && messages[0].role === 'system') {
+      messages[0] = { role: 'system', content: messages[0].content + '\n\n【长期记忆】\n' + memo.text };
+    }
+    const wxNudge = weatherNote();
+    if (wxNudge && messages[0] && messages[0].role === 'system') {
+      messages[0] = { role: 'system', content: messages[0].content + '\n\n' + wxNudge };
+    }
+    messages.push({
+      role: 'user',
+      content: '（只有你能看到的提示：上一句发出去已经 ' + gapMin + ' 分钟了，对方一直没说话。' +
+        '现在主动再说一句，就一句话，短、口语，顺着刚才的气氛往下说。' +
+        '不要提「等」「怎么不回」，不要解释，不要加旁白和括号。）'
+    });
+
+    const r = await askAI(messages, hasWorld ? Miya.World.sampling() : null);
+    /* 这期间你要是又发了消息，计时已经重置，别把旧档位写回去 */
+    const nowBase = ((readMap(NUDGE_KEY)[id] || {}).base) || 0;
+    if (baseAt && nowBase !== baseAt) return;
+    nudgeSet(id, { stage: stage, ts: Date.now() });
+    if (!r.reply) return;
+    const parsed = cleanSay(r.reply, c.name);
+    if (!parsed.text) return;
+    landTheirs(id, parsed);
+  }
+
+  /* TA 自己发一条动态 */
+  async function firePost(id) {
+    const c = findContact(load(), id);
+    if (!c) return;
+    const memo = memoOf(c);
+    const recent = (c.messages || []).slice(-6)
+      .map((m) => (m.from === 'me' ? ME.name : (c.note || c.name)) + '：' + briefOf(m))
+      .filter((x) => x.trim().length > 2).join('\n');
+
+    const sys = [
+      '你在扮演「' + (c.name || '一个人') + '」，现在要发一条朋友圈。',
+      '只输出正文，一到两句话，不超过 40 个字，像普通人随手写的。',
+      '不要 emoji，不要引号，不要话题标签，不要空泛的抒情。',
+      '不要提 AI、不要提聊天、不要解释你在干什么。'
+    ].join('\n');
+
+    const user = [
+      c.persona ? '【人设】' + c.persona : '',
+      c.personality ? '【性格】' + c.personality : '',
+      memo.text ? '【近期记忆】' + memo.text : '',
+      recent ? '【最近聊到】\n' + recent : '',
+      '现在是 ' + nowText() + '，写一条这个时间点会发的动态。'
+    ].filter(Boolean).join('\n');
+
+    const r = await askAI([
+      { role: 'system', content: sys },
+      { role: 'user', content: user }
+    ], { maxTokens: 200 });
+
+    const now = Date.now();
+    const d = new Date();
+    const dayKey = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+    const prev = readMap(POST_KEY)[id] || {};
+    postSet(id, { last: now, day: dayKey, n: (prev.day === dayKey ? (prev.n || 0) : 0) + 1 });
+    if (!r.reply) return;
+
+    const text = String(r.reply)
+      .replace(/^[\s"'“”「」]+/, '').replace(/[\s"'“”「」]+$/, '')
+      .replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!text) return;
+
+    const arr = load();
+    const t = findContact(arr, id);
+    if (!t) return;
+    if (!Array.isArray(t.moments)) t.moments = [];
+    t.moments.unshift({ id: 'ac' + now, ts: now, time: nowText(), text: text, images: [], likes: 0, liked: false });
+    t.postTs = now;
+    save(arr);
+    Miya.toast((t.note || t.name) + ' 发了条动态');
+  }
+
+  /* 档位：第 1 档按角色设的秒数，第 2、3 档固定在第 10、30 分钟 */
+  function stageOf(elapsedMs, firstMs) {
+    const points = [Math.max(10000, firstMs || 60000), NUDGE_STOPS[0] * 60000, NUDGE_STOPS[1] * 60000];
+    let st = 0;
+    for (let i = 0; i < points.length; i++) if (elapsedMs >= points[i]) st = i + 1;
+    return st;
+  }
+
+  function tickActive() {
+    if (document.hidden) return;
+    if (!window.Miya || !Miya.store) return;
+
+    /* 主动发消息：跨了几个档也只补一句（切回前台时就是这个效果） */
+    const map = readMap(NUDGE_KEY);
+    Object.keys(map).forEach((id) => {
+      const st = map[id];
+      if (!st || !st.base || nudging[id]) return;
+      const now = Date.now();
+      const want = stageOf(now - st.base, st.first);
+      if (want <= (st.stage || 0)) return;
+      const gapMin = Math.max(1, Math.round((now - st.base) / 60000));
+      nudging[id] = true;
+      fireNudge(id, want, gapMin).catch(() => {}).then(() => { delete nudging[id]; });
+    });
+
+    /* 主动发动态：一次只放一条，免得一堆角色同时烧接口 */
+    if (postingBusy) return;
+    const pmap = readMap(POST_KEY);
+    const now2 = Date.now();
+    const d = new Date();
+    const dayKey = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
+    const ids = Object.keys(pmap);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const one = pmap[id] || {};
+      if (one.last && now2 - one.last < POST_GAP) continue;
+      if (one.day === dayKey && (one.n || 0) >= POST_MAX_DAY) continue;
+      postingBusy = true;
+      firePost(id).catch(() => {}).then(() => { postingBusy = false; });
+      break;
+    }
+  }
+
+  function startActive() {
+    if (tickTimer) return;
+    tickTimer = setInterval(tickActive, 12000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) tickActive(); });
+    setTimeout(tickActive, 3000);
+  }
+
+  /* ============ 8. 注册 ============ */
+  /* 世界层要按 id 反查名字（卷宗关系文本用），这里暴露一个只读入口 */
+  Miya.ChatPeek = {
+    nameOf(id) {
+      const c = findContact(load(), id);
+      return c ? c.name : '';
+    },
+    list() {
+      return load().map((c) => ({ id: c.id, name: c.name, avatar: c.avatar || '' }));
+    },
+    /* 通话层用：按 id 取整个联系人（含消息）、改一条并落库、取最近历史 */
+    get(id) {
+      return findContact(load(), id) || null;
+    },
+    patch(id, fn) {
+      const arr = load();
+      const t = findContact(arr, id);
+      if (!t) return null;
+      fn(t);
+      t.ts = Date.now();
+      save(arr);
+      return t;
+    },
+    history(id, n) {
+      const c = findContact(load(), id);
+      if (!c) return [];
+      return trimHistory(c.messages, 2400).slice(-(n || 14));
+    }
+  };
+
+  Miya.register({
+    id: 'chat',
+    name: '聊天',
+    icon: 'chat',
+    subtitle: '消息 · 联系人 · 动态',
+    render(host, ctx) {
+      const param = ctx && ctx.param ? ctx.param : '';
+      if (param === 'new') { archiveView(host, ''); return; }
+      if (param === 'requests') { requestsView(host); return; }
+      if (param === 'post') { postView(host); return; }
+      if (param.indexOf('char/') === 0) { archiveView(host, param.slice(5)); return; }
+      if (param.indexOf('info/') === 0) { infoView(host, param.slice(5)); return; }
+      if (param) { threadView(host, param); return; }
+      shell(host);
+    }
+  });
+
+  Miya.askAI = askAI;
+
+  /* 主动消息 / 主动动态的调度器，整个 app 生命周期开一份 */
+  startActive();
+})();

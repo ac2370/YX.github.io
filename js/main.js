@@ -172,6 +172,7 @@ window.APP_CONFIG = {
     historyChars: 3200,    // 每轮发给模型的前文字数上限
     chatTimeout: 60,       // 接口超时（秒），慢模型可以调到 90
     chatRetry: false,      // 超时后是否自动再发一次
+    chatStream: true,      // 流式输出：边生成边发气泡
     wall: ''               // 桌面壁纸 dataURL
   };
   const settings = Object.assign({}, SETTINGS_DEFAULT, store.get('settings', {}));

@@ -25,6 +25,7 @@
     main: { title: '设置', sub: 'SETTINGS' },
     identity: { title: '我的身份', sub: '你在这台手机里是谁' },
     general: { title: '通用', sub: '时钟与桌面' },
+    worldbook: { title: '世界书', sub: '接到聊天 · 剧场 · 生图' },
     weather: { title: '天气', sub: '和风天气' },
     chat: { title: '聊天', sub: '显示与上下文' },
     look: { title: '外观', sub: '桌面壁纸' },
@@ -139,6 +140,30 @@
   }
 
   /* ---------------- 主菜单 ---------------- */
+  function wbBooks() {
+    const W = Miya.World;
+    return (W && typeof W.loadBooks === 'function') ? (W.loadBooks() || []) : [];
+  }
+
+  function wbVal() {
+    const list = wbBooks();
+    return list.length ? list.length + ' 本' : '还没有';
+  }
+
+  /* 世界书那三列开关：复用 setting-row 的样式，只换 data 属性 */
+  function wbRow(bookId, mod, name, desc, on) {
+    return [
+      '<div class="setting-row">',
+      '  <div class="setting-text">',
+      '    <span class="setting-name">' + esc(name) + '</span>',
+      '    <span class="setting-desc">' + esc(desc) + '</span>',
+      '  </div>',
+      '  <button class="switch' + (on ? ' on' : '') + '" type="button" role="switch"',
+      '    aria-checked="' + !!on + '" data-wb="' + esc(bookId) + '" data-mod="' + esc(mod) + '"></button>',
+      '</div>'
+    ].join('');
+  }
+
   function mainHTML() {
     const s = Miya.settings;
     const sz = sizeOf();
@@ -165,6 +190,7 @@
         s.hour12 ? '12 小时' : '24 小时'),
       item('chat', 'chat', '聊天与显示', '逐字 · 状态 · 思维链 · 上下文',
         (s.historyChars || 3200) + ' 字'),
+      item('worldbook', 'worldbook', '世界书', '接到聊天 · 剧场 · 生图', wbVal()),
       item('look', 'photos', '外观', '桌面壁纸', s.wall ? '已设置' : '默认'),
       item('weather', 'weather', '天气', '和风天气 · 城市', wxVal),
       '</div>',
@@ -325,6 +351,40 @@
   }
 
   /* ---------------- 天气 ---------------- */
+  function worldbookHTML() {
+    const W = Miya.World;
+    const books = wbBooks();
+    if (!W || typeof W.moduleOn !== 'function') {
+      return '<p class="st-note">世界书模块还没加载，刷新一下再进。</p>';
+    }
+    if (!books.length) {
+      return '<p class="st-note">还没有世界书。先在桌面的「世界书」里建一本，再回来决定它接到哪里。</p>';
+    }
+
+    const out = [];
+    out.push('<p class="st-group">一次全开</p>');
+    out.push('<div class="st-menu">');
+    out.push(wbRow('', 'chat', '全部接到聊天', '每本书都进聊天（仍然只对绑定了它的角色生效）', books.every((b) => W.moduleOn(b.id, 'chat'))));
+    out.push(wbRow('', 'theater', '全部接到剧场', '每本书都进剧场', books.every((b) => W.moduleOn(b.id, 'theater'))));
+    out.push(wbRow('', 'image', '全部接到生图', '每本书都进生图', books.every((b) => W.moduleOn(b.id, 'image'))));
+    out.push('</div>');
+
+    books.forEach((b) => {
+      const entries = b.entries || [];
+      const constN = entries.filter((e) => e && e.constant).length;
+      const tail = constN ? (' · ' + constN + ' 条常驻') : '';
+      out.push('<p class="st-group">' + esc(b.name || '未命名') + '（' + entries.length + ' 条' + tail + '）</p>');
+      out.push('<div class="st-menu">');
+      out.push(wbRow(b.id, 'chat', '聊天', '在聊天里生效：角色绑定了这本才会用', W.moduleOn(b.id, 'chat')));
+      out.push(wbRow(b.id, 'theater', '剧场', '按角色名和前情里的关键词命中才注入', W.moduleOn(b.id, 'theater')));
+      out.push(wbRow(b.id, 'image', '生图', '按场景文字命中，取常驻与命中的条目，最多 300 字', W.moduleOn(b.id, 'image')));
+      out.push('</div>');
+    });
+
+    out.push('<p class="st-note">关掉某一处，那本书就不进那一处的提示词；聊天原有的绑定关系不变。</p>');
+    return out.join('');
+  }
+
   function weatherHTML() {
     const w = Miya.weather;
     const d = (w && w.get) ? w.get() : null;
@@ -384,6 +444,8 @@
       rangeHTML('chatTimeout', '接口超时', '模型超过这么多秒还没回就算超时。带思维链的慢模型建议 60~90 秒',
         s.chatTimeout || 60, 15, 90, 5, ' 秒', 'chatTimeout'),
       row('chatRetry', '超时后自动重试一次', '第一次超时会再发一遍，等于最多等两倍时间，慢模型别开', !!s.chatRetry),
+      rangeHTML('multiSendGap', '连发间隔', '一次回复拆成几条时，每条之间隔多久冒出来。太快像刷屏，太慢像卡了',
+        s.multiSendGap || 800, 200, 2000, 100, ' 毫秒', 'multiSendGap'),
       row('chatStream', '流式输出', '边生成边发：一两秒就出第一个气泡，慢模型不用干等。极少数接口不支持时自动退回整段', s.chatStream !== false),
       '</div>',
       '<p class="st-note">Cloudflare 到 100 秒会直接断开连接，所以这里最多给到 90 秒。超时时间越长，等慢模型时越不容易空手而归，但失败时也等得更久。</p>'
@@ -800,6 +862,7 @@
     chatApi: chatApiHTML,
     imageApi: imageApiHTML,
     voiceApi: voiceApiHTML,
+    worldbook: worldbookHTML,
     data: dataHTML,
     about: aboutHTML
   };
@@ -1236,6 +1299,21 @@
           paint(true);
           Miya.toast('清空了');
         }
+        return;
+      }
+
+      /* 世界书三列开关 */
+      const wbBtn = e.target.closest('[data-wb]');
+      if (wbBtn) {
+        const mod = wbBtn.dataset.mod;
+        const bookId = wbBtn.dataset.wb;
+        const on = !wbBtn.classList.contains('on');
+        if (bookId) {
+          Miya.World.setModule(bookId, mod, on);
+        } else {
+          wbBooks().forEach((b) => Miya.World.setModule(b.id, mod, on));
+        }
+        paint(true);
         return;
       }
 

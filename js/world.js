@@ -26,7 +26,7 @@
   const DEFAULT_WORLD = {
     id: 'world_default',
     name: '默认世界',
-    description: '',
+description: '',
     memberIds: [],
     relations: [],
     createdAt: 0,
@@ -62,15 +62,16 @@
     '【思维链】',
     '写正文之前，先用 <思考> 和 </思考> 包住你这一轮的判断：对方这句话是什么意思、你要不要接、打算怎么接。三句以内，只写判断，不要写对话。',
     '这段不发给对方，写完照样要写正文。'
-  ].join('\n');
+].join('\n');
 
   const RULES = [
     '【聊天规则】',
-    '1. 只写这个人会发出来的消息，不要旁白、不要动作描写、不要括号里的心理活动。',
-    '2. 一次 1~2 句，短、口语，像真的在发手机消息。',
-    '3. 不要复述对方刚说的话，不要每句都反问。',
-    '4. 不知道的就含糊带过，不要编造设定以外的身份和经历。',
-    '5. 不要提你是 AI，也不要跳出角色解释自己。'
+    '1. 你正在用微信跟对方聊天，你在输入框里打字，发出去的只有消息气泡里的文字，除此以外什么都不发送。',
+    '2. 只能写要发出去的话。禁止心理描写、环境描写、动作描写、旁白；禁止括号；禁止星号；禁止任何 markdown 标记。',
+    '3. 一条消息独立成行，消息与消息之间空一行。本轮 1~3 条，每条不超过 20 个字。',
+    '4. 像真人打字：短句、口语，允许碎片化、允许只说半句，允许「嗯」「啊」「哦」「哈哈」「……」这类语气词。',
+    '5. 不要解释、不要总结、不要旁白式语气，不要写「角色名：」前缀，不要提你是 AI。',
+    '6. 不要复述对方刚说的话，不要每句都反问。不知道的就含糊带过，不要编造设定以外的身份和经历。'
   ].join('\n');
 
   /* 回复清理规则：跑在模型回包之后、落库之前。
@@ -81,7 +82,7 @@
     { id: 'rx_act', name: '删掉 *动作* 描写', on: true, find: '\\*[^*\\n]{1,30}\\*', flags: 'g', repl: '' },
     { id: 'rx_md', name: '去掉 markdown 星号', on: true, find: '\\*\\*|__', flags: 'g', repl: '' },
     { id: 'rx_ai', name: '删掉「作为 AI」句式', on: true, find: '作为(一个)?(AI|人工智能|语言模型)[^。！？\\n]*[。！？]?', flags: 'g', repl: '' },
-    { id: 'rx_quote', name: '去掉整体包裹的引号', on: false, find: '^["“]([\\s\\S]*)["”]$', flags: '', repl: '$1' }
+{ id: 'rx_quote', name: '去掉整体包裹的引号', on: false, find: '^["“]([\\s\\S]*)["”]$', flags: '', repl: '$1' }
   ];
 
   const DEFAULT_PRESET = {
@@ -110,7 +111,7 @@
     return {
       global: raw.global || {},
       byCharacter: raw.byCharacter || {}
-    };
+};
   }
   const saveBindings = (cfg) => Miya.store.set(BIND_KEY, cfg);
 
@@ -133,7 +134,7 @@
       temperature: typeof raw.temperature === 'number' ? raw.temperature : DEFAULT_PRESET.temperature,
       maxTokens: typeof raw.maxTokens === 'number' ? raw.maxTokens : DEFAULT_PRESET.maxTokens,
       regex: regex
-    };
+};
   }
   const savePreset = (p) => Miya.store.set(PRESET_KEY, p);
 
@@ -168,7 +169,7 @@
   }
 
   function setBinding(characterId, slot) {
-    const cfg = loadBindings();
+const cfg = loadBindings();
     cfg.byCharacter[characterId] = Object.assign({}, cfg.byCharacter[characterId], slot);
     saveBindings(cfg);
   }
@@ -201,7 +202,7 @@
 
     const p = typeof entry.probability === 'number' ? entry.probability : 100;
     if (p <= 0) return false;
-    if (p < 100 && Math.random() * 100 > p) return false;
+if (p < 100 && Math.random() * 100 > p) return false;
     return true;
   }
 
@@ -229,8 +230,7 @@
     const parts = [];
     if (g.name && g.id !== DEFAULT_WORLD.id) parts.push('当前世界观：' + g.name);
     if (g.description) parts.push('世界观描述：' + g.description);
-
-    const others = (g.memberIds || []).filter((id) => id !== characterId);
+const others = (g.memberIds || []).filter((id) => id !== characterId);
     if (others.length) {
       parts.push('同世界角色：' + others.map((id) => nameOf(id)).filter(Boolean).join('、'));
     }
@@ -257,7 +257,7 @@
     const phase = h < 5 ? '凌晨' : h < 8 ? '早上' : h < 11 ? '上午'
       : h < 13 ? '中午' : h < 17 ? '下午' : h < 19 ? '傍晚' : h < 23 ? '晚上' : '深夜';
     const hm = ('0' + h).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
-    return '【当前时间】\n' + d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' +
+return '【当前时间】\n' + d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' +
       WEEK[d.getDay()] + ' ' + hm + '（' + phase + '）';
   }
 
@@ -283,8 +283,7 @@
     const slot = resolveBinding(character && character.id);
     const wantIds = Array.isArray(slot.worldBookIds) ? slot.worldBookIds : [];
     const books = loadBooks().filter((b) => !wantIds.length || wantIds.indexOf(b.id) >= 0);
-
-    const activationText = recentContext(history, 10);
+const activationText = recentContext(history, 10);
     const before = [];
     const after = [];
     const atDepth = [];
@@ -311,7 +310,7 @@
     const byOrder = (a, b) => a.order - b.order;
     before.sort(byOrder);
     after.sort(byOrder);
-    atDepth.sort(byOrder);
+atDepth.sort(byOrder);
 
     /* 角色设定块 */
     const core = ['你正在扮演「' + name + '」，用手机和「' + me + '」聊天。'];
@@ -334,7 +333,7 @@
 
     /* 角色级三态 → 全局默认（设置页的开关）：角色没写过就落回全局 */
     const gs = (window.Miya && Miya.settings) ? Miya.settings : {};
-    const statusOn = (character && character.status !== undefined && character.status !== null)
+const statusOn = (character && character.status !== undefined && character.status !== null)
       ? character.status !== false
       : gs.showStatus !== false;
     const thinkOn = (character && character.thinking !== undefined && character.thinking !== null)
@@ -362,7 +361,7 @@
     const messages = [{ role: 'system', content: sysParts.join('\n\n') }].concat(history);
 
     /* at_depth：插进对话历史，depth=0 表示紧贴最后一条之前 */
-    atDepth.forEach((item) => {
+atDepth.forEach((item) => {
       const idx = Math.max(1, messages.length - 1 - Math.max(0, item.depth));
       messages.splice(idx, 0, { role: item.role, content: item.text });
     });
@@ -391,7 +390,7 @@
   /* 把回包拆成「要发出去的话」+「状态行」+「内心」+「思维链」。
      三段都从正文里剥掉，剥不干净就当正文留下（宁可多一句，不要吞字）。
      顺序很重要：先剥 <思考>，再剥 [状态] / [内心]，最后才跑清理规则。 */
-  function parseReply(raw, charName) {
+function parseReply(raw, charName) {
     let text = String(raw == null ? '' : raw);
     let status = '';
     let inner = '';

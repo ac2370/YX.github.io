@@ -377,7 +377,15 @@
       '<div class="st-card">',
       rangeHTML('historyChars', '历史长度', '每轮发给模型的前文上限，越大越连贯，也越费额度',
         s.historyChars || 3200, 800, 8000, 400, ' 字', 'historyChars'),
-      '</div>'
+      '</div>',
+
+      '<p class="st-group">请求</p>',
+      '<div class="st-card">',
+      rangeHTML('chatTimeout', '接口超时', '模型超过这么多秒还没回就算超时。带思维链的慢模型建议 60~90 秒',
+        s.chatTimeout || 60, 15, 90, 5, ' 秒', 'chatTimeout'),
+      row('chatRetry', '超时后自动重试一次', '第一次超时会再发一遍，等于最多等两倍时间，慢模型别开', !!s.chatRetry),
+      '</div>',
+      '<p class="st-note">Cloudflare 到 100 秒会直接断开连接，所以这里最多给到 90 秒。超时时间越长，等慢模型时越不容易空手而归，但失败时也等得更久。</p>'
     ].join('');
   }
 

@@ -384,6 +384,7 @@
       rangeHTML('chatTimeout', '接口超时', '模型超过这么多秒还没回就算超时。带思维链的慢模型建议 60~90 秒',
         s.chatTimeout || 60, 15, 90, 5, ' 秒', 'chatTimeout'),
       row('chatRetry', '超时后自动重试一次', '第一次超时会再发一遍，等于最多等两倍时间，慢模型别开', !!s.chatRetry),
+      row('chatStream', '流式输出', '边生成边发：一两秒就出第一个气泡，慢模型不用干等。极少数接口不支持时自动退回整段', s.chatStream !== false),
       '</div>',
       '<p class="st-note">Cloudflare 到 100 秒会直接断开连接，所以这里最多给到 90 秒。超时时间越长，等慢模型时越不容易空手而归，但失败时也等得更久。</p>'
     ].join('');

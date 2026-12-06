@@ -17,6 +17,7 @@
  * 前端不保存任何 API Key，AI 请求统一走 /.netlify/functions/chat
  * =======================================================*/
 (function () {
+
   'use strict';
 
   /* ============ 0. 后端入口 ============ */
@@ -27,7 +28,7 @@
       /* api 只带「设置 → 对话模型」里填过的那套；没填就是空对象，后端回落环境变量 */
       const api = (window.Miya && Miya.api) ? Miya.api.get('chat') : {};
       const res = await fetch(AI_ENDPOINT, {
-        method: 'POST',
+method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(Object.assign({ messages: messages, api: api }, opts || {}))
       });
@@ -50,16 +51,123 @@
     if (c.tags && c.tags.length) bits.push('【标签】' + c.tags.join('、'));
     bits.push([
       '【聊天规则】',
-      '1. 只写这个人会发出来的消息，不要旁白、不要动作描写、不要括号里的心理活动。',
-      '2. 一次 1~2 句，短、口语，像真的在发手机消息。',
-      '3. 不要复述对方刚说的话，不要每句都反问。',
-      '4. 不知道的就含糊带过，不要编造设定以外的身份和经历。',
-      '5. 不要提你是 AI，也不要跳出角色解释自己。'
+'1. 你正在用微信跟对方聊天，你在输入框里打字，发出去的只有消息气泡里的文字，除此以外什么都不发送。',
+      '2. 只能写要发出去的话。禁止心理描写、环境描写、动作描写、旁白；禁止括号；禁止星号；禁止任何 markdown 标记。',
+      '3. 一条消息独立成行，消息与消息之间空一行。本轮 1~3 条，每条不超过 20 个字。',
+      '4. 像真人打字：短句、口语，允许碎片化、允许只说半句，允许「嗯」「啊」「哦」「哈哈」「……」这类语气词。',
+      '5. 不要解释、不要总结、不要旁白式语气，不要写「角色名：」前缀，不要提你是 AI。',
+      '6. 不要复述对方刚说的话，不要每句都反问。不知道的就含糊带过，不要编造设定以外的身份和经历。'
     ].join('\n'));
     if (c && c.memo && c.memo.text) {
       bits.push('【长期记忆】\n以下是你们之前发生过的事，聊到相关的地方可以自然带出来，但不要整段复述：\n' + c.memo.text);
     }
     return bits.join('\n\n');
+  }
+
+  /* 把一条回包拆成几颗独立气泡：一条消息一行。单行太长时按句末再切一刀。 */
+  function splitBubbles(text) {
+    const raw = String(text == null ? '' : text).replace(/\r/g, '').trim();
+    if (!raw) return [];
+    let parts = raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+    if (parts.length === 1 && parts[0].length > 60) {
+      parts = (parts[0].match(/[^。！？!?…]+[。！？!?…]*/g) || [parts[0]])
+        .map((s) => s.trim()).filter(Boolean);
+    }
+    return parts.slice(0, 6).map((s) => s.slice(0, 120));
+}
+
+  /* ============ 看图：把「我刚发的这张图」缩小后带给模型 ============ */
+  const VISION_MAX = 1024;
+
+  function shrinkImage(url, max) {
+    return new Promise((resolve) => {
+      try {
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const w = img.naturalWidth || img.width || 1;
+            const h = img.naturalHeight || img.height || 1;
+            const k = Math.min(1, (max || VISION_MAX) / Math.max(w, h));
+            const cv = document.createElement('canvas');
+            cv.width = Math.max(1, Math.round(w * k));
+            cv.height = Math.max(1, Math.round(h * k));
+            const g = cv.getContext('2d');
+            g.fillStyle = '#fff';
+            g.fillRect(0, 0, cv.width, cv.height);
+            g.drawImage(img, 0, 0, cv.width, cv.height);
+            resolve(cv.toDataURL('image/jpeg', 0.82));
+          } catch (e) { resolve(url); }
+        };
+        img.onerror = () => resolve('');
+        img.src = url;
+      } catch (e) { resolve(''); }
+});
+  }
+
+  /* 我最后一条就是图，才把图塞给模型；中间已经聊过文字就不塞，免得翻旧账 */
+  async function attachLastImage(messages, c) {
+    const list = (c && c.messages) || [];
+    let img = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (!m) continue;
+      if (m.from !== 'me') continue;
+      if (m.type === 'image' && m.img) { img = m; break; }
+      if (m.type === 'text' && String(m.text || '').trim()) break;
+      if (m.type === 'file') break;
+    }
+    if (!img) return false;
+    const last = messages[messages.length - 1];
+    if (!last || last.role !== 'user') return false;
+    const small = await shrinkImage(img.img, VISION_MAX);
+    if (!small) return false;
+    last.content = [
+      { type: 'text', text: '（这是我刚发给你的一张图，先看清图里是什么，再顺着聊）' },
+      { type: 'image_url', image_url: { url: small } }
+    ];
+    return true;
+  }
+
+  /* ============ 做文档：你要一份文件，就真的做一份 ============ */
+  const DOC_ASK = /(写|做|整理|生成|拟|列|搞|出)(一)?(份|个|张|篇|套).{0,12}(文档|文件|报告|清单|表格|方案|总结|说明|攻略|计划|简历|合同|笔记|大纲|纪要|论文|作业)/;
+const DOC_WORD = /(word|docx|markdown|\.md\b|txt|文档文件)/i;
+
+  async function makeDoc(c, ask) {
+    const recent = (c.messages || []).slice(-8)
+      .filter((m) => m.type === 'text')
+      .map((m) => (m.from === 'me' ? ME.name : (c.note || c.name)) + '：' + String(m.text || ''))
+      .join('\n');
+    const sys = [
+      '你是「' + (c.name || 'TA') + '」，现在要给「' + ME.name + '」做一份文档文件。',
+      '只输出文档正文，用 markdown 写：第一行是 # 一级标题，之后按需要分小节、列要点。',
+      '不要开场白、不要说明你在做什么、不要用代码块把全文包起来，不要写「以下是」。',
+      '内容要具体、能直接用，500~1200 字。'
+    ].join('\n');
+    const user = [
+      c.persona ? '【你的设定】' + c.persona : '',
+      c.personality ? '【你的性格】' + c.personality : '',
+      '【对方的要求】' + ask,
+      recent ? '【最近聊到】\n' + recent : ''
+    ].filter(Boolean).join('\n');
+
+    const r = await askAI([
+      { role: 'system', content: sys },
+      { role: 'user', content: user }
+    ], { maxTokens: 1600 });
+    if (!r || !r.reply) return null;
+
+    const text = String(r.reply)
+      .replace(/^\s*```[a-zA-Z]*\s*\n?/, '').replace(/\n?```\s*$/, '').trim();
+if (!text) return null;
+
+    const head = (text.match(/^#\s+(.+)$/m) || [null, ''])[1] || '';
+    const title = (head || text.split('\n')[0] || '文档').replace(/^#+\s*/, '').trim().slice(0, 20) || '文档';
+    const name = title.replace(/[\\/:*?"<>|]/g, '') + '.md';
+    const size = new Blob([text]).size;
+    return {
+      name: name, size: size, mime: 'text/markdown',
+      data: 'data:text/markdown;charset=utf-8,' + encodeURIComponent(text)
+    };
   }
 
   /* 角色级开关的三态解析：显式写了就用角色的，没写过就落回设置页的全局默认。
@@ -75,8 +183,7 @@
     if (g === undefined) return key !== 'thinking';
     return !!g;
   }
-
-  /* 按字数预算从最新往回裁历史，比固定 14 轮更贴 token 预算：
+/* 按字数预算从最新往回裁历史，比固定 14 轮更贴 token 预算：
      - 至少保留最后 2 条，避免上下文被系统提示挤空
      - 首条若是 assistant 就丢掉，免得部分接口要求 user 开头 */
   function trimHistory(messages, budget) {
@@ -105,7 +212,7 @@
   const MEMO_TURNS_DEFAULT = 20;      /* 多少回合自动总结一次 */
   const MEMO_TURNS_MIN = 4;
   const NUDGE_SEC_DEFAULT = 60;       /* 发完最后一条后，第一次主动开口等多少秒 */
-  const NUDGE_STOPS = [10, 30];       /* 之后第 10 分钟、第 30 分钟各再来一次 */
+const NUDGE_STOPS = [10, 30];       /* 之后第 10 分钟、第 30 分钟各再来一次 */
   const POST_GAP = 6 * 60 * 60 * 1000; /* 主动发动态的最小间隔：6 小时 */
   const POST_MAX_DAY = 2;             /* 一天最多几条 */
 
@@ -133,7 +240,7 @@
     delete all[id];
     writeMap(NUDGE_KEY, all);
   }
-  function postSet(id, patch) {
+function postSet(id, patch) {
     const all = readMap(POST_KEY);
     all[id] = Object.assign({}, all[id] || {}, patch);
     writeMap(POST_KEY, all);
@@ -153,13 +260,13 @@
     return '[' + (m.type || '消息') + ']';
   }
 
-  /* 记忆挂在联系人身上：{ text, upto, turns, ts }
+/* 记忆挂在联系人身上：{ text, upto, turns, ts }
      upto = 已经总结到第几条消息，之后的原始记录才进上下文 */
   function memoOf(c) {
     if (!c.memo || typeof c.memo !== 'object') c.memo = { text: '', upto: 0, turns: 0, ts: 0 };
     if (typeof c.memo.text !== 'string') c.memo.text = '';
     if (typeof c.memo.upto !== 'number') c.memo.upto = 0;
-    if (typeof c.memo.turns !== 'number') c.memo.turns = 0;
+if (typeof c.memo.turns !== 'number') c.memo.turns = 0;
     return c.memo;
   }
 
@@ -193,7 +300,7 @@
     { id: 'small', label: '小' },
     { id: 'medium', label: '中' },
     { id: 'large', label: '大' }
-  ];
+];
 
   /* 字段归一化：兼容旧版本存下来的 number / ratio / size */
   function normalizeContact(c) {
@@ -217,7 +324,7 @@
     o.personality = o.personality || '';
     o.briefPersona = o.briefPersona || '';
     o.createdAt = o.createdAt || o.ts || Date.now();
-    o.updatedAt = o.updatedAt || o.ts || Date.now();
+o.updatedAt = o.updatedAt || o.ts || Date.now();
     o.auto = o.auto !== false;
     return o;
   }
@@ -253,7 +360,7 @@
 
   function summary(c) {
     const list = c.messages || [];
-    if (!list.length) return c.wechatID ? ('WECHAT ' + c.wechatID) : '还没有聊过';
+if (!list.length) return c.wechatID ? ('WECHAT ' + c.wechatID) : '还没有聊过';
     const m = list[list.length - 1];
     if (m.type === 'system') return m.text;
     if (m.type === 'voice') return '[语音] ' + (m.dur || '') + '"';
@@ -282,7 +389,7 @@
 
   function avatar(c, extra) {
     const cls = 'oq-face ' + faceOf(c) + (extra ? ' ' + extra : '');
-    if (c && c.avatar) {
+if (c && c.avatar) {
       return '<span class="' + cls + '"><img class="oq-face-img" src="' + esc(c.avatar) + '" alt=""></span>';
     }
     return '<span class="' + cls + '">' + esc(initial(c ? c.name : '?')) + '</span>';
@@ -308,7 +415,7 @@
   }
 
   /* 拼音首字母：姓名常用字静态表，查不到归 # */
-  const PY_SOURCE = {
+const PY_SOURCE = {
     A: '阿安艾爱敖奥',
     B: '白百柏班包宝鲍贝卞别宾冰波伯卜步毕边炳博',
     C: '蔡曹岑柴常畅超陈成程池迟崔春楚储从丛淳传纯慈聪',
@@ -337,7 +444,7 @@
   /* 常用字补充表：称呼、日常字、常见名用字，减少落到 # 的情况 */
   const PY_EXTRA = {
     A: '啊哎唉唉俺按暗昂',
-    B: '八巴把爸吧拔罢白百摆败拜班般板半办伴帮包宝饱保报抱杯背悲北贝备被本笨逼比笔必毕闭边变便遍标表别宾冰兵并病拨波播伯博补不布步部',
+B: '八巴把爸吧拔罢白百摆败拜班般板半办伴帮包宝饱保报抱杯背悲北贝备被本笨逼比笔必毕闭边变便遍标表别宾冰兵并病拨波播伯博补不布步部',
     C: '擦猜才材财采彩菜参餐残蚕灿仓藏操草册侧测层叉查茶察差拆柴馋缠产常长尝场畅唱抄超朝潮吵车彻尘沉衬称城成呈承诚乘惩橙吃池迟持尺齿赤翅冲充虫崇抽仇愁丑臭出初除厨楚处触川穿传船串窗床闯创吹垂春纯唇词慈此刺次聪从丛粗促醋催脆村存寸错',
     D: '搭打大呆代带待袋戴单担心丹胆但担淡蛋当挡党荡刀导岛倒到道得德的灯等低敌底地第弟点电店垫殿叼吊调掉爹叠丁盯顶定丢东冬董懂动冻洞都斗豆逗督独读堵杜度渡端短段断堆队对吨蹲顿多朵躲',
     E: '额恶饿儿而耳二',
@@ -353,7 +460,7 @@
     P: '爬怕拍排牌派盘判盼旁胖跑泡陪培赔佩配喷盆朋碰批皮疲匹偏篇漂票拼贫品平评苹凭瓶扑铺朴普谱',
     Q: '七妻期齐其奇骑棋旗起气汽器千牵签前钱浅欠枪强墙抢敲桥巧悄切亲芹琴勤青轻清情晴请庆穷秋求球区曲屈取去圈全权泉拳劝缺却确裙群',
     R: '然燃染让饶绕惹热人忍认任扔仍日荣容融柔肉如乳入软锐瑞润若弱',
-    S: '撒洒赛三伞散桑扫嫂色森杀沙啥傻晒山闪扇善伤商上尚烧少绍舌蛇舍设社射谁深身神沈审甚生声胜师诗施十石时识实拾食史使始世市式事试视是收手守首受书叔舒树数刷帅双水睡顺说丝司私思斯死四寺松送宋搜苏俗诉素速宿酸算虽随岁碎孙所索锁',
+S: '撒洒赛三伞散桑扫嫂色森杀沙啥傻晒山闪扇善伤商上尚烧少绍舌蛇舍设社射谁深身神沈审甚生声胜师诗施十石时识实拾食史使始世市式事试视是收手守首受书叔舒树数刷帅双水睡顺说丝司私思斯死四寺松送宋搜苏俗诉素速宿酸算虽随岁碎孙所索锁',
     T: '他她它塔台太谈弹汤唐堂糖躺逃桃陶讨套特疼腾提题体替天添田甜挑条跳贴铁听亭庭停挺通同桐童头投图涂土兔团推腿退托拖脱',
     W: '挖哇歪外弯完玩晚碗万王网往忘望危威为围唯维伟尾委卫未位味喂温文闻问我握屋无五午武舞务物',
     X: '西吸希息稀席习洗喜系细下夏先仙鲜闲显现线相香想向像消小晓校笑些写谢心辛欣新信星兴行醒姓幸兄雄熊休修秀需徐许序续宣选学雪寻训小珺',
@@ -377,10 +484,10 @@
     const first = s[0];
     if (/[A-Za-z]/.test(first)) return first.toUpperCase();
     if (/[0-9]/.test(first)) return '#';
-    return PY_INDEX[first] || '#';
-  }
+return PY_INDEX[first] || '#';
+    }
 
-  /* 备注查不到时退回昵称的首字母 */
+ /* 备注查不到时退回昵称的首字母 */
   function contactInitial(c) {
     const a = pyInitial(c.note || c.name);
     if (a !== '#') return a;
@@ -408,7 +515,7 @@
         '    </div>',
         '  </div>',
         '  <button class="oq-plus" type="button" data-new aria-label="添加朋友">' + plusIcon() + '</button>',
-        '</header>'
+'</header>'
       ].join('');
     }
     if (tab === 'moments') {
@@ -442,7 +549,7 @@
   function shell(host) {
     enterFull();
     bindMeHead();
-    host.className = 'app-page oq-host';
+host.className = 'app-page oq-host';
     const showSearch = currentTab === 'chat' || currentTab === 'contacts';
     host.innerHTML = [
       '<div class="oq-app">',
@@ -470,7 +577,7 @@
     if (addBtn) addBtn.addEventListener('click', () => { location.hash = '#/app/chat/new'; });
 
     const postNew = host.querySelector('[data-postnew]');
-    if (postNew) postNew.addEventListener('click', () => { location.hash = '#/app/chat/post'; });
+if (postNew) postNew.addEventListener('click', () => { location.hash = '#/app/chat/post'; });
 
     /* 点左上角自己的头像 → 回桌面 */
     const home = host.querySelector('[data-home]');
@@ -503,7 +610,7 @@
     list.className = 'oq-body';
     const app = host.querySelector('.oq-app');
     const oldAlpha = app.querySelector('.oq-alpha');
-    if (oldAlpha) oldAlpha.remove();
+if (oldAlpha) oldAlpha.remove();
 
     if (currentTab === 'moments') { momentsView(host, list); return; }
     if (currentTab === 'contacts') { contactsView(list, app); return; }
@@ -526,7 +633,7 @@
           (c.unread ? '<i class="oq-unread">' + (c.unread > 99 ? '99+' : c.unread) + '</i>' : '') +
           '</span>',
         '      <span class="oq-item-time">' + esc(lastTime(c)) + '</span>',
-        '    </span>',
+'    </span>',
         '    <span class="oq-item-sub">' + esc(summary(c)) + '</span>',
         '  </span>',
         '</button>'
@@ -557,7 +664,7 @@
     if (!kw) {
       html += [
         '<button class="oq-item is-contacts" type="button" data-requests>',
-        '  <span class="oq-face is-new">' + contactIcon() + '</span>',
+'  <span class="oq-face is-new">' + contactIcon() + '</span>',
         '  <span class="oq-item-main">',
         '    <span class="oq-item-top"><span class="oq-item-name">新的朋友</span></span>',
         '    <span class="oq-item-sub">' + (pendingCount() ? (pendingCount() + ' 条待处理') : '暂无待处理') + '</span>',
@@ -579,7 +686,7 @@
             '  <span class="oq-item-main">',
             '    <span class="oq-item-top">',
             '      <span class="oq-item-name">' + esc(c.note || c.name) + '</span>',
-            '      <span class="oq-item-time">' + esc(lastTime(c)) + '</span>',
+'      <span class="oq-item-time">' + esc(lastTime(c)) + '</span>',
             '    </span>',
             '    <span class="oq-item-sub">' + esc(c.note ? c.name : (c.number ? ('号码 ' + c.number) : '这个人很安静，什么也没写')) + '</span>',
             '  </span>',
@@ -604,7 +711,7 @@
       app.appendChild(bar);
       Miya.$$('[data-letter-go]', bar).forEach((btn) => {
         btn.addEventListener('click', () => {
-          const head = list.querySelector('[data-letter="' + btn.dataset.letterGo + '"]');
+const head = list.querySelector('[data-letter="' + btn.dataset.letterGo + '"]');
           if (!head) return;
           const delta = head.getBoundingClientRect().top - list.getBoundingClientRect().top;
           list.scrollTop += delta - 1;
@@ -617,7 +724,7 @@
     return (Miya.store.get(REQ_KEY, []) || []).filter((r) => r.status === 'pending').length;
   }
 
-  /* ---------- 3.3 动态 ---------- */
+/* ---------- 3.3 动态 ---------- */
   let momentKw = '';
 
   function feedPool() {
@@ -636,7 +743,7 @@
       all = all.filter((it) =>
         String(it.m.text || '').toLowerCase().indexOf(k) >= 0 ||
         String(it.who.note || it.who.name || '').toLowerCase().indexOf(k) >= 0);
-    }
+}
     if (!all.length) {
       return k
         ? emptyBox('没有找到相关的动态', '换个词试试')
@@ -667,7 +774,7 @@
     list.innerHTML = [
       '<div class="oq-feed">',
       '  <div class="oq-msearch">' + searchIcon() +
-        '<input type="text" data-msearch placeholder="搜索动态" value="' + esc(momentKw) + '" autocomplete="off" enterkeyhint="search">' +
+'<input type="text" data-msearch placeholder="搜索动态" value="' + esc(momentKw) + '" autocomplete="off" enterkeyhint="search">' +
         '</div>',
       '  <div class="oq-feed-list" data-mlist>' + feedHTML(momentKw) + '</div>',
       '</div>'
@@ -700,7 +807,7 @@
     const imgs = (m.images || []).filter(Boolean).slice(0, 9);
     const grid = imgs.length
       ? '  <div class="oq-post-imgs is-' + imgs.length + '">' +
-        imgs.map((src) => '<span class="oq-post-img"><img src="' + esc(src) + '" alt="" loading="lazy"></span>').join('') +
+imgs.map((src) => '<span class="oq-post-img"><img src="' + esc(src) + '" alt="" loading="lazy"></span>').join('') +
         '</div>'
       : '';
     const isMe = who.id === ME.id;
@@ -719,7 +826,7 @@
         heartIcon(),
         '      <span>' + (m.likes || 0) + '</span>',
         '    </button>',
-        '  </div>'
+'  </div>'
       ].join(''),
       '</article>'
     ].join('');
@@ -746,7 +853,7 @@
           g.fillRect(0, 0, w, h);
           g.drawImage(img, 0, 0, w, h);
           try { resolve(cv.toDataURL('image/jpeg', 0.82)); }
-          catch (e) { reject(e); }
+catch (e) { reject(e); }
         };
         img.onerror = () => reject(new Error('读不出来'));
         img.src = fr.result;
@@ -775,7 +882,7 @@
       '    <textarea class="pub-text" data-text maxlength="800" rows="6" placeholder="这一刻想留下什么…"></textarea>',
       '    <div class="pub-pics" data-pics></div>',
       '    <input type="file" accept="image/*" multiple hidden data-file>',
-      '  </div>',
+'  </div>',
       '</div>'
     ].join('');
 
@@ -798,14 +905,14 @@
         : '';
       const aiBtn = pics.length < 9
         ? '<button class="pub-ai' + (aiBusy ? ' is-wait' : '') + '" type="button" data-aigen' +
-          (aiBusy ? ' disabled' : '') + ' aria-label="AI 配图">' +
+(aiBusy ? ' disabled' : '') + ' aria-label="AI 配图">' +
           '<span>' + (aiBusy ? '···' : 'AI') + '</span><em>' + (aiBusy ? '在画' : '配图') + '</em></button>'
         : '';
       picsBox.innerHTML = cells + adder + aiBtn;
       sync();
-    }
+        }
 
-    /* 按上面写的文字让 AI 配一张图 */
+      /* 按上面写的文字让 AI 配一张图 */
     function aiPic() {
       if (aiBusy) return;
       if (!Miya.Face) { Miya.toast('画像模块还没加载'); return; }
@@ -829,7 +936,7 @@
         drawPics();
         Miya.toast('配好了，可以删掉或再配一张');
         if (Miya.Photos) Miya.Photos.save(src, { name: '朋友圈配图', kind: 'ai' }).catch(() => {});
-      }).catch((err) => {
+}).catch((err) => {
         aiBusy = false;
         drawPics();
         Miya.toast(String((err && err.message) || err).slice(0, 40));
@@ -855,7 +962,7 @@
       const files = Array.prototype.slice.call(file.files || []).slice(0, 9 - pics.length);
       file.value = '';
       if (!files.length) return;
-      busy = true; sync();
+busy = true; sync();
       Promise.all(files.map((f) => compressPic(f).catch(() => ''))).then((arr) => {
         const ok = arr.filter(Boolean);
         ok.forEach((src) => { if (pics.length < 9) pics.push(src); });
@@ -886,7 +993,7 @@
       catch (e) { Miya.toast('图片太大，存不下了'); return; }
 
       momentKw = '';
-      currentTab = 'moments';
+currentTab = 'moments';
       Miya.toast('已发布');
       location.hash = '#/app/chat';
     });
@@ -915,7 +1022,7 @@
     ];
     try {
       if (typeof Intl.supportedValuesOf === 'function') {
-        const all = Intl.supportedValuesOf('timeZone');
+const all = Intl.supportedValuesOf('timeZone');
         if (all && all.length) return all;
       }
     } catch (e) { /* 忽略，用常用表 */ }
@@ -938,7 +1045,7 @@
 
   function dateText(ts) {
     if (!ts) return 'N/A';
-    const d = new Date(ts);
+const d = new Date(ts);
     const p = (n) => (n < 10 ? '0' + n : '' + n);
     return d.getFullYear() + '/' + p(d.getMonth() + 1) + '/' + p(d.getDate());
   }
@@ -965,7 +1072,7 @@
         const cv = document.createElement('canvas');
         cv.width = w;
         cv.height = h;
-        cv.getContext('2d').drawImage(img, 0, 0, w, h);
+cv.getContext('2d').drawImage(img, 0, 0, w, h);
         try { out = cv.toDataURL('image/webp', steps[i][1]); } catch (e) { out = ''; }
         if (!out) { try { out = cv.toDataURL('image/jpeg', steps[i][1]); } catch (e2) { out = ''; } }
         if (out && out.length < 700000) break;
@@ -991,7 +1098,7 @@
       cv.getContext('2d').drawImage(img, 0, 0, w, h);
       let out = '';
       try { out = cv.toDataURL('image/webp', 0.8); } catch (e) { out = ''; }
-      if (!out) { try { out = cv.toDataURL('image/jpeg', 0.8); } catch (e2) { out = ''; } }
+if (!out) { try { out = cv.toDataURL('image/jpeg', 0.8); } catch (e2) { out = ''; } }
       URL.revokeObjectURL(url);
       cb(out);
     };
@@ -999,7 +1106,7 @@
     img.src = url;
   }
 
-  function archiveView(host, id) {
+  function archiveView(host, id, startEdit) {
     enterFull();
 
     const isNew = !id;
@@ -1032,8 +1139,8 @@
     if (!origin) { location.hash = '#/app/chat'; return; }
 
     let src = Object.assign({}, origin);
-    let form = Object.assign({}, origin);
-    let isEditing = isNew;
+let form = Object.assign({}, origin);
+    let isEditing = isNew || !!startEdit;
     let step = 'sheet';
     let greeting = '我是' + ME.name;
 
@@ -1062,8 +1169,7 @@
       }
       location.hash = '#/app/chat/' + src.id;
     }
-
-    function dialog(title, tip, okText, onOk) {
+function dialog(title, tip, okText, onOk) {
       const mask = document.createElement('div');
       mask.className = 'arc-mask';
       mask.innerHTML = [
@@ -1085,7 +1191,7 @@
       const keys = ['name', 'avatar', 'tags', 'timeZone', 'polaroidStyle', 'polaroidSize',
         'imageX', 'imageY', 'imageZoom', 'persona', 'personality', 'briefPersona'];
       return keys.some((k) => JSON.stringify(form[k]) !== JSON.stringify(src[k]));
-    }
+}
 
     host.querySelector('[data-back]').addEventListener('click', () => {
       if (step === 'greet') { finishChat(''); return; }
@@ -1100,7 +1206,7 @@
       leave();
     });
 
-    /* ---------- 渲染 ---------- */
+  /* ---------- 渲染 ---------- */
     function tagHTML(removable) {
       return form.tags.map((t, i) =>
         '<span class="arc-tag">' + esc(t) +
@@ -1113,8 +1219,7 @@
       const ratio = POLAROID_RATIOS[form.polaroidStyle] || POLAROID_RATIOS[0];
       const pvH = Math.round(96 * ratio.h / ratio.w);
       const edit = isEditing;
-
-      return [
+return [
         '<section class="arc-sheet">',
         '  <div class="arc-head">',
         '    <h1 class="arc-h1' + (edit ? '' : ' is-view') + '">' + (edit ? 'EDITING ARCHIVE' : 'ARCHIVAL INFORMATION') + '</h1>',
@@ -1133,7 +1238,7 @@
         edit ? '      <button class="arc-imgurl" type="button" data-imgurl>Use IMG URL</button>' : '',
         '    </div>',
         edit
-          ? [
+? [
             '    <label class="arc-name">',
             '      <span class="arc-label">TARGET NAME / CODENAME</span>',
             '      <input type="text" data-name maxlength="16" placeholder="Name or Codename" value="' + esc(form.name) + '" autocomplete="off">',
@@ -1151,7 +1256,7 @@
         '    <div><span class="arc-label">STATUS</span><b>' + (edit ? 'EDITING' : 'ACTIVE') + '</b></div>',
         '    <div><span class="arc-label">WECHAT</span><b class="arc-ro">' + esc(form.wechatID || 'N/A') + '</b></div>',
         '    <div><span class="arc-label">UPDATE</span><b>' + dateText(form.updatedAt) + '</b></div>',
-        '  </div>',
+'  </div>',
 
         '  <div class="arc-row2">',
         '    <div class="arc-tags">',
@@ -1173,7 +1278,7 @@
 
         '  <div class="arc-ratio-row">',
         '    <div class="arc-ratio">',
-        '      <span class="arc-label">PHOTO WALL RATIO</span>',
+'      <span class="arc-label">PHOTO WALL RATIO</span>',
         '      <div class="arc-chips">' + POLAROID_RATIOS.map((r, i) =>
                  '<button class="arc-chip' + (form.polaroidStyle === i ? ' is-on' : '') + '" type="button" data-ratio="' + i + '">' + r.id + '</button>'
                ).join('') + '</div>',
@@ -1186,7 +1291,7 @@
         '    <div class="arc-preview' + (edit ? ' is-edit' : '') + '" data-preview style="height:' + pvH + 'px">',
         form.avatar
           ? '<img class="arc-pv-img" data-pv src="' + esc(form.avatar) + '" style="object-position:' + form.imageX + '% ' + form.imageY + '%;transform:scale(' + form.imageZoom + ')" alt="">'
-          : '<span class="arc-pv-q">?</span>',
+: '<span class="arc-pv-q">?</span>',
         '    </div>',
         '  </div>',
 
@@ -1208,7 +1313,7 @@
 
         (edit || form.briefPersona) ? [
           '  <div class="arc-block">',
-          '    <span class="arc-tab">BRIEF PERSONA</span>',
+'    <span class="arc-tab">BRIEF PERSONA</span>',
           edit
             ? '    <textarea data-brief maxlength="300" placeholder="100-200 字简量人设，给同世界的角色防 OOC 用…">' + esc(form.briefPersona) + '</textarea>'
             : '    <p class="arc-text">' + esc(form.briefPersona) + '</p>',
@@ -1232,10 +1337,10 @@
         '    <textarea class="arc-ta" data-greeting maxlength="80">' + esc(greeting) + '</textarea>',
         '  </div>',
         '</section>'
-      ].join('');
+].join('');
     }
 
-    /* ---------- 取景预览：拖动 / 捏合 / Ctrl+滚轮 ---------- */
+  /* ---------- 取景预览：拖动 / 捏合 / Ctrl+滚轮 ---------- */
     function bindPreview() {
       const box = scroll.querySelector('[data-preview]');
       const pv = scroll.querySelector('[data-pv]');
@@ -1264,7 +1369,7 @@
         const ids = Object.keys(pointers);
         if (ids.length === 2) {
           const a = pointers[ids[0]];
-          const b = pointers[ids[1]];
+const b = pointers[ids[1]];
           pinchStart = Math.hypot(a.x - b.x, a.y - b.y);
           zoomStart = form.imageZoom;
           dragging = false;
@@ -1294,7 +1399,7 @@
 
         if (!dragging) return;
         const r = box.getBoundingClientRect();
-        const dx = e.clientX - lx;
+const dx = e.clientX - lx;
         const dy = e.clientY - ly;
         lx = e.clientX;
         ly = e.clientY;
@@ -1321,7 +1426,7 @@
       mask.innerHTML = [
         '<div class="arc-tzpanel">',
         '  <div class="arc-tzhead"><span>TIMEZONE</span><button type="button" data-close aria-label="关闭">' + closeIcon() + '</button></div>',
-        '  <div class="arc-tzsearch"><input type="text" data-tzq placeholder="Filter zone..." autocomplete="off"></div>',
+'  <div class="arc-tzsearch"><input type="text" data-tzq placeholder="Filter zone..." autocomplete="off"></div>',
         '  <div class="arc-tzlist" data-tzlist></div>',
         '</div>'
       ].join('');
@@ -1341,8 +1446,7 @@
           });
         listBox.innerHTML = rows.join('');
       }
-
-      paintList();
+paintList();
       q.addEventListener('input', paintList);
       mask.querySelector('[data-close]').addEventListener('click', () => mask.remove());
       mask.addEventListener('click', (e) => { if (e.target === mask) mask.remove(); });
@@ -1371,7 +1475,7 @@
 
       const photo = scroll.querySelector('[data-photo]');
       if (photo) {
-        photo.addEventListener('click', () => {
+photo.addEventListener('click', () => {
           const input = document.createElement('input');
           input.type = 'file';
           input.accept = 'image/*';
@@ -1398,7 +1502,7 @@
           const url = window.prompt('粘贴图片地址（http / https）', /^data:/.test(form.avatar) ? '' : form.avatar);
           if (url === null) return;
           const v = url.trim();
-          if (v && !/^(data:image\/|https?:\/\/)/i.test(v)) {
+if (v && !/^(data:image\/|https?:\/\/)/i.test(v)) {
             Miya.toast('只认 http(s) 或图片 dataURL');
             return;
           }
@@ -1426,7 +1530,7 @@
         scroll.querySelector('[data-addtag]').addEventListener('click', addTags);
         ti.addEventListener('keydown', (e) => {
           if (e.key === 'Enter') { e.preventDefault(); addTags(); }
-        });
+});
         bindUntag();
       }
 
@@ -1452,7 +1556,7 @@
       }
       const brief = scroll.querySelector('[data-brief]');
       if (brief) {
-        autoGrow(brief);
+autoGrow(brief);
         brief.addEventListener('input', () => { form.briefPersona = brief.value; autoGrow(brief); });
       }
     }
@@ -1468,7 +1572,7 @@
       });
     }
 
-    /* ---------- 底部 ---------- */
+  /* ---------- 底部 ---------- */
     function paintFoot() {
       if (step === 'greet') {
         foot.innerHTML = '<button class="arc-ghost" type="button" data-skip>跳过</button>' +
@@ -1476,7 +1580,7 @@
         foot.querySelector('[data-skip]').addEventListener('click', () => finishChat(''));
         foot.querySelector('[data-send]').addEventListener('click', () => {
           const area = scroll.querySelector('[data-greeting]');
-          finishChat((area ? area.value : '').trim());
+finishChat((area ? area.value : '').trim());
         });
         return;
       }
@@ -1504,7 +1608,7 @@
 
       foot.innerHTML = [
         '<button class="arc-ghost is-danger" type="button" data-del>删除</button>',
-        '<button class="arc-primary" type="button" data-edit>编辑档案</button>'
+'<button class="arc-primary" type="button" data-edit>编辑档案</button>'
       ].join('');
 
       foot.querySelector('[data-edit]').addEventListener('click', () => {
@@ -1532,37 +1636,66 @@
         tags: form.tags.slice(0, 8),
         timeZone: normalizeTZ(form.timeZone),
         polaroidStyle: clamp(form.polaroidStyle | 0, 0, 4),
-        polaroidSize: form.polaroidSize || 'random',
+polaroidSize: form.polaroidSize || 'random',
+
         imageX: clamp(Number(form.imageX) || 0, 0, 100),
+
         imageY: clamp(Number(form.imageY) || 0, 0, 100),
+
         imageZoom: clamp(Number(form.imageZoom) || 1, 1, 3),
+
         persona: form.persona || '',
+
         personality: form.personality || '',
+
         briefPersona: form.briefPersona || ''
+
       };
+
+
 
       const arr = load();
 
+
+
       if (isNew) {
+
         const newId = 'char_' + now.toString(36);
+
         const c = Object.assign({}, clean, {
+
           id: newId,
+
           wechatID: form.wechatID || genWechatID(),
+
           cls: 'is-' + 'abc'[hash(clean.name) % 3],
+
           online: true,
+
           auto: true,
+
           ts: now,
+
           createdAt: now,
+
           updatedAt: now,
+
           messages: [],
+
           moments: []
+
         });
+
         c.messages.push({
+
           type: 'system',
+
           text: ME.name + ' 已添加了 ' + c.name + '，现在可以开始聊天了。',
+
           t: nowText(), ts: Date.now()
+
         });
-        c.moments.push({
+c.moments.push({
           id: 'sys' + now, ts: now, time: '刚刚',
           text: '加入了小手机', system: true, likes: 0, liked: false
         });
@@ -1596,7 +1729,7 @@
       if (i >= 0) {
         arr[i].messages = arr[i].messages || [];
         if (text) arr[i].messages.push({ from: 'me', type: 'text', text: text, t: nowText(), ts: Date.now() });
-        save(arr);
+save(arr);
       }
       currentTab = 'chat';
       location.hash = '#/app/chat/' + src.id;
@@ -1629,7 +1762,7 @@
       '<div class="oq-app oq-new">',
       '  <header class="oq-nav">',
       '    <button class="oq-nav-btn" type="button" data-back>' + chevronLeft() + '</button>',
-      '    <div class="oq-nav-mid"><span class="oq-nav-name">新的朋友</span></div>',
+'    <div class="oq-nav-mid"><span class="oq-nav-name">新的朋友</span></div>',
       '    <button class="oq-nav-btn is-end" type="button" data-new>添加</button>',
       '  </header>',
       '  <div class="oq-body" data-list>',
@@ -1652,13 +1785,13 @@
     host.querySelector('[data-back]').addEventListener('click', () => {
       currentTab = 'contacts';
       location.hash = '#/app/chat';
-    });
+});
     host.querySelector('[data-new]').addEventListener('click', () => {
       location.hash = '#/app/chat/new';
     });
   }
 
-  /* ============ 6. 对话框 ============ */
+ /* ============ 6. 对话框 ============ */
   function threadView(host, id) {
     enterFull();
     const c = findContact(load(), id);
@@ -1675,7 +1808,7 @@
       '    </div>',
       '    <div class="oq-nav-end">',
       '      <button class="oq-nav-btn" type="button" data-call aria-label="语音通话">' + phoneIcon() + '</button>',
-      '      <button class="oq-nav-btn is-end" type="button" data-menu aria-label="更多">' + menuIcon() + '</button>',
+'      <button class="oq-nav-btn is-end" type="button" data-menu aria-label="更多">' + menuIcon() + '</button>',
       '    </div>',
       '  </header>',
       '  <div class="oq-log" data-log></div>',
@@ -1690,7 +1823,7 @@
       '      <button class="oq-tool" type="button" data-act="voice" aria-label="语音">' + micIcon() + '</button>',
       '      <button class="oq-tool" type="button" data-act="image" aria-label="图片">' + imageIcon() + '</button>',
       '      <button class="oq-tool" type="button" data-act="camera" aria-label="相机">' + cameraIcon() + '</button>',
-      '      <button class="oq-tool" type="button" data-act="emoji" aria-label="表情">' + stickerIcon() + '</button>',
+'      <button class="oq-tool" type="button" data-act="emoji" aria-label="表情">' + stickerIcon() + '</button>',
       '      <button class="oq-tool" type="button" data-act="plus" aria-label="更多">' + plusCircle() + '</button>',
       '    </div>',
       '    <div class="oq-panel" data-panel hidden></div>',
@@ -1715,7 +1848,7 @@
         parts.push('<div class="oq-day">今天</div>');
         let prev = null;
         msgs.forEach((m, i) => {
-          if (prev && gapMinutes(prev, m.t) >= 10) parts.push('<div class="oq-day">' + esc(m.t) + '</div>');
+if (prev && gapMinutes(prev, m.t) >= 10) parts.push('<div class="oq-day">' + esc(m.t) + '</div>');
           parts.push(rowHTML(fresh, m, i));
           prev = m.t;
         });
@@ -1730,22 +1863,34 @@
 
       /* 逐字显示：只对刚收到的那条跑一次，重绘不重播 */
       if (twOnce) {
-        const job = twOnce;
+        /* 连发几条时排队打：轮到谁谁才露头，一条打完隔一小会儿再出下一条 */
+        const jobs = Array.isArray(twOnce) ? twOnce : [twOnce];
         twOnce = null;
-        const node = log.querySelector('[data-msg="' + job.idx + '"] .oq-text');
-        if (node && node.textContent.length === job.len) {
+        const rows = jobs.map((j) => log.querySelector('[data-msg="' + j.idx + '"]'));
+        rows.forEach((r, k) => { if (r && k > 0) r.style.visibility = 'hidden'; });
+        const runJob = (k) => {
+          if (k >= jobs.length) return;
+          const row = rows[k];
+          const node = row && row.querySelector('.oq-text');
+if (!row || !node || node.textContent.length !== jobs[k].len) { runJob(k + 1); return; }
+          row.style.visibility = '';
           const full = node.textContent;
-          let n = 0;
+          let i2 = 0;
           node.classList.add('is-typing-in');
           const tick = () => {
-            n += 1 + Math.floor(Math.random() * 2);
-            node.textContent = full.slice(0, n);
+            i2 += 1 + Math.floor(Math.random() * 2);
+            node.textContent = full.slice(0, i2);
             log.scrollTop = log.scrollHeight;
-            if (n < full.length) setTimeout(tick, 42);
-            else node.classList.remove('is-typing-in');
+            if (i2 < full.length) setTimeout(tick, 40);
+            else {
+              node.classList.remove('is-typing-in');
+              log.scrollTop = log.scrollHeight;
+              setTimeout(() => runJob(k + 1), 260);
+            }
           };
           tick();
-        }
+        };
+        runJob(0);
       }
     }
 
@@ -1755,8 +1900,8 @@
     });
 
     host.querySelector('[data-profile]').addEventListener('click', () => {
-      location.hash = '#/app/chat/char/' + c.id;
-    });
+      location.hash = '#/app/chat/char/' + c.id + '/edit';
+});
 
     host.querySelector('[data-menu]').addEventListener('click', () => {
       location.hash = '#/app/chat/info/' + c.id;
@@ -1780,7 +1925,7 @@
     const pickEl = host.querySelector('[data-pickimg]');
     const voiceBtn = host.querySelector('[data-act="voice"]');
     const pickFileEl = host.querySelector('[data-pickfile]');
-    const pickStk = host.querySelector('[data-pickstk]');
+const pickStk = host.querySelector('[data-pickstk]');
 
     /* 自定义表情包：只存 dataURL 列表 */
     const STK_KEY = 'chat.stickers.v1';
@@ -1814,7 +1959,7 @@
             base: Date.now(), stage: 0,
             first: Math.max(10, Number(t.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000
           });
-        }
+}
       }
       t.ts = Date.now();
       save(arr);
@@ -1848,7 +1993,7 @@
         if (t0) {
           t0.messages.push({ type: 'system', text: '消息已发出，但被对方拒收了。', t: nowText(), ts: Date.now() });
           save(arr0);
-          renderLog();
+renderLog();
         }
         return;
       }
@@ -1875,7 +2020,7 @@
         barEl.className = 'oq-bar';
         barEl.innerHTML = '<div class="oq-bar-in"><b>引用 ' + esc(quoting.name) + '</b><span>' + esc(quoting.text) + '</span></div>' +
           '<button class="oq-bar-x" type="button" data-x aria-label="取消">' + closeIcon() + '</button>';
-        return;
+return;
       }
       barEl.hidden = true;
       barEl.className = 'oq-bar';
@@ -1890,7 +2035,7 @@
       paintBar();
     });
 
-    /* ---------- 底部面板：语音 / 表情包 / 更多 ---------- */
+  /* ---------- 底部面板：语音 / 表情包 / 更多 ---------- */
     function paintPanel(kind, force) {
       const cur = panelEl.dataset.kind || '';
       if (!kind || (cur === kind && !force)) {
@@ -1911,7 +2056,7 @@
           '</button>',
           '<div class="oq-vtype">',
           '  <input type="text" placeholder="也可以打字发过去…" maxlength="200" data-vtext autocomplete="off">',
-          '  <button type="button" data-vsend aria-label="发送">' + sendIcon() + '</button>',
+'  <button type="button" data-vsend aria-label="发送">' + sendIcon() + '</button>',
           '</div>'
         ].join('');
       } else if (kind === 'sticker') {
@@ -1929,7 +2074,7 @@
         panelEl.className = 'oq-panel is-grid';
         panelEl.innerHTML = [
           ['doc', '文档文件', fileIcon()],
-          ['red', '红包', redIcon()],
+['red', '红包', redIcon()],
           ['mphone', 'TA的手机', mobileIcon()],
           ['loc', '位置', locIcon()]
         ].map((it) => '<button type="button" class="oq-grid-item" data-g="' + it[0] + '">' +
@@ -1958,7 +2103,7 @@
         const src = loadStk()[parseInt(st.dataset.stk, 10)];
         if (!src) return;
         commit((t) => t.messages.push({ from: 'me', type: 'sticker', img: src, t: nowText(), ts: Date.now() }));
-        return;
+return;
       }
 
       /* 语音卡片里自己打字发 */
@@ -1995,7 +2140,7 @@
       holdY = e.clientY;
       recCancel = false;
       wantRec = true;
-      hold.classList.add('is-down');
+hold.classList.add('is-down');
       hold.classList.remove('is-cancel');
       startVoice();
     });
@@ -2030,7 +2175,7 @@
     panelEl.addEventListener('pointerup', endHold);
     panelEl.addEventListener('pointercancel', () => {
       recCancel = true;
-      endHold();
+endHold();
     });
 
     /* ---------- 图片 ---------- */
@@ -2060,7 +2205,7 @@
         const scale = Math.min(1, max / Math.max(img.width, img.height));
         const w = Math.max(1, Math.round(img.width * scale));
         const h = Math.max(1, Math.round(img.height * scale));
-        const cv = document.createElement('canvas');
+const cv = document.createElement('canvas');
         cv.width = w;
         cv.height = h;
         cv.getContext('2d').drawImage(img, 0, 0, w, h);
@@ -2085,7 +2230,7 @@
       pickFileEl.value = '';
       if (!f) return;
       if (f.size > 2 * 1024 * 1024) { Miya.toast('文件超过 2MB，浏览器里存不下'); return; }
-      const fr = new FileReader();
+const fr = new FileReader();
       fr.onload = () => {
         commit((t) => t.messages.push({
           from: 'me', type: 'file',
@@ -2097,7 +2242,7 @@
       fr.readAsDataURL(f);
     });
 
-    /* ---------- 通用底部卡片 ---------- */
+  /* ---------- 通用底部卡片 ---------- */
     function openSheet(html, cls) {
       const mask = document.createElement('div');
       mask.className = 'oq-sheet-mask';
@@ -2112,7 +2257,7 @@
         setTimeout(() => { if (mask.parentNode) mask.parentNode.removeChild(mask); }, 180);
       };
       mask.addEventListener('click', (e) => {
-        if (e.target === mask || e.target.closest('[data-close]')) close();
+if (e.target === mask || e.target.closest('[data-close]')) close();
       });
       return { mask: mask, box: box, close: close };
     }
@@ -2136,7 +2281,7 @@
         '<div class="oq-red-amt"><span>¥</span><input type="text" inputmode="decimal" placeholder="0.00" data-red-amt></div>',
         '<input class="oq-sheet-in" type="text" maxlength="16" value="恭喜发财，大吉大利" data-red-note>',
         '<button class="oq-sheet-btn" type="button" data-red-go>塞钱进红包</button>',
-        '<button class="oq-sheet-cancel" type="button" data-close>取消</button>'
+'<button class="oq-sheet-cancel" type="button" data-close>取消</button>'
       ].join(''));
 
       sh.box.querySelector('[data-red-go]').addEventListener('click', () => {
@@ -2156,7 +2301,7 @@
         '<h3 class="oq-sheet-t">发送位置</h3>',
         '<input class="oq-sheet-in" type="text" maxlength="24" placeholder="地点名称，比如「钟楼」" data-loc-name>',
         '<p class="oq-sheet-tip" data-loc-tip>正在取当前位置…</p>',
-        '<button class="oq-sheet-btn" type="button" data-loc-go>发送</button>',
+'<button class="oq-sheet-btn" type="button" data-loc-go>发送</button>',
         '<button class="oq-sheet-cancel" type="button" data-close>取消</button>'
       ].join(''));
 
@@ -2180,7 +2325,7 @@
         if (!place) { Miya.toast('写个地名吧'); return; }
         sh.close();
         commit((t) => t.messages.push({ from: 'me', type: 'location', place: place, addr: coords, t: nowText(), ts: Date.now() }));
-      });
+});
     }
 
     /* ---------- TA 的手机（只读） ---------- */
@@ -2196,7 +2341,7 @@
       else if (m.type === 'red') body = '<span class="oq-mp-mini">红包 ¥' + esc(m.amount) + '</span>';
       else if (m.type === 'location') body = '<span class="oq-mp-mini">位置 ' + esc(m.place) + '</span>';
       else body = esc(m.text || '');
-      return '<div class="oq-mp-row ' + (mine ? 'me' : 'them') + '"><div class="oq-mp-bubble">' + body + '</div></div>';
+return '<div class="oq-mp-row ' + (mine ? 'me' : 'them') + '"><div class="oq-mp-bubble">' + body + '</div></div>';
     }
 
     function openPhone() {
@@ -2219,7 +2364,7 @@
           '    </button>',
           '  </div>',
           '  <div class="oq-mp-foot">' + esc(name) + ' 的手机 · 只能看</div>',
-          '</div>',
+'</div>',
           '<button class="oq-sheet-cancel" type="button" data-close>收起</button>'
         ].join('');
         const btn = sh.box.querySelector('[data-mp-chat]');
@@ -2240,7 +2385,7 @@
         if (back) back.addEventListener('click', () => { sh.box.classList.remove('is-chat'); home(); });
         const lg = sh.box.querySelector('.oq-mp-log');
         if (lg) lg.scrollTop = lg.scrollHeight;
-      };
+};
 
       home();
     }
@@ -2265,7 +2410,7 @@
       document.body.appendChild(box);
 
       const v = box.querySelector('video');
-      v.srcObject = stream;
+v.srcObject = stream;
 
       const stop = () => {
         stream.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} });
@@ -2288,8 +2433,8 @@
       });
     }
 
-    /* ---------- 语音条：按住说话，松手发送，上滑取消 ---------- */
-    function stopRecStream() {
+  /* ---------- 语音条：按住说话，松手发送，上滑取消 ---------- */
+function stopRecStream() {
       if (recStream) {
         recStream.getTracks().forEach((t) => { try { t.stop(); } catch (e) {} });
         recStream = null;
@@ -2324,7 +2469,7 @@
       voiceBtn.classList.add('is-rec');
 
       mr.ondataavailable = (ev) => { if (ev.data && ev.data.size) recChunks.push(ev.data); };
-      mr.onstop = () => {
+mr.onstop = () => {
         const dur = Math.max(1, Math.round((Date.now() - recT0) / 1000));
         const type = mr.mimeType || 'audio/webm';
         const blob = new Blob(recChunks, { type: type });
@@ -2347,7 +2492,7 @@
       paintBar();
       recTick = setInterval(paintBar, 500);
       setTimeout(() => { if (rec && rec === mr) { try { mr.stop(); } catch (e) {} } }, 30000);
-    }
+}
 
     function stopVoice(cancel) {
       if (!rec) return;
@@ -2384,7 +2529,7 @@
         ta.select();
         let ok = false;
         try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-        document.body.removeChild(ta);
+document.body.removeChild(ta);
         Miya.toast(ok ? '已复制' : '复制失败');
       };
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -2410,7 +2555,7 @@
       if (m.type === 'text') html += menuItem('copy', '复制');
       html += menuItem('quote', '引用');
       if (mine && m.type === 'text') html += menuItem('edit', '编辑');
-      if (mine) html += menuItem('retract', '撤回');
+if (mine) html += menuItem('retract', '撤回');
       if (!mine && m.type === 'text') html += menuItem('retry', '重新回复');
       html += '<i class="oq-menu-hr"></i>';
       html += menuItem('del', '删除', true);
@@ -2437,7 +2582,7 @@
         el.classList.add('is-below');
       }
       el.style.left = Math.round(left) + 'px';
-      el.style.top = Math.round(top) + 'px';
+el.style.top = Math.round(top) + 'px';
 
       const tri = el.querySelector('.oq-menu-tri');
       const tx = Math.max(16, Math.min(r.width - 16, x - left));
@@ -2467,7 +2612,7 @@
 
       if (act === 'quote') {
         const label = m.type === 'voice' ? '[语音]' : m.type === 'image' ? '[图片]' : m.text || '';
-        quoting = { name: m.from === 'me' ? ME.name : (t.note || t.name), text: label };
+quoting = { name: m.from === 'me' ? ME.name : (t.note || t.name), text: label };
         editing = null;
         paintBar();
         inp.focus();
@@ -2500,7 +2645,7 @@
           inp.value = last;
           inp.focus();
           Miya.toast('已删掉这条，要说的话放进输入框了');
-        } else {
+} else {
           Miya.toast('已删除');
         }
         return;
@@ -2536,7 +2681,7 @@
     });
 
     log.addEventListener('pointermove', (e) => {
-      if (!lpFrom) return;
+if (!lpFrom) return;
       if (Math.abs(e.clientX - lpFrom.x) > 10 || Math.abs(e.clientY - lpFrom.y) > 10) {
         clearTimeout(lpTimer);
         lpTimer = null;
@@ -2568,7 +2713,7 @@
           paintPanel('voice');
         } else if (k === 'image') {
           pickEl.click();
-        } else if (k === 'camera') {
+} else if (k === 'camera') {
           openCamera();
         } else if (k === 'emoji') {
           paintPanel('sticker');
@@ -2578,7 +2723,7 @@
       });
     });
 
-    /* ---------- 对方回复（发送文字/图片/语音都走这里） ---------- */
+  /* ---------- 对方回复（发送文字/图片/语音都走这里） ---------- */
     /* 聊天里张口要照片，就让 TA 拍一张发过来（不放按钮） */
     let photoBusy = false;
 
@@ -2597,7 +2742,7 @@
         const kind = /合照|合影|一起拍|一起照/.test(s) ? 'both'
           : /拍我|拍一下我|拍张我|给我拍/.test(s) ? 'you'
             : 'self';
-        return { idx: i, kind: kind };
+return { idx: i, kind: kind };
       }
       return '';
     }
@@ -2629,7 +2774,7 @@
         photoBusy = false;
         commit((tt) => tt.messages.push({
           from: 'them', type: 'image', img: src,
-          t: nowText(), ts: Date.now()
+t: nowText(), ts: Date.now()
         }));
         if (Miya.Photos) {
           Miya.Photos.save(src, { name: ask.kind === 'both' ? '合照' : '照片', kind: 'ai' }).catch(() => {});
@@ -2638,6 +2783,44 @@
         photoBusy = false;
         Miya.toast('照片没拍成：' + String((err && err.message) || err).slice(0, 30));
       });
+    }
+
+    /* ---------- 你要一份文档，TA 就真做一份发过来 ---------- */
+    let docBusy = false;
+
+    function docAsk(t) {
+      const list = (t && t.messages) || [];
+      for (let i = list.length - 1; i >= 0; i--) {
+        const m = list[i];
+        if (!m || m.from !== 'me') continue;
+        if (m.type !== 'text') return '';
+        if (m.doc) return '';
+        const s = String(m.text || '');
+        if (DOC_ASK.test(s) || DOC_WORD.test(s)) return { idx: i, text: s };
+        return '';
+      }
+      return '';
+    }
+
+    function maybeDoc() {
+      if (docBusy) return;
+      const t = findContact(load(), id);
+      if (!t) return;
+const ask = docAsk(t);
+      if (!ask) return;
+      docBusy = true;
+      /* 这条要求打过标记，别再重复做第二份 */
+      commit((tt) => { if (tt.messages[ask.idx]) tt.messages[ask.idx].doc = 1; });
+      Miya.toast('TA 在做文档…');
+      makeDoc(t, ask.text).then((file) => {
+        docBusy = false;
+        if (!file) { Miya.toast('文档没做出来，接口没通？'); return; }
+        commit((tt) => tt.messages.push({
+          from: 'them', type: 'file', name: file.name, size: file.size,
+          mime: file.mime, data: file.data, t: nowText(), ts: Date.now()
+        }));
+        Miya.toast('TA 发来一份文档');
+      }).catch(() => { docBusy = false; });
     }
 
     async function requestReply() {
@@ -2650,14 +2833,21 @@
       const typing = document.createElement('div');
       typing.className = 'oq-row them';
       typing.innerHTML = avatar(t0) + '<div class="oq-cell"><div class="oq-bubble is-typing"><i></i><i></i><i></i></div></div>';
-      log.appendChild(typing);
+log.appendChild(typing);
       log.scrollTop = log.scrollHeight;
 
       const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
       const messages = buildFor(t0, memoHistory(t0, budget));
 
+      const sampling = (window.Miya && Miya.World) ? Miya.World.sampling() : null;
+      const sawImg = await attachLastImage(messages, t0);
+
       const started = Date.now();
-      const result = await askAI(messages, (window.Miya && Miya.World) ? Miya.World.sampling() : null);
+      let result = await askAI(messages, sampling);
+      /* 这套接口不认图就别卡住：退回纯文字再问一次 */
+      if (sawImg && (!result.reply || result.error)) {
+        result = await askAI(buildFor(t0, memoHistory(t0, budget)), sampling);
+      }
       const waited = Date.now() - started;
       if (waited < 700) await new Promise((r) => setTimeout(r, 700 - waited));
 
@@ -2667,7 +2857,7 @@
       if (!document.body.contains(log)) return;
 
       if (!result.reply) {
-        Miya.toast(result.error === 'not_configured' ? '后端还没配 key'
+Miya.toast(result.error === 'not_configured' ? '后端还没配 key'
           : result.error === 'offline' ? '后端函数没起来'
             : result.error === 'timeout' ? '对方想了太久'
               : '对方还没上线');
@@ -2682,11 +2872,19 @@
       const arr2 = load();
       const t2 = findContact(arr2, id);
       if (!t2) return;
-      t2.messages.push({
-        from: 'them', type: 'text', text: parsed.text,
-        st: parsed.status || '', inner: parsed.inner || '',
-        think: parsed.think || '',
-        t: nowText(), ts: Date.now()
+      const bubbles = splitBubbles(parsed.text);
+      if (!bubbles.length) return;
+      const start = t2.messages.length;
+      const at = Date.now();
+      bubbles.forEach((line, k) => {
+        const last = k === bubbles.length - 1;
+        t2.messages.push({
+          from: 'them', type: 'text', text: line,
+          st: last ? (parsed.status || '') : '',
+          inner: last ? (parsed.inner || '') : '',
+          think: last ? (parsed.think || '') : '',
+t: nowText(), ts: at + k
+        });
       });
       t2.ts = Date.now();
       memoOf(t2).turns = (memoOf(t2).turns || 0) + 1;
@@ -2695,11 +2893,15 @@
       nudgeDrop(id);
       maybeMemo(id);
 
-      twOnce = optOn(t2, 'typewriter') ? { idx: t2.messages.length - 1, len: parsed.text.length } : null;
+      twOnce = optOn(t2, 'typewriter')
+        ? bubbles.map((line, k) => ({ idx: start + k, len: line.length }))
+        : null;
       renderLog();
 
       /* 我要是张口要了照片，TA 说完话再看心情拍一张 */
       maybePhoto();
+      /* 我要是要一份文档，TA 就去写一份发过来 */
+      maybeDoc();
     }
 
     let playing = null;
@@ -2716,7 +2918,7 @@
         if (mm && mm.audio) {
           try {
             if (playing) { playing.pause(); playing = null; }
-            playing = new Audio(mm.audio);
+playing = new Audio(mm.audio);
             playing.play().catch(() => Miya.toast('这段放不出来'));
           } catch (err) { Miya.toast('这段放不出来'); }
         }
@@ -2747,7 +2949,7 @@
       const redEl = e.target.closest('[data-red]');
       if (redEl) {
         const tt = findContact(load(), id);
-        const rm = tt && tt.messages && tt.messages[parseInt(redEl.dataset.red, 10)];
+const rm = tt && tt.messages && tt.messages[parseInt(redEl.dataset.red, 10)];
         if (rm) openRedCard(rm);
         return;
       }
@@ -2780,8 +2982,8 @@
       const text = input.value.trim();
       if (!text) return;
 
-      /* 编辑态：替换原消息，不发新消息、不触发回复 */
-      if (editing) {
+                          /* 编辑态：替换原消息，不发新消息、不触发回复 */
+if (editing) {
         const k = editing.idx;
         editing = null;
         paintBar();
@@ -2815,8 +3017,7 @@
     if (c.chatBg) log.style.backgroundImage = 'url("' + c.chatBg + '")';
 
     renderLog();
-
-    /* 主动消息要用它把新气泡直接刷进来 */
+/* 主动消息要用它把新气泡直接刷进来 */
     liveThread = { id: id, render: renderLog, log: log };
 
     /* 进来就算看过了 */
@@ -2848,7 +3049,7 @@
   function ciToggle(attr, label, on) {
     return '<label class="ci-row"><span class="ci-label">' + esc(label) + '</span>' +
       '<input type="checkbox" data-sw="' + attr + '"' + (on ? ' checked' : '') + '>' +
-      '<span class="ci-switch"></span></label>';
+'<span class="ci-switch"></span></label>';
   }
 
   function infoView(host, id) {
@@ -2872,7 +3073,7 @@
       '    <button class="oq-nav-btn" type="button" data-back aria-label="返回">' + chevronLeft() + '</button>',
       '    <div class="oq-nav-mid"><span class="oq-nav-name">' + esc(title) + '</span></div>',
       '    <button class="oq-nav-btn is-end" type="button" data-close aria-label="关闭">' + closeIcon() + '</button>',
-      '  </header>',
+'  </header>',
       ci.sub === 'search' ? searchPane(c) : ci.sub === 'books' ? booksPane(c) : ci.sub === 'memory' ? memoryPane(c) : mainPane(c),
       '</div>'
     ].join('');
@@ -2896,6 +3097,13 @@
       '      <span>微信号 ' + esc(c.wechatID || '—') + '</span></div>',
       '  </div>',
 
+      '  <p class="ci-title">角色</p>',
+      '  <div class="ci-group">',
+      '    <button class="ci-row" type="button" data-act="persona"><span class="ci-label">TA 的人设与头像</span>',
+'      <span class="ci-value">' + (c.persona ? (String(c.persona).length + ' 字') : '未设置') + '</span>' +
+           '<span class="ci-arrow">›</span></button>',
+      '  </div>',
+
       '  <p class="ci-title">聊天</p>',
       '  <div class="ci-group">',
       ci.note
@@ -2909,7 +3117,7 @@
       ciToggle('typewriter', '逐字显示', optOn(c, 'typewriter')),
       ciToggle('pinned', '置顶聊天', !!c.pinned),
       ciToggle('blocked', '拉黑 TA', !!c.blocked),
-      '  </div>',
+'  </div>',
 
       '  <p class="ci-title">记忆</p>',
       '  <div class="ci-group">',
@@ -2927,8 +3135,7 @@
       ciToggle('postOn', '主动发朋友圈', c.postOn === true),
       '  </div>',
       '  <p class="ci-hint">主动发消息：你发完最后一条后，第 N 秒、第 10 分钟、第 30 分钟各主动说一句，每次都会调一次接口；从后台切回来最多补一句。主动发朋友圈：每 6 小时最多一条，一天不超过 2 条。</p>',
-
-      '  <p class="ci-title">外观</p>',
+'  <p class="ci-title">外观</p>',
       '  <div class="ci-group">',
       '    <label class="ci-row"><span class="ci-label">聊天背景</span>',
       '      <span class="ci-value">' + (c.chatBg ? '点击更换' : '选择图片') + '</span>',
@@ -2948,7 +3155,7 @@
       '  <div class="ci-group">',
       '    <label class="ci-row">',
       '      <span class="ci-label">视频画面 · 对方</span>',
-      '      <span class="ci-value">' + (c.callVideoPeer ? '点击更换' : '选择图片') + '</span>',
+'      <span class="ci-value">' + (c.callVideoPeer ? '点击更换' : '选择图片') + '</span>',
       '      <span class="ci-thumb"' + (c.callVideoPeer ? ' style="background-image:url(\'' + c.callVideoPeer + '\')"' : '') + '></span>',
       '      <input type="file" accept="image/*" data-vpeer hidden>',
       '    </label>',
@@ -2964,7 +3171,7 @@
         : '',
 
       '  <p class="ci-title">世界</p>',
-      '  <div class="ci-group">',
+'  <div class="ci-group">',
       '    <button class="ci-row" type="button" data-act="books"><span class="ci-label">世界书</span>',
       '      <span class="ci-value">' + esc(bookText) + '</span><span class="ci-arrow">›</span></button>',
       '  </div>',
@@ -2981,7 +3188,7 @@
       '    <button class="ci-row is-danger" type="button" data-act="delete"><span class="ci-label">删除好友</span></button>',
       '  </div>',
       '  <p class="ci-hint">备注只改显示名，不动人设。删除好友会把角色卡、聊天记录和朋友圈一起删掉。</p>',
-      '</div>'
+'</div>'
     ].join('');
   }
 
@@ -3006,7 +3213,7 @@
       ).join(''),
       '  </div>',
       '  <p class="ci-hint">全不勾 = 这个角色用全部世界书；勾了就只用勾中的。下一次发消息立刻生效。</p>',
-      '</div>'
+'</div>'
     ].join('');
   }
 
@@ -3030,7 +3237,7 @@
       '  <div class="ci-group">',
       '    <label class="ci-row"><span class="ci-label">每聊多少回合</span>' +
         '<input class="ci-num" type="number" data-memo-turns min="' + MEMO_TURNS_MIN + '" max="200" step="1" value="' +
-        limit + '"><span class="ci-unit">回合</span></label>',
+limit + '"><span class="ci-unit">回合</span></label>',
       '    <button class="ci-row" type="button" data-act="memo-now"><span class="ci-label">现在整理一次</span>' +
         '<span class="ci-value">' + (memo.turns || 0) + ' / ' + limit + '</span></button>',
       memo.text ? '    <button class="ci-row is-danger" type="button" data-act="memo-clear"><span class="ci-label">清空记忆</span></button>' : '',
@@ -3054,7 +3261,7 @@
     (c.messages || []).forEach((m, i) => {
       const text = m.type === 'text' ? (m.text || '')
         : m.type === 'voice' ? '[语音] ' + (m.dur || '')
-          : m.type === 'transfer' ? '[转账] ' + (m.amount || '')
+: m.type === 'transfer' ? '[转账] ' + (m.amount || '')
             : '[图片]';
       if (String(text).toLowerCase().indexOf(kw) >= 0) hits.push({ i: i, t: m.t || '', x: text });
     });
@@ -3080,7 +3287,7 @@
     function patch(fn) {
       const arr = load();
       const t = findContact(arr, c.id);
-      if (!t) return;
+if (!t) return;
       fn(t);
       t.updatedAt = Date.now();
       save(arr);
@@ -3106,7 +3313,7 @@
         if (key === 'status') Miya.toast(on ? 'TA 会带上心情和内心' : '已关掉状态与内心');
         if (key === 'thinking') Miya.toast(on ? '每轮会先想一遍再回' : '已关掉思维链');
         if (key === 'typewriter') Miya.toast(on ? '回复会一个字一个字出来' : '回复会整段出现');
-        if (key === 'callAuto') Miya.toast(on ? '电话里安静太久 TA 会自己开口' : '已关掉自动搭话');
+if (key === 'callAuto') Miya.toast(on ? '电话里安静太久 TA 会自己开口' : '已关掉自动搭话');
         if (key === 'callMic') Miya.toast(on ? '通话时第一次用麦克风会再问一次' : '通话时不会用麦克风，只能打字');
         if (key === 'callCam') Miya.toast(on ? '视频通话时可以开摄像头' : '视频通话只显示上传的画面');
 
@@ -3130,7 +3337,7 @@
           if (on) {
             postSet(c.id, { last: 0 });
             Miya.toast('TA 会自己发动态');
-          } else {
+} else {
             const all = readMap(POST_KEY);
             delete all[c.id];
             writeMap(POST_KEY, all);
@@ -3140,7 +3347,7 @@
       });
     });
 
-    /* 主动发消息：第一次等多少秒 */
+  /* 主动发消息：第一次等多少秒 */
     const secInput = host.querySelector('[data-nudge-sec]');
     if (secInput) {
       secInput.addEventListener('change', () => {
@@ -3159,7 +3366,7 @@
         turnsInput.value = v;
         patch((t) => { t.memoTurns = v; });
         Miya.toast('每 ' + v + ' 回合整理一次记忆');
-      });
+});
     }
 
     const noteInput = host.querySelector('[data-note]');
@@ -3191,7 +3398,7 @@
           if (!url) { Miya.toast('这张图读不了'); return; }
           patch((t) => { t.chatBg = url; });
           Miya.toast('背景换好了');
-          paintInfo(host);
+paintInfo(host);
         });
       });
     }
@@ -3218,7 +3425,7 @@
         const picked = Miya.$$('[data-book]', host).filter((x) => x.checked).map((x) => x.dataset.book);
         Miya.World.setBinding(c.id, { worldBookIds: picked });
         Miya.toast(picked.length ? '已绑定 ' + picked.length + ' 本' : '恢复用全部世界书');
-      });
+});
     });
 
     const kwInput = host.querySelector('[data-kw]');
@@ -3244,11 +3451,13 @@
 
         if (act === 'note') { ci.note = true; paintInfo(host); return; }
 
+        if (act === 'persona') { location.hash = '#/app/chat/char/' + c.id + '/edit'; return; }
+
         if (act === 'memory') { ci.sub = 'memory'; paintInfo(host); return; }
 
         if (act === 'memo-now') {
           if (btn.dataset.busy === '1') return;
-          btn.dataset.busy = '1';
+btn.dataset.busy = '1';
           const val = btn.querySelector('.ci-value');
           if (val) val.textContent = '整理中…';
           summarize(c.id, { force: true }).then((r) => {
@@ -3276,8 +3485,7 @@
         }
 
         if (act === 'search') { ci.sub = 'search'; ci.kw = ''; paintInfo(host); return; }
-
-        if (act === 'clearbg') {
+if (act === 'clearbg') {
           patch((t) => { t.chatBg = ''; });
           Miya.toast('背景已清掉');
           paintInfo(host);
@@ -3312,7 +3520,7 @@
   /* 文件大小：文档气泡用 */
   function fmtSize(n) {
     if (!n) return '0 B';
-    if (n < 1024) return n + ' B';
+if (n < 1024) return n + ' B';
     if (n < 1024 * 1024) return Math.round(n / 1024) + ' KB';
     return (n / 1024 / 1024).toFixed(1) + ' MB';
   }
@@ -3336,7 +3544,7 @@
           ' style="min-width:' + Math.min(200, 90 + (m.dur || 0) * 5) + 'px">',
         '  <span class="oq-wave">' + '<i></i>'.repeat(6) + '</span>',
         '  <span class="oq-dur">' + esc(m.dur) + '"</span>',
-        '</div>'
+'</div>'
       ].join('');
     } else if (m.type === 'image') {
       inner = '<div class="oq-bubble is-img"><img src="' + esc(m.img || '') + '" alt=""></div>';
@@ -3357,7 +3565,7 @@
         '<div class="oq-bubble is-red" data-red="' + (idx == null ? '' : idx) + '">',
         '  <span class="oq-red-top">' + redIcon() + '<b>' + esc(m.note || '恭喜发财，大吉大利') + '</b></span>',
         '  <span class="oq-red-money">¥' + esc(m.amount) + '</span>',
-        '  <span class="oq-red-foot">红包</span>',
+'  <span class="oq-red-foot">红包</span>',
         '</div>'
       ].join('');
     } else if (m.type === 'location') {
@@ -3384,13 +3592,13 @@
       const en = /^[\x20-\x7E]+$/.test(m.text || '');
       const q = m.quote
         ? '<div class="oq-quote"><b>' + esc(m.quote.name) + '</b><span>' + esc(m.quote.text) + '</span></div>'
-        : '';
+: '';
       inner = '<div class="oq-bubble' + (en ? ' is-en' : '') + '">' + q +
         '<span class="oq-text">' + esc(m.text) + '</span>' +
         '</div>';
     }
 
-    /* 思维链挂在气泡上方，默认折叠，不占正文位置。全局关掉就不出按钮 */
+  /* 思维链挂在气泡上方，默认折叠，不占正文位置。全局关掉就不出按钮 */
     const thinkBox = (m.think && !(Miya.settings && Miya.settings.showThink === false))
       ? [
         '<div class="oq-think-wrap">',
@@ -3409,7 +3617,7 @@
         m.inner ? '<i>⌄</i>' : '',
         '  </button>',
         m.inner ? '<div class="oq-inner" hidden>' + esc(m.inner) + '</div>' : '',
-        '</div>'
+'</div>'
       ].join('')
       : '';
 
@@ -3441,7 +3649,7 @@
     if (sameDay) return hh;
     const y = new Date(now.getTime());
     y.setDate(y.getDate() - 1);
-    const isY = d.getFullYear() === y.getFullYear() && d.getMonth() === y.getMonth() && d.getDate() === y.getDate();
+const isY = d.getFullYear() === y.getFullYear() && d.getMonth() === y.getMonth() && d.getDate() === y.getDate();
     if (isY) return '昨天 ' + hh;
     const sameYear = d.getFullYear() === now.getFullYear();
     return (sameYear ? '' : d.getFullYear() + '年') + (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hh;
@@ -3461,7 +3669,7 @@
   const chevronLeft = () => S('<path d="M15 4.5 7.5 12 15 19.5"/>');
   const chevronRight = () => S('<path d="M9.5 5 16 12l-6.5 7"/>');
   const plusIcon = () => S('<path d="M12 5v14M5 12h14"/>');
-  const plusCircle = () => S('<circle cx="12" cy="12" r="8.6"/><path d="M12 8.4v7.2M8.4 12h7.2"/>');
+const plusCircle = () => S('<circle cx="12" cy="12" r="8.6"/><path d="M12 8.4v7.2M8.4 12h7.2"/>');
   const closeIcon = () => S('<path d="m6 6 12 12M18 6 6 18"/>');
   const phoneIcon = () => S('<path d="M6.4 4.2h2.7l1.5 3.8-1.9 1.4a10.6 10.6 0 0 0 5.9 5.9l1.4-1.9 3.8 1.5v2.7a1.8 1.8 0 0 1-2 1.8A15.4 15.4 0 0 1 4.6 6.2a1.8 1.8 0 0 1 1.8-2z"/>');
   const searchIcon = () => S('<circle cx="10.8" cy="10.8" r="6.2"/><path d="m15.6 15.6 4 4"/>');
@@ -3470,14 +3678,14 @@
   const fileIcon = () => S('<path d="M13.6 3.4H7.2A1.8 1.8 0 0 0 5.4 5.2v13.6a1.8 1.8 0 0 0 1.8 1.8h9.6a1.8 1.8 0 0 0 1.8-1.8V8.2z"/><path d="M13.4 3.6v4.4h4.6"/>');
   const redIcon = () => S('<rect x="5" y="4" width="14" height="16" rx="2.4"/><path d="M5 9.4h14"/><circle cx="12" cy="14.4" r="2.2"/>');
   const locIcon = () => S('<path d="M12 21s6.6-6.1 6.6-10.4A6.6 6.6 0 0 0 5.4 10.6C5.4 14.9 12 21 12 21z"/><circle cx="12" cy="10.4" r="2.4"/>');
-  const mobileIcon = () => S('<rect x="6.6" y="2.8" width="10.8" height="18.4" rx="2.4"/><path d="M10.6 5.2h2.8"/>');
+const mobileIcon = () => S('<rect x="6.6" y="2.8" width="10.8" height="18.4" rx="2.4"/><path d="M10.6 5.2h2.8"/>');
   const sendIcon = () => S('<path d="M5 12h13M12.5 6.5 18.5 12l-6 5.5"/>');
   const replyIcon = () => S('<path d="M20 11.6c0 3.4-3.6 6.1-8 6.1-.9 0-1.8-.1-2.6-.4L5 19.6l1.1-3C4.6 15.3 4 13.5 4 11.6 4 8.2 7.6 5.5 12 5.5s8 2.7 8 6.1z"/><path d="M9.4 11.6h5.2M12.9 9.3l2.3 2.3-2.3 2.3"/>');
   const msgIcon = () => S('<path d="M20 12.3c0 3.6-3.6 6.5-8 6.5-.9 0-1.8-.1-2.6-.4L5.2 20l1.1-3.1C5 15.6 4 14.1 4 12.3 4 8.7 7.6 5.8 12 5.8s8 2.9 8 6.5z"/>');
   const contactIcon = () => S('<circle cx="12" cy="8.6" r="3.8"/><path d="M4.8 20c0-3.6 3.2-6 7.2-6s7.2 2.4 7.2 6"/>');
   const starIcon = () => '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="m12 3.6 2.5 5.4 5.9.7-4.4 4 1.2 5.8L12 16.6 6.8 19.5 8 13.7l-4.4-4 5.9-.7z"/></svg>';
   const heartIcon = () => '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20s-7.4-4.6-7.4-9.3A4.1 4.1 0 0 1 12 8a4.1 4.1 0 0 1 7.4 2.7C19.4 15.4 12 20 12 20z"/></svg>';
-  const micIcon = () => S('<rect x="9" y="3.2" width="6" height="10.6" rx="3"/><path d="M5.6 11.2a6.4 6.4 0 0 0 12.8 0M12 17.6V21"/>');
+const micIcon = () => S('<rect x="9" y="3.2" width="6" height="10.6" rx="3"/><path d="M5.6 11.2a6.4 6.4 0 0 0 12.8 0M12 17.6V21"/>');
   const imageIcon = () => S('<rect x="3.4" y="4.8" width="17.2" height="14.4" rx="2.6"/><circle cx="8.8" cy="9.6" r="1.5"/><path d="m4.6 17.2 5-5 3.4 3.4 2.2-2.2 4.2 4.2"/>');
   const cameraIcon = () => S('<path d="M4.4 8.6h2.6l1.4-2.2h7.2l1.4 2.2h2.6a1.6 1.6 0 0 1 1.6 1.6v7.4a1.6 1.6 0 0 1-1.6 1.6H4.4a1.6 1.6 0 0 1-1.6-1.6v-7.4a1.6 1.6 0 0 1 1.6-1.6z"/><circle cx="12" cy="13.8" r="3.1"/>');
   const stickerIcon = () => S('<rect x="3.6" y="3.6" width="16.8" height="16.8" rx="4.2"/><path d="M8.4 10.2h.01M15.6 10.2h.01"/><path d="M8.8 14.6c.9 1 1.9 1.5 3.2 1.5s2.3-.5 3.2-1.5"/>');
@@ -3487,7 +3695,7 @@
   function memoHistory(c, budget) {
     const memo = memoOf(c);
     const from = Math.min(memo.upto || 0, (c.messages || []).length);
-    return trimHistory((c.messages || []).slice(from), budget);
+return trimHistory((c.messages || []).slice(from), budget);
   }
 
   function buildFor(c, history) {
@@ -3511,7 +3719,7 @@
         role: 'system',
         content: messages[0].content +
           '\n\n【你手机上的事】\n' + ME.name + '翻过你的手机。你心里大概有数——你知道哪几样被动过，但不知道看到了多少。' +
-          '下面这些是你察觉到的：\n' + peekText +
+'下面这些是你察觉到的：\n' + peekText +
           '\n翻得越久、看得越细的，你越觉得已经被看穿了；只是扫一眼的，你也许只当是自己多心。' +
           '\n不用主动招供，也别逐条复述；聊到相关的地方，让情绪和措辞自然受一点影响就好。'
       };
@@ -3541,7 +3749,7 @@
     const from = Math.min(memo.upto || 0, (c.messages || []).length);
     const batch = (c.messages || []).slice(from).filter((m) => m.type !== 'system');
     if (batch.length < 4 && !o.force) return { error: 'short' };
-    if (!batch.length) return { error: 'short' };
+if (!batch.length) return { error: 'short' };
 
     const lines = batch.slice(-200)
       .map((m) => (m.from === 'me' ? ME.name : (c.note || c.name || 'TA')) + '：' + briefOf(m))
@@ -3570,7 +3778,7 @@
 
     const text = String(r.reply).replace(/\s*\n+\s*/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 900);
     const arr2 = load();
-    const c2 = findContact(arr2, id);
+const c2 = findContact(arr2, id);
     if (!c2) return { error: 'no_contact' };
     const m2 = memoOf(c2);
     m2.text = text;
@@ -3581,7 +3789,7 @@
     return { text: text };
   }
 
-  /* 每回复一次就记一轮，到阈值后在后台悄悄总结一次 */
+ /* 每回复一次就记一轮，到阈值后在后台悄悄总结一次 */
   function maybeMemo(id) {
     const c = findContact(load(), id);
     if (!c) return;
@@ -3602,10 +3810,18 @@
     const t = findContact(arr, id);
     if (!t || !parsed || !parsed.text) return null;
     t.messages = t.messages || [];
-    t.messages.push({
-      from: 'them', type: 'text', text: parsed.text,
-      st: parsed.status || '', inner: parsed.inner || '', think: parsed.think || '',
-      t: nowText(), ts: Date.now(), active: true
+    const bubbles = splitBubbles(parsed.text);
+if (!bubbles.length) return null;
+    const at = Date.now();
+    bubbles.forEach((line, k) => {
+      const last = k === bubbles.length - 1;
+      t.messages.push({
+        from: 'them', type: 'text', text: line,
+        st: last ? (parsed.status || '') : '',
+        inner: last ? (parsed.inner || '') : '',
+        think: last ? (parsed.think || '') : '',
+        t: nowText(), ts: at + k, active: last
+      });
     });
     t.ts = Date.now();
     const here = !!(liveThread && liveThread.id === id && liveThread.log && document.body.contains(liveThread.log));
@@ -3623,7 +3839,7 @@
     return (window.Miya && Miya.World)
       ? Miya.World.parseReply(raw, name)
       : { text: String(raw == null ? '' : raw).trim(), status: '', inner: '', think: '' };
-  }
+}
 
   /* 你没回，TA 主动再说一句 */
   async function fireNudge(id, stage, gapMin) {
@@ -3644,11 +3860,11 @@
     const wxNudge = weatherNote();
     if (wxNudge && messages[0] && messages[0].role === 'system') {
       messages[0] = { role: 'system', content: messages[0].content + '\n\n' + wxNudge };
-    }
+}
     messages.push({
       role: 'user',
       content: '（只有你能看到的提示：上一句发出去已经 ' + gapMin + ' 分钟了，对方一直没说话。' +
-        '现在主动再说一句，就一句话，短、口语，顺着刚才的气氛往下说。' +
+        '现在主动再说一句，一到两条，短、口语，顺着刚才的气氛往下说。' +
         '不要提「等」「怎么不回」，不要解释，不要加旁白和括号。）'
     });
 
@@ -3674,7 +3890,7 @@
 
     const sys = [
       '你在扮演「' + (c.name || '一个人') + '」，现在要发一条朋友圈。',
-      '只输出正文，一到两句话，不超过 40 个字，像普通人随手写的。',
+'只输出正文，一到两句话，不超过 40 个字，像普通人随手写的。',
       '不要 emoji，不要引号，不要话题标签，不要空泛的抒情。',
       '不要提 AI、不要提聊天、不要解释你在干什么。'
     ].join('\n');
@@ -3702,7 +3918,7 @@
     const text = String(r.reply)
       .replace(/^[\s"'“”「」]+/, '').replace(/[\s"'“”「」]+$/, '')
       .replace(/\s+/g, ' ').trim().slice(0, 120);
-    if (!text) return;
+if (!text) return;
 
     const arr = load();
     const t = findContact(arr, id);
@@ -3732,7 +3948,7 @@
       const st = map[id];
       if (!st || !st.base || nudging[id]) return;
       const now = Date.now();
-      const want = stageOf(now - st.base, st.first);
+const want = stageOf(now - st.base, st.first);
       if (want <= (st.stage || 0)) return;
       const gapMin = Math.max(1, Math.round((now - st.base) / 60000));
       nudging[id] = true;
@@ -3760,7 +3976,7 @@
   function startActive() {
     if (tickTimer) return;
     tickTimer = setInterval(tickActive, 12000);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden) tickActive(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) tickActive(); });
     setTimeout(tickActive, 3000);
   }
 
@@ -3804,7 +4020,12 @@
       if (param === 'new') { archiveView(host, ''); return; }
       if (param === 'requests') { requestsView(host); return; }
       if (param === 'post') { postView(host); return; }
-      if (param.indexOf('char/') === 0) { archiveView(host, param.slice(5)); return; }
+      if (param.indexOf('char/') === 0) {
+        const rest = param.slice(5);
+        if (/\/edit$/.test(rest)) archiveView(host, rest.replace(/\/edit$/, ''), true);
+        else archiveView(host, rest, false);
+        return;
+      }
       if (param.indexOf('info/') === 0) { infoView(host, param.slice(5)); return; }
       if (param) { threadView(host, param); return; }
       shell(host);

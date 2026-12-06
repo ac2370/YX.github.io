@@ -56,7 +56,7 @@
       <main id="desktop" class="page page-home is-active">
         <!-- 顶屏时钟：日期 / 大号时间 / 一句手写 -->
         <header id="home-clock" aria-label="时间">
-<p class="hc-date" id="hc-date">12月6日 周日</p>
+          <p class="hc-date" id="hc-date">12月6日 周日</p>
           <p class="hc-time" id="hc-time">09:41</p>
           <p class="hc-line" id="hc-line" data-edit="line">Be with you</p>
         </header>
@@ -80,7 +80,7 @@
         <div class="polaroids">
           <figure class="polaroid p-left">
             <span class="pin" aria-hidden="true"></span>
-<img src="https://picsum.photos/seed/stone-carving/240/260?grayscale" alt="" loading="lazy" data-photo="shot1">
+            <img src="https://picsum.photos/seed/stone-carving/240/260?grayscale" alt="" loading="lazy" data-photo="shot1">
             <figcaption data-edit="cap1">stone &amp; light</figcaption>
           </figure>
           <figure class="polaroid p-mid">
@@ -99,7 +99,7 @@
         <div class="cluster">
           <span class="bubble b-tl">♡ uuu so..さん...♡</span>
           <span class="bubble b-tr">・✧♡✧・愛</span>
-<span class="bubble b-ml">天使的謊話命中註定</span>
+          <span class="bubble b-ml">天使的謊話命中註定</span>
           <span class="bubble b-mr">♡ milky kitty 98</span>
 
           <div class="avatar-big" role="button" tabindex="0" data-photo="face" aria-label="换成你选的图片">
@@ -125,7 +125,7 @@
               <div class="meta">
                 <span class="song">First Love Letter</span>
                 <span class="artist">About Us</span>
-</div>
+              </div>
             </div>
 
             <p class="lyric">: 你的出現讓我開始相信天使的存在<br>and keep this little heartbeat only for us</p>
@@ -144,7 +144,7 @@
               <button class="ctrl ctrl-play" type="button" aria-label="播放" data-play></button>
               <button class="ctrl" type="button" aria-label="下一首" data-icon="next"></button>
               <button class="ctrl" type="button" aria-label="播放列表" data-icon="list"></button>
-</div>
+            </div>
           </article>
 
           <aside class="weather-mini glass-card" id="weather-mini" data-state="ready" aria-label="天气小组件">
@@ -163,7 +163,7 @@
         </div>
 
         <!-- 便签卡：排在播放器 / 天气卡片下面 -->
-<aside id="note-card" aria-label="便签">
+                <aside id="note-card" aria-label="便签">
                   <p class="note-head">TODAY · 便签</p>
                   <ol class="note-list">
                     <li><span class="idx">1</span><span class="txt">早点睡</span></li>
@@ -186,7 +186,7 @@
 
     <!-- 4.4 通用 App 容器：所有「假 App」「聊天页」「设置页」都在这里挂载 -->
     <section id="app-view-container" class="layer is-closed" aria-hidden="true">
-<header id="app-view-header">
+      <header id="app-view-header">
         <button id="app-back" class="icon-btn" type="button" aria-label="返回桌面">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
             <path d="M15 5 8 12l7 7"/>
@@ -214,6 +214,7 @@
 <script src="js/identity.js"></script>   <!-- 我的人设卡：名字 / 性别 / 简介，替换各模块里写死的 (^_^) -->
 <script src="js/chat.js"></script>       <!-- 聊天 + 论坛，AI 请求走 /.netlify/functions/chat -->
 <script src="js/world.js"></script>      <!-- 世界层：世界书 / 卷宗 / 绑定，把设定拼进 messages -->
+<script src="js/chat-plus.js"></script>   <!-- 在线聊天增强：纯气泡 / 看图 / 发文件 / 改人设 -->
 <script src="js/settings.js"></script>
 <script src="js/worldbook.js"></script>
 <script src="js/call.js"></script>        <!-- 语音通话：状态机 + 浏览器 TTS/STT -->
@@ -231,4 +232,5 @@
 
 </body>
 </html>
+
 

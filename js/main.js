@@ -170,6 +170,8 @@ window.APP_CONFIG = {
     showThink: false,      // 思维链（角色级可覆盖）
     timeAware: true,       // 把当前时间写进提示词
     historyChars: 3200,    // 每轮发给模型的前文字数上限
+    chatTimeout: 60,       // 接口超时（秒），慢模型可以调到 90
+    chatRetry: false,      // 超时后是否自动再发一次
     wall: ''               // 桌面壁纸 dataURL
   };
   const settings = Object.assign({}, SETTINGS_DEFAULT, store.get('settings', {}));

@@ -349,4 +349,744 @@ async function handleWeather(request, env) {
     /* 城市：纯数字当 LocationID，否则先查 GeoAPI */
     let locId = '';
     let locName = city;
-    if (
+    if (/^\d{4,12}$/.test(city)) {
+      locId = city;
+    } else {
+      const geoBase = (host === 'devapi.qweather.com')
+        ? 'https://geoapi.qweather.com/v2/city/lookup'
+        : 'https://' + host + '/geo/v2/city/lookup';
+      const geo = await getJSON(geoBase + '?location=' + encodeURIComponent(city) +
+'&number=1&key=' + encodeURIComponent(key));
+      if (String(geo.code) !== '200' || !geo.location || !geo.location.length) {
+        return json(200, { ok: false, error: 'city ' + (geo.code || '404') });
+      }
+      locId = geo.location[0].id;
+      locName = geo.location[0].name || city;
+    }
+
+    const base = 'https://' + host + '/v7/weather/';
+    const qs = '?location=' + encodeURIComponent(locId) + '&key=' + encodeURIComponent(key);
+    const [nowRes, dayRes] = await Promise.all([
+      getJSON(base + 'now' + qs),
+      getJSON(base + '3d' + qs)
+    ]);
+
+    if (String(nowRes.code) !== '200') {
+      return json(200, { ok: false, error: String(nowRes.code) });
+    }
+
+    return json(200, {
+      ok: true,
+      name: locName,
+      now: nowRes.now || {},
+      daily: (dayRes && dayRes.daily) || []
+    });
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/aborted|abort/i.test(msg)) return json(200, { ok: false, error: 'timeout' });
+    return json(200, { ok: false, error: msg || 'network' });
+}
+}
+
+/* ======================= 音乐（网易云代理） =======================
+   原 netlify/functions/music.js 用 Netlify Blobs 存 MUSIC_U，这里换成 KV。
+   二维码不再本地生成 SVG（Worker 没有 qrcode 库），返回 svg:''，
+   前端会自动回退到 api.qrserver.com 出图 —— 这段回退逻辑本来就在 js/music.js 里。 */
+
+const NC_API = 'https://music.163.com';
+const NC_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+const MUSIC_KEY_RE = /^[A-Za-z0-9_-]{16,80}$/;
+
+/* Workers 的 Headers 不一定有 getSetCookie，做两层兜底 */
+function readSetCookies(headers) {
+  try {
+    if (typeof headers.getSetCookie === 'function') {
+      const arr = headers.getSetCookie();
+      if (arr && arr.length) return arr;
+    }
+  } catch (e) {}
+  const one = headers.get('set-cookie');
+  if (!one) return [];
+  return one.split(/,(?=[^;,=\s]+=)/).map((s) => s.trim()).filter(Boolean);
+}
+
+async function nc(path, cookie, opts) {
+  const init = {
+    method: (opts && opts.method) || 'GET',
+    headers: {
+      'User-Agent': NC_UA,
+'Referer': 'https://music.163.com/',
+      'Accept': 'application/json, text/plain, */*',
+      'Accept-Language': 'zh-CN,zh;q=0.9'
+    }
+  };
+  if (cookie) init.headers.Cookie = cookie;
+  if (opts && opts.body) {
+    init.method = opts.method || 'POST';
+    init.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    init.body = opts.body;
+  }
+
+  const res = await fetch(NC_API + path, init);
+  const raw = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(raw);
+  } catch (e) {
+    data = { code: res.status, raw: String(raw || '').slice(0, 300) };
+  }
+  return { data: data, cookies: readSetCookies(res.headers), status: res.status };
+}
+
+function pickCookie(list, name) {
+  const arr = list || [];
+  for (let i = 0; i < arr.length; i++) {
+    const one = String(arr[i] || '');
+    if (one.indexOf(name + '=') === 0) return one.split(';')[0];
+  }
+  return '';
+}
+
+/* 解析「MUSIC_U=xxx; __csrf=yyy」这类手贴 Cookie，只留真正需要的几个 */
+function cleanCookie(raw) {
+  const s = String(raw || '').trim();
+if (!s) return '';
+  const keep = ['MUSIC_U', '__csrf', 'MUSIC_A', 'NMTID'];
+  const out = [];
+  s.split(';').forEach((part) => {
+    const t = part.trim();
+    if (!t) return;
+    const name = t.split('=')[0];
+    if (keep.indexOf(name) >= 0) out.push(t);
+  });
+  if (!out.length && s.indexOf('=') > 0) return s;
+  return out.join('; ');
+}
+
+function ncHasLogin(raw) {
+  return /MUSIC_U=[^;\s]{8,}/.test(String(raw || ''));
+}
+
+async function ncWhoami(cookie) {
+  const r = await nc('/api/nuser/account/get?csrf_token=', cookie);
+  const d = r.data || {};
+  if (d.code !== 200 || !d.account) return null;
+  const p = d.profile || {};
+  return {
+    uid: d.account.id || p.userId || 0,
+    nickname: p.nickname || ('用户 ' + (d.account.id || '')),
+    avatar: p.avatarUrl || '',
+    vip: Number(p.vipType || 0) > 0
+  };
+}
+
+function musicTrack(s) {
+  const ar = (s.ar || s.artists || []).map((a) => a.name).filter(Boolean).join(' / ');
+  return {
+    id: 'nc_' + s.id,
+    nid: s.id,
+    title: s.name || '无题',
+artist: ar || '未知',
+    album: (s.al || s.album || {}).name || '',
+    duration: Math.round((s.dt || s.duration || 0) / 1000),
+    coverUrl: (s.al || s.album || {}).picUrl || '',
+    source: 'online'
+  };
+}
+
+async function handleMusic(request, env) {
+  if (request.method === 'OPTIONS') return preflight();
+
+  const url = new URL(request.url);
+  const q = url.searchParams;
+  const action = String(q.get('action') || 'status');
+
+  let body = {};
+  if (request.method === 'POST') {
+    try {
+      body = await request.json();
+    } catch (e) {
+      body = {};
+    }
+  }
+
+  const h = request.headers;
+  let key = String(h.get('x-miya-key') || q.get('k') || '').trim();
+
+  try {
+    /* ---- 归属校验：第一个带 key 的请求当 owner ---- */
+    let owner = String((await kvGet(env, 'music:owner')) || '');
+    if (!owner) {
+      if (!key || !MUSIC_KEY_RE.test(key)) {
+        return json(401, {
+          error: 'need_key',
+          message: kvReady(env) ? '缺 x-miya-key，刷新页面重试' : 'Worker 没绑定 MIYA_KV，音乐没法存登录状态'
+        });
+}
+      try {
+        await kvPut(env, 'music:owner', key);
+        owner = key;
+      } catch (e) {
+        return json(503, {
+          error: 'kv_unbound',
+          message: 'Worker 没绑定 KV：Storage & databases → KV → 绑定到本 Worker，变量名填 MIYA_KV'
+        });
+      }
+    }
+    if (key !== owner) return json(403, { error: 'bad_key' });
+
+    let cookie = String((await kvGet(env, 'music:cookie')) || '');
+
+    /* ---------------- 登录状态 ---------------- */
+    if (action === 'status') {
+      if (!ncHasLogin(cookie)) return json(200, { loggedIn: false, need: 'login' });
+      const me = await ncWhoami(cookie);
+      if (!me) {
+        await kvDel(env, 'music:cookie');
+        return json(200, { loggedIn: false, need: 'login', note: 'cookie 失效了' });
+      }
+      await kvPut(env, 'music:uid', String(me.uid)).catch(() => {});
+      return json(200, { loggedIn: true, me: me });
+    }
+
+    /* ---------------- 扫码登录 ---------------- */
+    if (action === 'qr') {
+      const r = await nc('/api/login/qrcode/unikey?type=1', '', { method: 'POST', body: 'type=1' });
+const d = r.data || {};
+      if (d.code !== 200 || !d.unikey) {
+        return json(502, { error: 'qr_fail', detail: d });
+      }
+      const target = 'https://music.163.com/login?codekey=' + encodeURIComponent(d.unikey);
+      /* svg 留空，交给前端回退到 api.qrserver.com */
+      return json(200, { key: d.unikey, url: target, svg: '' });
+    }
+
+    if (action === 'qrcheck') {
+      const k = String(q.get('key') || '');
+      if (!k) return json(400, { error: 'no_key' });
+      const r = await nc(
+        '/api/login/qrcode/client/login?key=' + encodeURIComponent(k) + '&type=1',
+        '', { method: 'POST', body: 'type=1' }
+      );
+      const d = r.data || {};
+      const code = Number(d.code || 0);
+
+      if (code === 803) {
+        const mu = pickCookie(r.cookies, 'MUSIC_U');
+        const csrf = pickCookie(r.cookies, '__csrf');
+        if (!mu) return json(200, { code: 803, loggedIn: false, note: '没拿到登录凭据' });
+        const next = mu + (csrf ? '; ' + csrf : '');
+        await kvPut(env, 'music:cookie', next);
+const me = await ncWhoami(next);
+        if (me) await kvPut(env, 'music:uid', String(me.uid)).catch(() => {});
+        return json(200, { code: 803, loggedIn: !!me, me: me });
+      }
+
+      return json(200, { code: code });   /* 800 过期 / 801 等待扫 / 802 已扫待确认 */
+    }
+
+    /* ---------------- 手动贴 Cookie ---------------- */
+    if (action === 'cookie') {
+      const raw = cleanCookie(body.cookie || q.get('cookie') || '');
+      if (!ncHasLogin(raw)) return json(400, { error: 'bad_cookie', note: '里面没有 MUSIC_U' });
+      const me = await ncWhoami(raw);
+      if (!me) return json(400, { error: 'cookie_invalid', note: '这个 Cookie 不认，可能过期了' });
+      await kvPut(env, 'music:cookie', raw);
+      await kvPut(env, 'music:uid', String(me.uid)).catch(() => {});
+      return json(200, { loggedIn: true, me: me });
+    }
+
+    if (action === 'logout') {
+      await kvDel(env, 'music:cookie');
+      await kvDel(env, 'music:uid');
+      return json(200, { loggedIn: false });
+    }
+
+    /* ---------------- 以下都要登录 ---------------- */
+if (!ncHasLogin(cookie)) return json(401, { error: 'not_logged_in' });
+
+    if (action === 'playlists') {
+      let uid = String((await kvGet(env, 'music:uid')) || '');
+      if (!uid) {
+        const me = await ncWhoami(cookie);
+        if (!me) return json(401, { error: 'not_logged_in' });
+        uid = String(me.uid);
+        await kvPut(env, 'music:uid', uid).catch(() => {});
+      }
+      const r = await nc('/api/user/playlist?uid=' + encodeURIComponent(uid) + '&limit=200&offset=0', cookie);
+      const d = r.data || {};
+      if (d.code !== 200) return json(502, { error: 'playlist_fail', detail: d });
+      const list = (d.playlist || []).map((p) => ({
+        id: p.id,
+        name: p.name || '未命名歌单',
+        coverUrl: p.coverImgUrl || '',
+        count: p.trackCount || 0
+      }));
+      return json(200, { list: list, uid: uid });
+    }
+
+    if (action === 'playlist') {
+      const id = String(q.get('id') || '');
+      if (!id) return json(400, { error: 'no_id' });
+      const r = await nc('/api/v6/playlist/detail?id=' + encodeURIComponent(id) + '&n=1000&s=8', cookie);
+const d = r.data || {};
+      if (d.code !== 200 || !d.playlist) return json(502, { error: 'detail_fail', detail: d });
+      const p = d.playlist;
+      const tracks = (p.tracks || []).map(musicTrack);
+      return json(200, {
+        id: p.id,
+        name: p.name || '',
+        coverUrl: p.coverImgUrl || '',
+        count: p.trackCount || tracks.length,
+        tracks: tracks
+      });
+    }
+
+    /* 播放地址：VIP 账号的 cookie 有效时，320k 也能拿到 */
+    if (action === 'url') {
+      const id = String(q.get('id') || '').replace(/^nc_/, '');
+      if (!id) return json(400, { error: 'no_id' });
+      const ids = encodeURIComponent('[' + id + ']');
+      const r = await nc('/api/song/enhance/player/url?ids=' + ids + '&br=320000', cookie);
+      const d = r.data || {};
+      const one = (d.data || [])[0] || null;
+      if (d.code !== 200) {
+        return json(502, { error: 'url_fail', code: d.code, msg: d.msg || d.message || '' });
+      }
+      if (!one) return json(200, { url: '', reason: '这首没返回数据' });
+const playUrl = String(one.url || '').replace(/^http:\/\//, 'https://');
+      return json(200, {
+        url: playUrl,
+        br: one.br || 0,
+        size: one.size || 0,
+        fee: one.fee,
+        reason: playUrl ? '' : '这首拿不到地址（版权或会员限制）'
+      });
+    }
+
+    if (action === 'lyric') {
+      const id = String(q.get('id') || '').replace(/^nc_/, '');
+      if (!id) return json(400, { error: 'no_id' });
+      const r = await nc('/api/song/lyric?id=' + encodeURIComponent(id) + '&lv=-1&kv=-1&tv=-1', cookie);
+      const d = r.data || {};
+      return json(200, { lyric: (d.lrc && d.lrc.lyric) || '' });
+    }
+
+    if (action === 'search') {
+      const w = String(q.get('q') || '').trim();
+      if (!w) return json(200, { songs: [] });
+      const r = await nc(
+        '/api/search/get/web?s=' + encodeURIComponent(w) + '&type=1&limit=24&offset=0',
+        cookie
+      );
+      const d = r.data || {};
+      const songs = (d.result && d.result.songs) || [];
+      return json(200, { songs: songs.map(musicTrack) });
+}
+
+    return json(400, { error: 'unknown_action', action: action });
+  } catch (err) {
+    return json(500, { error: 'proxy_error', message: String((err && err.message) || err).slice(0, 300) });
+  }
+}
+
+/* ======================= 现实桥 =======================
+   原 netlify/functions/bridge.js 用 Netlify Blobs + web-push，
+   这里换成 KV + 手写 Web Push（WebCrypto 实现 aes128gcm + VAPID）。
+   没配 VAPID 私钥时自动跳过推送，邮箱功能照常。 */
+
+const MAX_EVENTS = 120;
+const MAX_PAYLOAD = 4000;
+const TOKEN_RE = /^[A-Za-z0-9_-]{16,80}$/;
+const GEN_TIMEOUT = 14000;
+
+function makeEventId() {
+  return 'ev_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+
+async function loadInbox(env, token) {
+  const d = await kvGetJSON(env, 'bridge:inbox:' + token);
+  if (d && Array.isArray(d.items)) {
+    return { items: d.items, wakeAt: Number(d.wakeAt) || 0 };
+  }
+  return { items: [], wakeAt: 0 };
+}
+
+async function saveInbox(env, token, data) {
+  await kvPutJSON(env, 'bridge:inbox:' + token, {
+    items: data.items.slice(-MAX_EVENTS),
+wakeAt: Number(data.wakeAt) || 0,
+    updatedAt: Date.now()
+  });
+}
+
+function readBridgeToken(request, body) {
+  const h = request.headers;
+  const auth = h.get('authorization') || '';
+  let t = '';
+  if (/^Bearer\s+/i.test(String(auth))) t = String(auth).replace(/^Bearer\s+/i, '').trim();
+  if (!t && body && body.token) t = String(body.token);
+  if (!t) {
+    const q = new URL(request.url).searchParams;
+    if (q.get('token')) t = String(q.get('token'));
+  }
+  return t.trim();
+}
+
+/* ---------- 生成一句：用前端同步上来的角色快照 ---------- */
+async function composeReply(env, snapshot, eventText) {
+  const base = String(env.AI_BASE_URL || '').replace(/\/+$/, '');
+  const key = String(env.AI_API_KEY || '');
+  const model = String(env.AI_MODEL || '');
+  if (!base || !key || !model) return '';
+
+  const who = String(snapshot.charName || 'TA');
+  const persona = String(snapshot.persona || '').slice(0, 1200);
+
+  const sys = [
+    '你是' + who + '，正在用小手机给手机主人发一条消息。',
+    persona ? '你的人设：' + persona : '',
+    '规则：用第一人称，只写这一句要说的话，60 字以内，不要旁白，不要解释，不要加引号。'
+].filter(Boolean).join('\n');
+
+  const usr = eventText
+    ? '刚刚发生：' + String(eventText).slice(0, 600) + '\n结合这件事说一句。'
+    : '没有什么特别的事，找个理由说一句。';
+
+  const url = /\/chat\/completions$/.test(base) ? base : base + '/chat/completions';
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), GEN_TIMEOUT);
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+      body: JSON.stringify({
+        model: model,
+        messages: [{ role: 'system', content: sys }, { role: 'user', content: usr }],
+        temperature: 0.9,
+        max_tokens: 200
+      }),
+      signal: ctrl.signal
+    });
+    clearTimeout(timer);
+    const data = await res.json().catch(() => null);
+    const c = data && data.choices && data.choices[0];
+    const text = c && c.message ? String(c.message.content || '') : '';
+    return text.replace(/^["“”']|["“”']$/g, '').trim().slice(0, 200);
+  } catch (err) {
+clearTimeout(timer);
+    return '';
+  }
+}
+
+/* ---------- Web Push（WebCrypto 版） ---------- */
+
+function b64uToBytes(s) {
+  const norm = String(s).replace(/-/g, '+').replace(/_/g, '/');
+  const pad = '='.repeat((4 - (norm.length % 4)) % 4);
+  const bin = atob(norm + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToB64u(bytes) {
+  const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  let s = '';
+  for (let i = 0; i < arr.length; i++) s += String.fromCharCode(arr[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function concatBytes(...arrs) {
+  let len = 0;
+  arrs.forEach((a) => { len += a.length; });
+  const out = new Uint8Array(len);
+  let off = 0;
+  arrs.forEach((a) => { out.set(a, off); off += a.length; });
+  return out;
+}
+
+async function hkdf(ikm, salt, info, bits) {
+  const key = await crypto.subtle.importKey('raw', ikm, { name: 'HKDF' }, false, ['deriveBits']);
+const out = await crypto.subtle.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt: salt, info: info },
+    key,
+    bits
+  );
+  return new Uint8Array(out);
+}
+
+async function vapidJwt(env, audience, subject) {
+  const pubRaw = b64uToBytes(env.VAPID_PUBLIC);
+  const privRaw = b64uToBytes(env.VAPID_PRIVATE);
+  if (pubRaw.length !== 65 || privRaw.length !== 32) {
+    throw new Error('vapid_key_format');
+  }
+  const jwk = {
+    kty: 'EC',
+    crv: 'P-256',
+    x: bytesToB64u(pubRaw.slice(1, 33)),
+    y: bytesToB64u(pubRaw.slice(33, 65)),
+    d: bytesToB64u(privRaw)
+  };
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const enc = new TextEncoder();
+  const header = bytesToB64u(enc.encode(JSON.stringify({ typ: 'JWT', alg: 'ES256' })));
+  const now = Math.floor(Date.now() / 1000);
+  const payload = bytesToB64u(enc.encode(JSON.stringify({
+    aud: audience,
+    exp: now + 12 * 3600,
+    sub: subject
+  })));
+  const data = enc.encode(header + '.' + payload);
+const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data);
+  return header + '.' + payload + '.' + bytesToB64u(new Uint8Array(sig));
+}
+
+async function sendPush(env, subscription, message) {
+  const pub = String(env.VAPID_PUBLIC || '').trim();
+  const priv = String(env.VAPID_PRIVATE || '').trim();
+  const subject = String(env.VAPID_SUBJECT || 'mailto:hello@example.com');
+  if (!pub || !priv) return { ok: false, reason: 'no_vapid' };
+  if (!subscription || !subscription.endpoint || !subscription.keys) {
+    return { ok: false, reason: 'bad_subscription' };
+  }
+
+  try {
+    const endpoint = String(subscription.endpoint);
+    const audience = new URL(endpoint).origin;
+    const jwt = await vapidJwt(env, audience, subject);
+
+    const uaPub = b64uToBytes(subscription.keys.p256dh);
+    const authSecret = b64uToBytes(subscription.keys.auth);
+
+    /* 一次性的 P-256 密钥对 */
+    const as = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey));
+    const uaKey = await crypto.subtle.importKey('raw', uaPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, as.privateKey, 256));
+
+    /* RFC8291：先算 IKM，再派生 CEK 和 NONCE */
+    const authInfo = concatBytes(new TextEncoder().encode('WebPush: info\x00'), uaPub, asPub);
+    const ikm = await hkdf(shared, authSecret, authInfo, 256);
+
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const cek = await hkdf(ikm, salt, new TextEncoder().encode('Content-Encoding: aes128gcm\x00'), 128);
+    const nonce = await hkdf(ikm, salt, new TextEncoder().encode('Content-Encoding: nonce\x00'), 96);
+
+    /* 明文末尾加 0x02 表示最后一条记录 */
+    const bodyBytes = new TextEncoder().encode(JSON.stringify(message));
+    const plaintext = concatBytes(bodyBytes, new Uint8Array([2]));
+
+    const aesKey = await crypto.subtle.importKey('raw', cek, { name: 'AES-GCM' }, false, ['encrypt']);
+const cipher = new Uint8Array(await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce, tagLength: 128 },
+      aesKey,
+      plaintext
+    ));
+
+    /* aes128gcm 头部：salt(16) | rs(4) | idlen(1) | keyid(65) | 密文 */
+    const header = new Uint8Array(16 + 4 + 1 + 65);
+    header.set(salt, 0);
+    new DataView(header.buffer).setUint32(16, 4096, false);
+    header[20] = 65;
+    header.set(asPub, 21);
+
+    const body = concatBytes(header, cipher);
+
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Authorization': 'vapid t=' + jwt + ', k=' + pub,
+        'Content-Encoding': 'aes128gcm',
+        'Content-Type': 'application/octet-stream',
+        'TTL': '86400',
+        'Urgency': 'normal'
+      },
+      body: body
+    });
+
+    if (res.status >= 200 && res.status < 300) return { ok: true };
+    return { ok: false, reason: 'status ' + res.status };
+  } catch (err) {
+    return { ok: false, reason: String((err && err.message) || err).slice(0, 80) };
+}
+}
+
+async function handleBridge(request, env) {
+  if (request.method === 'OPTIONS') return preflight();
+
+  const q = new URL(request.url).searchParams;
+
+  if (!kvReady(env)) {
+    return json(503, {
+      error: 'kv_unbound',
+      message: 'Worker 没绑定 KV：Storage & databases → KV → 绑定到本 Worker，变量名填 MIYA_KV'
+    });
+  }
+
+  /* ==================== POST ==================== */
+  if (request.method === 'POST') {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch (err) {
+      return json(400, { error: 'bad_json', message: '请求体不是合法 JSON' });
+    }
+
+    const token = readBridgeToken(request, body);
+    if (!TOKEN_RE.test(token)) {
+      return json(401, {
+        error: 'bad_token',
+        message: '缺令牌，或者令牌格式不对（16~80 位字母数字，走 Authorization: Bearer）'
+      });
+    }
+
+    const action = String(body.action || 'push');
+
+    /* 存推送订阅 */
+    if (action === 'subscribe') {
+      const sub = body.subscription;
+      if (!sub || !sub.endpoint) {
+        return json(400, { error: 'bad_subscription', message: '订阅对象不完整' });
+}
+      try {
+        await kvPutJSON(env, 'bridge:push:' + token, { subscription: sub, at: Date.now() });
+        return json(200, { ok: true });
+      } catch (err) {
+        return json(502, { error: 'store_write_failed', message: String((err && err.message) || err).slice(0, 200) });
+      }
+    }
+
+    if (action === 'unsubscribe') {
+      await kvDel(env, 'bridge:push:' + token);
+      return json(200, { ok: true });
+    }
+
+    /* 存角色快照：让服务端在没有小手机时也知道该怎么说话 */
+    if (action === 'snapshot') {
+      const snap = body.snapshot || {};
+      try {
+        await kvPutJSON(env, 'bridge:persona:' + token, {
+          charId: String(snap.charId || '').slice(0, 60),
+          charName: String(snap.charName || '').slice(0, 40),
+          persona: String(snap.persona || '').slice(0, 2000),
+          at: Date.now()
+        });
+        return json(200, { ok: true });
+      } catch (err) {
+        return json(502, { error: 'store_write_failed', message: String((err && err.message) || err).slice(0, 200) });
+}
+    }
+
+    if (action === 'pull') {
+      const box = await loadInbox(env, token);
+      return json(200, {
+        ok: true,
+        items: box.items.slice(0, 60),
+        total: box.items.length,
+        wakeAt: box.wakeAt,
+        serverTime: Date.now()
+      });
+    }
+
+    if (action === 'ack') {
+      const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
+      const box = await loadInbox(env, token);
+      const kill = new Set(ids);
+      box.items = box.items.filter((x) => !kill.has(String(x.id)));
+      await saveInbox(env, token, box);
+      return json(200, { ok: true, total: box.items.length });
+    }
+
+    if (action === 'clear') {
+      await saveInbox(env, token, { items: [], wakeAt: 0 });
+      return json(200, { ok: true, total: 0 });
+    }
+
+    /* 默认：收一条信号 */
+    const rawPayload = body.payload;
+    let payloadText = '';
+    if (typeof rawPayload === 'string') payloadText = rawPayload;
+    else if (rawPayload && typeof rawPayload === 'object') payloadText = JSON.stringify(rawPayload);
+payloadText = payloadText.slice(0, MAX_PAYLOAD);
+
+    const item = {
+      id: makeEventId(),
+      type: String(body.type || 'signal').slice(0, 40),
+      payload: payloadText,
+      at: Date.now()
+    };
+
+    const box = await loadInbox(env, token);
+    box.items.push(item);
+    await saveInbox(env, token, box);
+    return json(200, { ok: true, id: item.id, total: box.items.length });
+  }
+
+  /* ==================== GET ==================== */
+  if (request.method === 'GET') {
+    const token = readBridgeToken(request, null);
+    if (!TOKEN_RE.test(token)) return plain(401, 'bad token');
+
+    const action = String(q.get('action') || 'wake');
+    if (action !== 'wake') return plain(404, 'unknown action');
+
+    const box = await loadInbox(env, token);
+    box.wakeAt = Date.now();
+    await saveInbox(env, token, box);
+
+    /* 有新订阅就顺手生成一句推回去 */
+    let pushed = false;
+    let reply = '';
+
+    try {
+      const saved = await kvGetJSON(env, 'bridge:push:' + token);
+      const snap = await kvGetJSON(env, 'bridge:persona:' + token);
+if (saved && saved.subscription) {
+        const last = box.items.length ? box.items[box.items.length - 1] : null;
+        const eventText = last ? String(last.payload || '') : '';
+
+        reply = await composeReply(env, snap || {}, eventText);
+
+        if (reply) {
+          const r = await sendPush(env, saved.subscription, {
+            title: (snap && snap.charName) || '小手机',
+            body: reply,
+            url: './',
+            tag: 'miya-bridge'
+          });
+          pushed = !!r.ok;
+        }
+      }
+    } catch (err) {
+      /* 推送失败不影响 wake 本身 */
+    }
+
+    if (reply) return plain(200, reply);
+    return plain(200, 'ok ' + box.items.length + (pushed ? ' pushed' : ''));
+  }
+
+  return json(405, { error: 'method_not_allowed', message: '只接受 GET / POST' });
+}
+
+/* ======================= 入口 ======================= */
+
+export default {
+  async fetch(request, env) {
+    const raw = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
+    /* 前端用的是 Netlify 的 /.netlify/functions/x，这里也认 /netlify/functions/x。
+       两种写法都进同一个处理函数，前端一行不用改。 */
+    const path = raw.replace(/^\/\.netlify\//, '/netlify/');
+
+    if (path === '/netlify/functions/chat') return handleChat(request, env);
+    if (path === '/netlify/functions/weather') return handleWeather(request, env);
+    if (path === '/netlify/functions/music') return handleMusic(request, env);
+    if (path === '/netlify/functions/bridge') return handleBridge(request, env);
+
+    /* 其余交给静态资源；没有绑定时退一个 404 */
+    if (env && env.ASSETS) return env.ASSETS.fetch(request);
+    return new Response('Not Found', { status: 404 });
+  }
+};

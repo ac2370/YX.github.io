@@ -255,6 +255,97 @@
     return baseList();
   }
 
+  /* ======================= 用聊天生图 ======================= */
+  function genTime(ts) {
+    if (!ts) return '还没聊过';
+    var d = new Date(ts);
+    var p = function (n) { return ('0' + n).slice(-2); };
+    return (d.getMonth() + 1) + '/' + d.getDate() + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+  }
+
+  function genTargets() {
+    if (!(window.Miya && Miya.ChatPeek && Miya.ChatPeek.list)) return [];
+    return (Miya.ChatPeek.list() || []).map(function (c) {
+      var full = Miya.ChatPeek.get(c.id) || {};
+      var msgs = (full.messages || []).filter(function (m) { return m.type !== 'system'; });
+      var last = 0;
+      for (var i = msgs.length - 1; i >= 0; i--) { if (msgs[i].ts) { last = msgs[i].ts; break; } }
+      return { id: c.id, name: c.name || '未命名', last: last };
+    }).sort(function (a, b) { return b.last - a.last; });
+  }
+
+  function genReady() {
+    if (!(window.Miya && Miya.Face)) { Miya.toast('画像模块还没加载'); return false; }
+    if (!Miya.api.ready('image')) { Miya.toast('还没填生图接口，去设置 → 生图模型'); return false; }
+    return true;
+  }
+
+  function openGenSheet() {
+    if (!genReady()) return;
+    var list = genTargets();
+    if (!list.length) { Miya.toast('还没有联系人，先去聊天里加一个'); return; }
+    openSheet('用最近的聊天画一张', list.slice(0, 8).map(function (c) {
+      return {
+        label: c.name,
+        val: genTime(c.last),
+        act: function () { genFromChat(c.id); }
+      };
+    }));
+  }
+
+  /* 相册这张图怎么来的：最近 10 条对话 + 角色的长期记忆；
+     正向/反向词和画像由 face.js 的 buildPrompt 照旧带上 */
+  function genFromChat(id) {
+    if (!genReady()) return;
+    var full = Miya.ChatPeek.get(id) || {};
+    var name = full.name || 'TA';
+    var memo = (full.memo && full.memo.text) ? String(full.memo.text).replace(/\s+/g, ' ') : '';
+    var msgs = (full.messages || []).filter(function (m) { return m.type !== 'system'; });
+    var tail = msgs.slice(-10).map(function (m) {
+      var who = m.from === 'me' ? '我' : name;
+      var txt = (m.type === 'image' || m.img) ? '（发了一张照片）' : String(m.text || '').replace(/\s+/g, ' ');
+      return txt ? (who + '：' + txt) : '';
+    }).filter(Boolean).join('；');
+
+    var hasMe = Miya.Face.has('me');
+    var hasTa = Miya.Face.has(id);
+    var both = hasMe && hasTa;
+
+    var scene = [
+      '画一张正在发生的照片：' + name + (both ? '和我' : '') + '在这一刻的样子',
+      tail ? ('刚刚的对话：' + tail.slice(0, 320)) : '',
+      memo ? ('他们之间的背景：' + memo.slice(0, 160)) : '',
+      '画面里不要出现文字、水印、对话框和手机界面'
+    ].filter(Boolean).map(function (x) { return x.replace(/[。；;，,]+$/, ''); }).join('。');
+
+    var el = ov();
+    el.innerHTML = '<div class="ph-dim"></div>' +
+      '<div class="ph-askbox"><b>正在画一张</b><p>' + esc(name) + ' · 按最近 ' +
+      Math.min(10, msgs.length) + ' 条对话' + (memo ? '和 TA 的长期记忆' : '') + '来画</p></div>';
+    el.className = 'ph-ov is-on';
+
+    Miya.Face.make({
+      refs: both ? ['me', id] : (hasTa ? [id] : []),
+      meKey: both,
+      otherKey: id,
+      meName: Miya.Face.myName(),
+      otherName: name,
+      scene: scene,
+      log: function () { }
+    }).then(function (src) {
+      return Miya.Photos.save(src, { name: name + ' · 聊天里画的', kind: 'ai' }).then(function (rec) {
+        closeOv();
+        S.tab = 'albums';
+        S.album = null;
+        paint();
+        if (rec && rec.id) openViewer(rec.id, baseList());
+      });
+    }).catch(function (err) {
+      closeOv();
+      Miya.toast('没画成：' + String((err && err.message) || err).slice(0, 40));
+    });
+  }
+
   /* ======================= 渲染：单元格 ======================= */
   function cellHTML(it) {
     var on = !!S.picked[it.id];
@@ -382,7 +473,7 @@
 
     var list = baseList();
     var head = '<div class="ph-top"><h1 class="ph-h1">相簿</h1>' +
-      '<div class="ph-top-r"><button class="ph-icobtn" type="button" data-up aria-label="上传">' + IC.plus + '</button></div></div>';
+      '<div class="ph-top-r"><button class="ph-icobtn" type="button" data-gen aria-label="用聊天画一张">' + IC.plus + '</button></div></div>';
 
     if (!list.length) return head + emptyHTML('相簿是空的', '照片进来之后，这里会自动分成收藏、上传、生成和按月四个相簿');
 
@@ -798,6 +889,9 @@
       return;
     }
 
+    /* 相簿右上角的加号：用最近的聊天画一张 */
+    if (t.closest('[data-gen]')) { openGenSheet(); return; }
+
     /* 上传 */
     if (t.closest('[data-up]')) {
       if (fileInput) fileInput.click();
@@ -855,6 +949,7 @@
     /* 更多菜单 */
     if (t.closest('[data-more]')) {
       openSheet('相册', [
+        { label: '用聊天画一张', icon: IC.plus, act: function () { openGenSheet(); } },
         { label: '上传照片', icon: IC.upload, act: function () { if (fileInput) fileInput.click(); } },
         {
           label: '拍照', icon: IC.share, act: function () {

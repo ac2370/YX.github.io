@@ -2817,6 +2817,15 @@
       return '';
     }
 
+    /* 聊天里对方发出来的图，统一落进相册 */
+    function saveChatPhoto(src, kind) {
+      if (!src) return;
+      if (!(window.Miya && Miya.Photos && typeof Miya.Photos.save === 'function')) return;
+      Miya.Photos.save(src, { name: kind === 'both' ? '合照' : '照片', kind: 'ai' }).catch((e) => {
+        Miya.toast('相册没存上：' + String((e && e.message) || e).slice(0, 24));
+      });
+    }
+
     function maybePhoto() {
       if (photoBusy) return;
       if (!Miya.Face || !Miya.api.ready('image')) return;
@@ -2846,9 +2855,7 @@
           from: 'them', type: 'image', img: src,
           t: nowText(), ts: Date.now()
         }));
-        if (Miya.Photos) {
-          Miya.Photos.save(src, { name: ask.kind === 'both' ? '合照' : '照片', kind: 'ai' }).catch(() => {});
-        }
+        saveChatPhoto(src, ask.kind);
       }).catch((err) => {
         photoBusy = false;
         Miya.toast('照片没拍成：' + String((err && err.message) || err).slice(0, 30));

@@ -155,6 +155,7 @@
 
   /* 把一条回包拆成几颗独立气泡：一条消息一行。单行太长时按句末再切一刀。 */
   function splitBubbles(text) {
+    if (window.Miya && Miya.Alive) return Miya.Alive.bubbles(text, arguments[1] || '');
     const raw = String(text == null ? '' : text).replace(/\r/g, '').trim();
     if (!raw) return [];
     let parts = raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
@@ -1766,6 +1767,11 @@
         arr.push(c);
         save(arr);
 
+        /* 新角色默认不绑任何世界书；老角色没写过这个键的，行为照旧（= 全部） */
+        if (window.Miya && Miya.World && Miya.World.setBinding) {
+          Miya.World.setBinding(newId, { worldBookIds: [] });
+        }
+
         src = c;
         form = Object.assign({}, c);
         isEditing = false;
@@ -1949,7 +1955,7 @@
             else {
               node.classList.remove('is-typing-in');
               log.scrollTop = log.scrollHeight;
-              setTimeout(() => runJob(k + 1), 260);
+              setTimeout(() => runJob(k + 1), Math.max(200, Math.min(2000, Number(Miya.settings.multiSendGap) || 800)));
             }
           };
           tick();
@@ -2021,7 +2027,7 @@
         if (t.nudgeOn) {
           nudgeSet(id, {
             base: Date.now(), stage: 0,
-            first: Math.max(10, Number(t.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000
+            first: MiyaAliveDelay(t.id, Math.max(10, Number(t.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000)
           });
         }
       }
@@ -2046,7 +2052,7 @@
       if (target.nudgeOn) {
         nudgeSet(id, {
           base: Date.now(), stage: 0,
-          first: Math.max(10, Number(target.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000
+          first: MiyaAliveDelay(target.id, Math.max(10, Number(target.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000)
         });
       }
       renderLog();
@@ -2909,6 +2915,8 @@
       const started = Date.now();
       let result = null;
       let streamed = 0;      /* 流式下已经真正发出去的泡泡数 */
+      let metaHit = false;   /* 这条回包崩人设了，整条作废 */
+      let usedStream = false;
       let draftNode = null;
 
       /* 半成品气泡：还在生成的那一行，边收边变长 */
@@ -2941,10 +2949,28 @@
         log.scrollTop = log.scrollHeight;
       }
 
+      /* 兜底：整条都在崩人设，就用最短的一句顶上，绝不把「我是 XX 模型」发出去 */
+      function commitFallback() {
+        const word = ['……', '嗯', '算了'][Math.floor(Math.random() * 3)];
+        commitLine(word);
+        dropDraft();
+        const arrF = load();
+        const tF = findContact(arrF, id);
+        if (tF) { memoOf(tF).turns = (memoOf(tF).turns || 0) + 1; save(arrF); nudgeDrop(id); }
+        if (document.body.contains(log)) renderLog();
+      }
+
       const useStream = !(window.Miya && Miya.settings) || Miya.settings.chatStream !== false;
       if (useStream) {
+        usedStream = true;
         result = await askStream(messages, sampling, (text, preview) => {
           if (typing.parentNode) typing.parentNode.removeChild(typing);
+          if (Miya.Alive) {
+            const ck = Miya.Alive.lineCheck(text);
+            if (ck.kind !== 'text') { dropDraft(); return; }
+            if (Miya.Alive.isMeta(ck.text)) { dropDraft(); metaHit = true; return; }
+            text = ck.text;
+          }
           if (preview) showDraft(text); else commitLine(text);
         });
         /* 上游不吃流式就直接退回整段；已经落了气泡就别重来一遍 */
@@ -2978,20 +3004,28 @@
         return;
       }
 
+      const streamOK = usedStream && !!result && !result.error && !!(result.reply || '').length;
+
       const parsed = (window.Miya && Miya.World)
         ? Miya.World.parseReply(result.reply, t0.name)
         : { text: result.reply, status: '', inner: '', think: '' };
 
-      /* 流式：每一行已经当气泡发过了，这里只补状态/内心/思考 */
+      /* 流式真出过气泡：只补状态/内心/思考，别整段重发 */
+      if (streamOK && streamed === 0) {
+        if (metaHit) commitFallback();
+        return;
+      }
       if (streamed > 0) {
+        const ALs = (window.Miya && Miya.Alive) ? Miya.Alive.ingest(result.reply, t0) : null;
+        if (ALs) Miya.Alive.merge(t0.id, ALs.state);
         const arr3 = load();
         const t3 = findContact(arr3, id);
         if (t3 && t3.messages.length) {
           for (let i = t3.messages.length - 1; i >= 0; i--) {
             const m3 = t3.messages[i];
             if (m3 && m3.from === 'them') {
-              m3.st = parsed.status || '';
-              m3.inner = parsed.inner || '';
+              m3.st = (ALs && ALs.panel) || parsed.status || '';
+              m3.inner = (ALs && ALs.inner) || parsed.inner || '';
               m3.think = parsed.think || '';
               break;
             }
@@ -3010,7 +3044,14 @@
       const arr2 = load();
       const t2 = findContact(arr2, id);
       if (!t2) return;
-      const bubbles = splitBubbles(parsed.text);
+      if (window.Miya && Miya.Alive && Miya.Alive.isMeta(result.reply)) {
+        const r2 = await askAI(messages, sampling);
+        if (r2 && r2.reply && !Miya.Alive.isMeta(r2.reply)) result = r2;
+        else { commitFallback(); return; }
+      }
+      const AL = (window.Miya && Miya.Alive) ? Miya.Alive.ingest(result.reply, t0) : null;
+      if (AL) Miya.Alive.merge(t0.id, AL.state);
+      const bubbles = (AL && AL.bubbles.length) ? AL.bubbles : splitBubbles(parsed.text, t0.name);
       if (!bubbles.length) return;
       const start = t2.messages.length;
       const at = Date.now();
@@ -3018,8 +3059,8 @@
         const last = k === bubbles.length - 1;
         t2.messages.push({
           from: 'them', type: 'text', text: line,
-          st: last ? (parsed.status || '') : '',
-          inner: last ? (parsed.inner || '') : '',
+          st: last ? ((AL && AL.panel) || parsed.status || '') : '',
+          inner: last ? ((AL && AL.inner) || parsed.inner || '') : '',
           think: last ? (parsed.think || '') : '',
           t: nowText(), ts: at + k
         });
@@ -3223,10 +3264,11 @@
   function mainPane(c) {
     const hasWorld = !!(window.Miya && Miya.World);
     const books = hasWorld ? Miya.World.loadBooks() : [];
-    const bound = hasWorld ? ((Miya.World.loadBindings().byCharacter[c.id] || {}).worldBookIds || []) : [];
+    const slot = hasWorld ? (Miya.World.loadBindings().byCharacter[c.id] || {}) : {};
+    const ids = hasWorld ? Miya.World.bookIdsOf(slot) : [];
     const bookText = !books.length ? '还没有书'
-      : bound.length ? bound.length + ' 本'
-        : '全部 ' + books.length + ' 本';
+      : (ids === null || ids === Miya.World.ALL_BOOKS) ? '全部 ' + books.length + ' 本'
+        : ids.length ? ids.length + ' 本' : '未绑定';
 
     return [
       '<div class="ci-wrap">',
@@ -3242,6 +3284,16 @@
       '      <span class="ci-value">' + (c.persona ? (String(c.persona).length + ' 字') : '未设置') + '</span>' +
            '<span class="ci-arrow">›</span></button>',
       '  </div>',
+      '  <p class="ci-title">情绪</p>',
+      '  <div class="ci-group">',
+      '    <div class="ci-row"><span class="ci-label">此刻的数值</span>',
+      '      <span class="ci-value">' + (function () {
+        var sv = (window.Miya && Miya.Alive) ? Miya.Alive.state(c.id) : null;
+        if (!sv) return '—';
+        return '好感 ' + sv['好感度'] + ' · 占有 ' + sv['占有欲'] + ' · 焦虑 ' + sv['焦虑值'] + ' · 倦怠 ' + sv['倦怠值'];
+      })() + '</span></div>',
+      '  </div>',
+
 
       '  <p class="ci-title">聊天</p>',
       '  <div class="ci-group">',
@@ -3341,18 +3393,22 @@
       return '<div class="ci-wrap"><div class="ci-group"><div class="ci-row"><span class="ci-label">还没有世界书</span></div></div>' +
         '<p class="ci-hint">去桌面上的「世界书」建一本。</p></div>';
     }
-    const bound = (Miya.World.loadBindings().byCharacter[c.id] || {}).worldBookIds || [];
+    const slotB = Miya.World.loadBindings().byCharacter[c.id] || {};
+    const ids = Miya.World.bookIdsOf(slotB);
+    const allOn = ids === null || ids === Miya.World.ALL_BOOKS;
+    const picked = Array.isArray(ids) ? ids : [];
 
     return [
       '<div class="ci-wrap">',
       '  <div class="ci-group">',
       books.map((b) =>
         '<label class="ci-row"><span class="ci-label">' + esc(b.name || '未命名') + '</span>' +
-        '<input type="checkbox" data-book="' + esc(b.id) + '"' + (bound.indexOf(b.id) >= 0 ? ' checked' : '') + '>' +
+        '<input type="checkbox" data-book="' + esc(b.id) + '"' +
+        (allOn || picked.indexOf(b.id) >= 0 ? ' checked' : '') + '>' +
         '<span class="ci-switch"></span></label>'
       ).join(''),
       '  </div>',
-      '  <p class="ci-hint">全不勾 = 这个角色用全部世界书；勾了就只用勾中的。下一次发消息立刻生效。</p>',
+      '  <p class="ci-hint">勾中的才会进这个角色的提示词；一本都不勾 = 这个角色不用世界书。全勾上 = 以后新加的书也自动带上。下一次发消息立刻生效。</p>',
       '</div>'
     ].join('');
   }
@@ -3464,7 +3520,7 @@
             const base = mine.length ? (mine[mine.length - 1].ts || Date.now()) : Date.now();
             nudgeSet(c.id, {
               base: base, stage: 0,
-              first: Math.max(10, Number(cc && cc.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000
+              first: MiyaAliveDelay(c.id, Math.max(10, Number(cc && cc.nudgeSec) || NUDGE_SEC_DEFAULT) * 1000)
             });
             Miya.toast('TA 会在你停下之后自己找你');
           } else {
@@ -3562,9 +3618,15 @@
 
     Miya.$$('[data-book]', host).forEach((el) => {
       el.addEventListener('change', () => {
-        const picked = Miya.$$('[data-book]', host).filter((x) => x.checked).map((x) => x.dataset.book);
-        Miya.World.setBinding(c.id, { worldBookIds: picked });
-        Miya.toast(picked.length ? '已绑定 ' + picked.length + ' 本' : '恢复用全部世界书');
+        const all = Miya.$$('[data-book]', host);
+        const total = all.length;
+        const picked = all.filter((x) => x.checked).map((x) => x.dataset.book);
+        /* 全勾 = 写成 ['*']，以后新增的书也自动算上；一本不勾 = 明确空数组，不再回落到「全部」 */
+        const val = picked.length && picked.length === total ? [Miya.World.ALL_BOOKS] : picked;
+        Miya.World.setBinding(c.id, { worldBookIds: val });
+        Miya.toast(!picked.length ? '这个角色不再用世界书'
+          : val.length === 1 && val[0] === Miya.World.ALL_BOOKS ? '已用上全部 ' + total + ' 本'
+            : '已绑定 ' + picked.length + ' 本');
       });
     });
 
@@ -3951,7 +4013,9 @@
     const t = findContact(arr, id);
     if (!t || !parsed || !parsed.text) return null;
     t.messages = t.messages || [];
-    const bubbles = splitBubbles(parsed.text);
+    const ALl = (window.Miya && Miya.Alive && parsed.raw) ? Miya.Alive.ingest(parsed.raw, t) : null;
+    if (ALl) Miya.Alive.merge(t.id, ALl.state);
+    const bubbles = splitBubbles(parsed.text, t.name);
     if (!bubbles.length) return null;
     const at = Date.now();
     bubbles.forEach((line, k) => {
@@ -3976,10 +4040,20 @@
     return t;
   }
 
+  /* 追发延迟：焦虑值 ≥ 阈值时按 15~180 秒线性插值，越慌追得越快 */
+  function MiyaAliveDelay(id, fallbackMs) {
+    try {
+      if (window.Miya && Miya.Alive) return Miya.Alive.delayMs(id, fallbackMs);
+    } catch (e) {}
+    return fallbackMs;
+  }
+
   function cleanSay(raw, name) {
-    return (window.Miya && Miya.World)
+    const p = (window.Miya && Miya.World)
       ? Miya.World.parseReply(raw, name)
       : { text: String(raw == null ? '' : raw).trim(), status: '', inner: '', think: '' };
+    p.raw = String(raw == null ? '' : raw);
+    return p;
   }
 
   /* 你没回，TA 主动再说一句 */
@@ -4005,7 +4079,8 @@
     messages.push({
       role: 'user',
       content: '（只有你能看到的提示：上一句发出去已经 ' + gapMin + ' 分钟了，对方一直没说话。' +
-        '现在主动再说一句，一到两条，短、口语，顺着刚才的气氛往下说。' +
+        '你现在的状态由你自己判断：想说什么就发一到两条，短、口语，顺着刚才的气氛往下说；' +
+        '要是觉得没必要再说，就只输出那两行数值和内心、一个字正文都不写，我这边会自动静默，不会显示成空消息。' +
         '不要提「等」「怎么不回」，不要解释，不要加旁白和括号。）'
     });
 
@@ -4015,7 +4090,10 @@
     if (baseAt && nowBase !== baseAt) return;
     nudgeSet(id, { stage: stage, ts: Date.now() });
     if (!r.reply) return;
+    const ALn = (window.Miya && Miya.Alive) ? Miya.Alive.ingest(r.reply, c) : null;
+    if (ALn) Miya.Alive.merge(c.id, ALn.state);          /* 沉默也算数：数值照样更新 */
     const parsed = cleanSay(r.reply, c.name);
+    if (ALn && !ALn.bubbles.length) return;              /* 她决定不说话 */
     if (!parsed.text) return;
     landTheirs(id, parsed);
   }

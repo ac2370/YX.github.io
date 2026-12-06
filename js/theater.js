@@ -568,6 +568,20 @@
     return c && c.persona ? c.persona : '';
   }
 
+  /* 世界书：勾了「剧场」的书，按书名/条目关键词命中这段前情与角色名才进提示词 */
+  function worldBit(s) {
+    var W = Miya.World;
+    if (!W || typeof W.modulePrompt !== 'function') return '';
+    var c = charOf(s.charId) || {};
+    var txt = W.modulePrompt('theater', {
+      name: s.charName || c.name || '',
+      userName: s.userName || '',
+      persona: c.persona || '',
+      personality: c.personality || ''
+    }, [s.charName || '', s.userName || '', s.premise || ''].join(' '), 1500);
+    return txt ? '【世界设定】\n' + txt : '';
+  }
+
   /* 扮演：每一轮接着演 */
   function sceneSystem(s) {
     var bits = [];
@@ -575,6 +589,8 @@
     var ps = personaOf(s);
     if (ps) bits.push('【人设】\n' + ps);
     bits.push('【前情提要】\n' + s.premise);
+    var wb1 = worldBit(s);
+    if (wb1) bits.push(wb1);
     bits.push([
       '【输出契约】',
       '每次 150~400 字。',
@@ -608,6 +624,8 @@
     var ps = personaOf(s);
     if (ps) bits.push('【' + s.charName + ' 的人设】\n' + ps);
     bits.push('【前情提要】\n' + s.premise);
+    var wb2 = worldBit(s);
+    if (wb2) bits.push(wb2);
     bits.push([
       '【输出契约】',
       '接着往下写一段，300~500 字。',

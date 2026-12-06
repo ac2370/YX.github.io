@@ -368,6 +368,8 @@
       fd.append('n', '1');
       fd.append('size', cfg.size);
       if (cfg.model) fd.append('model', cfg.model);
+      /* 反向词在带参考图这条路上以前会丢，这里补上；网关不认也无害 */
+      if (cfg.negative) fd.append('negative_prompt', cfg.negative);
       if (files.length === 1) {
         fd.append('image', files[0]);
       } else {

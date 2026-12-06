@@ -1,27 +1,38 @@
 /**
- * worker.js — Cloudflare Workers 兼容层
+ * worker.js — Cloudflare Workers 全量兼容层
  * ---------------------------------------------------------
- * 让原来跑在 Netlify Functions 的两个接口，在 Cloudflare 上用同一个路径继续工作，
+ * 让原来跑在 Netlify Functions 的四个接口，在 Cloudflare 上用同一个路径继续工作，
  * 前端 JS 一行都不用改：
  *
  *   POST /netlify/functions/chat        对话 / 拉模型 / 测连通
  *   GET  /netlify/functions/weather     和风天气代理
+ *   GET  /netlify/functions/music       网易云音乐代理（扫码登录 / 歌单 / 播放地址）
+ *   GET+POST /netlify/functions/bridge  现实桥信箱（快捷指令推送 / 拉取 / 唤醒）
  *
+ * 两种前缀都认：/.netlify/functions/x 和 /netlify/functions/x
  * 其余请求原样交给静态资源（env.ASSETS）。
  *
- * Worker 变量（Workers & Pages → 设定 → 变量和机密）：
- *   AI_BASE_URL    例：https://ark.cn-beijing.volces.com/api/v3
- *   AI_API_KEY     服务商给的 key（建议设成 Secret）
- *   AI_MODEL       模型名 / 接入点 ID
- *   QWEATHER_KEY   和风天气的 Key（可选，前端也会把它带上来）
- *   QWEATHER_HOST  新版专属 Host（可选，默认 devapi.qweather.com）
+ * Worker 变量（Workers & Pages → 设置 → 变量和机密）：
+ *   AI_BASE_URL     例：https://ark.cn-beijing.volces.com/api/v3
+ *   AI_API_KEY      服务商给的 key（建议设成 Secret）
+ *   AI_MODEL        模型名 / 接入点 ID
+ *   QWEATHER_KEY    和风天气的 Key（可选，前端也会把它带上来）
+ *   QWEATHER_HOST   新版专属 Host（可选，默认 devapi.qweather.com）
+ *
+ * KV 绑定（Storage & databases → KV → 绑定到本 Worker）：
+ *   变量名必须是 MIYA_KV
+ *   音乐存 owner / cookie / uid，现实桥存 inbox / persona / push
+ *
+ * 可选（想让「关着 App 也能收到通知」时必须配）：
+ *   VAPID_PUBLIC / VAPID_PRIVATE / VAPID_SUBJECT
+*   注意：前端 js/bridge.js 里硬编码了一个 VAPID 公钥，只有私钥与之配对时推送才生效。
  */
 
 /* ======================= 公共 ======================= */
 
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-miya-key',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS'
 };
 
@@ -32,8 +43,59 @@ function json(status, payload) {
   });
 }
 
+function plain(status, body) {
+  return new Response(String(body), {
+    status: status,
+    headers: Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS)
+  });
+}
+
 function preflight() {
   return new Response(null, { status: 204, headers: CORS });
+}
+
+/* ======================= KV 封装 =======================
+   Netlify Blobs 换成 Cloudflare KV，键名统一加前缀区分业务。
+   没绑定 MIYA_KV 时全部降级为「内存空值」，接口会返回明确的未配置提示，
+   而不是直接 500。 */
+
+function kvReady(env) {
+  return !!(env && env.MIYA_KV && typeof env.MIYA_KV.get === 'function');
+}
+
+async function kvGet(env, key) {
+  if (!kvReady(env)) return null;
+  try {
+    return await env.MIYA_KV.get(key);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function kvGetJSON(env, key) {
+  const raw = await kvGet(env, key);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function kvPut(env, key, value) {
+  if (!kvReady(env)) throw new Error('kv_unbound');
+  await env.MIYA_KV.put(key, String(value));
+}
+
+async function kvPutJSON(env, key, obj) {
+  await kvPut(env, key, JSON.stringify(obj));
+}
+
+async function kvDel(env, key) {
+  if (!kvReady(env)) return;
+  try {
+    await env.MIYA_KV.delete(key);
+  } catch (e) {}
 }
 
 /* ======================= 对话 ======================= */
@@ -48,7 +110,7 @@ function cleanMessages(list) {
   list.slice(-MAX_TURNS).forEach((m) => {
     if (!m || typeof m !== 'object') return;
     const role = m.role === 'assistant' || m.role === 'system' ? m.role : 'user';
-    const content = (typeof m.content === 'string' ? m.content : '').slice(0, 2000).trim();
+const content = (typeof m.content === 'string' ? m.content : '').slice(0, 2000).trim();
     if (!content) return;
     out.push({ role: role, content: content });
   });
@@ -82,7 +144,7 @@ function resolveApi(body, env) {
 async function listModels(base, key) {
   const url = /\/models$/.test(base) ? base : base + '/models';
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), CHAT_TIMEOUT_MS);
+const timer = setTimeout(() => ctrl.abort(), CHAT_TIMEOUT_MS);
 
   let res;
   let data = null;
@@ -117,7 +179,7 @@ async function listModels(base, key) {
   const list = (data && Array.isArray(data.data)) ? data.data : (Array.isArray(data) ? data : []);
   const ids = list
     .map((x) => (typeof x === 'string' ? x : (x && (x.id || x.name)) || ''))
-    .filter((x) => !!x)
+.filter((x) => !!x)
     .slice(0, 400);
 
   return json(200, { models: ids, count: ids.length, mode: 'live' });
@@ -157,7 +219,7 @@ async function handleChat(request, env) {
         error: 'not_configured',
         mode: 'unconfigured',
         message: '先填 API 地址和密钥，或者配 Worker 变量'
-      });
+});
     }
     const r = await listModels(api.base, api.key);
     if (r.status !== 200) return r;
@@ -186,7 +248,7 @@ async function handleChat(request, env) {
   const temperature = clamp(body.temperature, 0, 2, 0.9);
   const maxTokens = Math.round(clamp(
     typeof body.maxTokens === 'number' ? body.maxTokens : body.max_tokens,
-    80, 2000, 900
+80, 2000, 900
   ));
 
   const payload = {
@@ -226,7 +288,7 @@ async function handleChat(request, env) {
     const detail = data && data.error
       ? (data.error.message || JSON.stringify(data.error))
       : (typeof data === 'string' ? data : '');
-    return json(502, {
+return json(502, {
       error: 'upstream_error',
       status: res.status,
       message: String(detail).slice(0, 300)
@@ -265,7 +327,7 @@ async function getJSON(url) {
   const t = setTimeout(() => ac.abort(), WX_TIMEOUT_MS);
   try {
     const r = await fetch(url, { signal: ac.signal, headers: { Accept: 'application/json' } });
-    if (!r.ok) throw new Error(String(r.status));
+if (!r.ok) throw new Error(String(r.status));
     return await r.json();
   } finally {
     clearTimeout(t);
@@ -287,59 +349,4 @@ async function handleWeather(request, env) {
     /* 城市：纯数字当 LocationID，否则先查 GeoAPI */
     let locId = '';
     let locName = city;
-    if (/^\d{4,12}$/.test(city)) {
-      locId = city;
-    } else {
-      const geoBase = (host === 'devapi.qweather.com')
-        ? 'https://geoapi.qweather.com/v2/city/lookup'
-        : 'https://' + host + '/geo/v2/city/lookup';
-      const geo = await getJSON(geoBase + '?location=' + encodeURIComponent(city) +
-        '&number=1&key=' + encodeURIComponent(key));
-      if (String(geo.code) !== '200' || !geo.location || !geo.location.length) {
-        return json(200, { ok: false, error: 'city ' + (geo.code || '404') });
-      }
-      locId = geo.location[0].id;
-      locName = geo.location[0].name || city;
-    }
-
-    const base = 'https://' + host + '/v7/weather/';
-    const qs = '?location=' + encodeURIComponent(locId) + '&key=' + encodeURIComponent(key);
-    const [nowRes, dayRes] = await Promise.all([
-      getJSON(base + 'now' + qs),
-      getJSON(base + '3d' + qs)
-    ]);
-
-    if (String(nowRes.code) !== '200') {
-      return json(200, { ok: false, error: String(nowRes.code) });
-    }
-
-    return json(200, {
-      ok: true,
-      name: locName,
-      now: nowRes.now || {},
-      daily: (dayRes && dayRes.daily) || []
-    });
-  } catch (e) {
-    const msg = String((e && e.message) || e);
-    if (/aborted|abort/i.test(msg)) return json(200, { ok: false, error: 'timeout' });
-    return json(200, { ok: false, error: msg || 'network' });
-  }
-}
-
-/* ======================= 入口 ======================= */
-
-export default {
-  async fetch(request, env) {
-    const raw = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
-    /* 前端用的是 Netlify 的 /.netlify/functions/x，这里也认 /netlify/functions/x。
-       两种写法都进同一个处理函数，前端一行不用改。 */
-    const path = raw.replace(/^\/\.netlify\//, '/netlify/');
-
-    if (path === '/netlify/functions/chat') return handleChat(request, env);
-    if (path === '/netlify/functions/weather') return handleWeather(request, env);
-
-    /* 其余交给静态资源；没有绑定时退一个 404 */
-    if (env && env.ASSETS) return env.ASSETS.fetch(request);
-    return new Response('Not Found', { status: 404 });
-  }
-};
+    if (

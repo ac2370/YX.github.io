@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "jl-github-io",
+  "name": "yx-github-io",
   "main": "worker.js",
   "compatibility_date": "2025-09-23",
   "assets": {
@@ -10,5 +10,11 @@
       "/netlify/functions/*",
       "/.netlify/functions/*"
     ]
-  }
+  },
+  "kv_namespaces": [
+    {
+      "binding": "MIYA_KV",
+      "id": "28e25f597b4040ff9ec0c902e8459860"
+    }
+  ]
 }

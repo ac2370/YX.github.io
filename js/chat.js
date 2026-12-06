@@ -3002,12 +3002,17 @@
 
       if (!result.reply) {
         const why = String(result.message || '').replace(/\s+/g, ' ').slice(0, 36);
-        Miya.toast(result.error === 'not_configured' ? '后端还没配 key'
-          : result.error === 'offline' ? '后端函数没起来'
-            : result.error === 'timeout' ? '对方回得有点慢（接口超时）'
-              : result.error === 'upstream_error' ? ('接口报错：' + (why || '未知'))
-                : result.error === 'upstream_unreachable' ? ('连不上接口：' + (why || '地址不通'))
-                  : '对方还没上线');
+        const code = String(result.error || 'empty');
+        /* 别把真实原因藏起来：吐不出话时把错误码一起报出来，方便对号入座 */
+        console.warn('[chat] 没拿到回包：', code, why);
+        Miya.toast(code === 'not_configured' ? '后端还没配 key'
+          : code === 'empty_reply' ? '模型吐了空内容（查模型名 / maxTokens）'
+            : code === 'offline' ? '后端函数没起来'
+              : code === 'timeout' ? '对方回得有点慢（接口超时）'
+                : code === 'upstream_error' ? ('接口报错：' + (why || '未知'))
+                  : code === 'upstream_unreachable' ? ('连不上接口：' + (why || '地址不通'))
+                    : code === 'no_messages' ? '这条消息没能组装出来'
+                      : '对方还没上线（' + code + (why ? ' · ' + why : '') + '）');
         return;
       }
 

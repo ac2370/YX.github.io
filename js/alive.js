@@ -81,6 +81,8 @@
       '这是你心里的数，会随对话起伏，不必每轮大改。',
       '每轮回复的最后单独写两段：先一行数值，再一行内心。',
       '[好感度:X][占有欲:X][焦虑值:X][倦怠值:X]',
+      '不要再写 [状态] 这种旧格式。想说明自己在哪、在做什么，接在数值同一行后面即可：',
+      '[好感度:62][占有欲:31][焦虑值:58][倦怠值:20] 在：卧室',
       '[内心]一句不给对方看的潜台词[/内心]',
       '数值和内心都不发出去，只写在这两行里。'
     ].join('\n');
@@ -100,7 +102,8 @@
           return b.indexOf('【聊天规则】') < 0 &&
                  b.indexOf('【输出契约】') < 0 &&
                  b.indexOf('【说话方式】') < 0 &&
-                 b.indexOf('【此刻的情绪】') < 0;
+                 b.indexOf('【此刻的情绪】') < 0 &&
+                 b.indexOf('【状态与内心】') < 0;
         });
         blocks.push(contract(c));
         blocks.push(stateLine(c));
@@ -126,6 +129,18 @@
   /* 把状态值抓出来：只认四个已知字段，其余的方括号（表情包:11、时间戳）原样留着 */
   function takeState(text) {
     var st = {};
+    /* 旧版 [状态] 心情：安静 · 好感：62 · 在：卧室 整行吞掉，能认出的数值顺便捡起来 */
+    text = String(text).replace(/[ \t]*[\[【]状态[\]】][^\n]*/g, function (line) {
+      var alias = { '好感': '好感度', '好感度': '好感度', '占有': '占有欲', '占有欲': '占有欲',
+                    '焦虑': '焦虑值', '焦虑值': '焦虑值', '倦怠': '倦怠值', '倦怠值': '倦怠值' };
+      var re2 = /(好感度?|占有欲?|焦虑值?|倦怠值?)\s*[：:]\s*(\d+(?:\.\d+)?)/g;
+      var m2;
+      while ((m2 = re2.exec(line))) {
+        var k2 = alias[m2[1]];
+        if (k2) st[k2] = Math.max(0, Math.min(100, Math.round(Number(m2[2]))));
+      }
+      return '\n';
+    });
     var re = /\[([^\[\]:：\n]{1,6})[：:](\d+(?:\.\d+)?)\]/g;
     var body = text.replace(re, function (m, k, v) {
       var key = String(k).trim();
@@ -205,6 +220,7 @@
     var s = String(line || '').trim();
     if (!s) return { kind: 'skip' };
     if (/^\[(好感度|占有欲|焦虑值|倦怠值)[：:]/.test(s)) return { kind: 'state' };
+    if (/^[\[【]状态[\]】]/.test(s)) return { kind: 'state' };
     if (/^\[(内心|状态栏)\]/.test(s)) return { kind: 'block' };
     if (/^<\/?(内心|状态栏|思考)>?/.test(s)) return { kind: 'block' };
     if (/^\[[^\]]{1,8}\]$/.test(s)) return { kind: 'skip' };

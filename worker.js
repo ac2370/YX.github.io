@@ -25,7 +25,7 @@
  *
  * 可选（想让「关着 App 也能收到通知」时必须配）：
  *   VAPID_PUBLIC / VAPID_PRIVATE / VAPID_SUBJECT
-*   注意：前端 js/bridge.js 里硬编码了一个 VAPID 公钥，只有私钥与之配对时推送才生效。
+ *   注意：前端 js/bridge.js 里硬编码了一个 VAPID 公钥，只有私钥与之配对时推送才生效。
  */
 
 /* ======================= 公共 ======================= */
@@ -102,7 +102,7 @@ async function kvDel(env, key) {
 
 const MAX_TURNS = 40;
 const MAX_CHARS = 6000;
-const CHAT_TIMEOUT_MS = 24000;
+const CHAT_TIMEOUT_MS = 55000;
 
 /* 入参清洗：裁轮数、裁单条长度、裁总长度，防止把上下文撑爆 */
 function cleanMessages(list) {
@@ -110,15 +110,33 @@ function cleanMessages(list) {
   list.slice(-MAX_TURNS).forEach((m) => {
     if (!m || typeof m !== 'object') return;
     const role = m.role === 'assistant' || m.role === 'system' ? m.role : 'user';
-const content = (typeof m.content === 'string' ? m.content : '').slice(0, 2000).trim();
+
+    /* 多模态：content 可以是 [{type:'text'},{type:'image_url'}]，图片原样带给上游 */
+    if (Array.isArray(m.content)) {
+      const parts = [];
+      m.content.forEach((p) => {
+        if (!p || typeof p !== 'object') return;
+        if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+          parts.push({ type: 'text', text: p.text.slice(0, 2000) });
+        } else if (p.type === 'image_url' && p.image_url && typeof p.image_url.url === 'string' && p.image_url.url) {
+          parts.push({ type: 'image_url', image_url: { url: p.image_url.url } });
+        }
+      });
+      if (parts.length) out.push({ role: role, content: parts });
+      return;
+    }
+
+    const content = (typeof m.content === 'string' ? m.content : '').slice(0, 2000).trim();
     if (!content) return;
     out.push({ role: role, content: content });
   });
 
+  /* 字符预算：一张图按 1200 字算，免得看到图那一轮把上下文挤空 */
   let total = 0;
   const kept = [];
   for (let i = out.length - 1; i >= 0; i--) {
-    total += out[i].content.length;
+    const c = out[i].content;
+    total += Array.isArray(c) ? 1200 : c.length;
     if (total > MAX_CHARS) break;
     kept.unshift(out[i]);
   }
@@ -144,7 +162,7 @@ function resolveApi(body, env) {
 async function listModels(base, key) {
   const url = /\/models$/.test(base) ? base : base + '/models';
   const ctrl = new AbortController();
-const timer = setTimeout(() => ctrl.abort(), CHAT_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), CHAT_TIMEOUT_MS);
 
   let res;
   let data = null;
@@ -179,7 +197,7 @@ const timer = setTimeout(() => ctrl.abort(), CHAT_TIMEOUT_MS);
   const list = (data && Array.isArray(data.data)) ? data.data : (Array.isArray(data) ? data : []);
   const ids = list
     .map((x) => (typeof x === 'string' ? x : (x && (x.id || x.name)) || ''))
-.filter((x) => !!x)
+    .filter((x) => !!x)
     .slice(0, 400);
 
   return json(200, { models: ids, count: ids.length, mode: 'live' });
@@ -219,7 +237,7 @@ async function handleChat(request, env) {
         error: 'not_configured',
         mode: 'unconfigured',
         message: '先填 API 地址和密钥，或者配 Worker 变量'
-});
+      });
     }
     const r = await listModels(api.base, api.key);
     if (r.status !== 200) return r;
@@ -248,7 +266,7 @@ async function handleChat(request, env) {
   const temperature = clamp(body.temperature, 0, 2, 0.9);
   const maxTokens = Math.round(clamp(
     typeof body.maxTokens === 'number' ? body.maxTokens : body.max_tokens,
-80, 2000, 900
+    80, 2000, 900
   ));
 
   const payload = {
@@ -258,8 +276,15 @@ async function handleChat(request, env) {
     max_tokens: maxTokens
   };
 
+  /* 超时由前端「设置 → 聊天 → 接口超时」传过来（毫秒），夹在 5~90 秒；
+     不传就退回默认。Cloudflare 到 100 秒会直接断开，所以上限卡 90。 */
+  const chatTimeout = Math.round(clamp(
+    typeof body.timeoutMs === 'number' ? body.timeoutMs : body.timeout_ms,
+    5000, 90000, CHAT_TIMEOUT_MS
+  ));
+
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), CHAT_TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), chatTimeout);
 
   let res;
   let data = null;
@@ -279,7 +304,9 @@ async function handleChat(request, env) {
     const aborted = err && err.name === 'AbortError';
     return json(504, {
       error: aborted ? 'timeout' : 'upstream_unreachable',
-      message: String((err && err.message) || err).slice(0, 200)
+      message: (aborted
+        ? ('等了 ' + Math.round(chatTimeout / 1000) + ' 秒，接口没给回应')
+        : String((err && err.message) || err)).slice(0, 200)
     });
   }
   clearTimeout(timer);
@@ -288,7 +315,7 @@ async function handleChat(request, env) {
     const detail = data && data.error
       ? (data.error.message || JSON.stringify(data.error))
       : (typeof data === 'string' ? data : '');
-return json(502, {
+    return json(502, {
       error: 'upstream_error',
       status: res.status,
       message: String(detail).slice(0, 300)
@@ -296,7 +323,10 @@ return json(502, {
   }
 
   const choice = data && data.choices && data.choices[0];
-  const reply = choice && choice.message ? String(choice.message.content || '') : '';
+  const rawReply = choice && choice.message ? choice.message.content : '';
+  const reply = Array.isArray(rawReply)
+    ? rawReply.map((p) => (p && typeof p === 'object' ? (p.text || '') : String(p || ''))).join('')
+    : String(rawReply || '');
   if (!reply.trim()) {
     return json(502, { error: 'empty_reply', message: '模型返回了空内容' });
   }
@@ -327,7 +357,7 @@ async function getJSON(url) {
   const t = setTimeout(() => ac.abort(), WX_TIMEOUT_MS);
   try {
     const r = await fetch(url, { signal: ac.signal, headers: { Accept: 'application/json' } });
-if (!r.ok) throw new Error(String(r.status));
+    if (!r.ok) throw new Error(String(r.status));
     return await r.json();
   } finally {
     clearTimeout(t);
@@ -356,7 +386,7 @@ async function handleWeather(request, env) {
         ? 'https://geoapi.qweather.com/v2/city/lookup'
         : 'https://' + host + '/geo/v2/city/lookup';
       const geo = await getJSON(geoBase + '?location=' + encodeURIComponent(city) +
-'&number=1&key=' + encodeURIComponent(key));
+        '&number=1&key=' + encodeURIComponent(key));
       if (String(geo.code) !== '200' || !geo.location || !geo.location.length) {
         return json(200, { ok: false, error: 'city ' + (geo.code || '404') });
       }
@@ -385,7 +415,7 @@ async function handleWeather(request, env) {
     const msg = String((e && e.message) || e);
     if (/aborted|abort/i.test(msg)) return json(200, { ok: false, error: 'timeout' });
     return json(200, { ok: false, error: msg || 'network' });
-}
+  }
 }
 
 /* ======================= 音乐（网易云代理） =======================
@@ -415,7 +445,7 @@ async function nc(path, cookie, opts) {
     method: (opts && opts.method) || 'GET',
     headers: {
       'User-Agent': NC_UA,
-'Referer': 'https://music.163.com/',
+      'Referer': 'https://music.163.com/',
       'Accept': 'application/json, text/plain, */*',
       'Accept-Language': 'zh-CN,zh;q=0.9'
     }
@@ -450,7 +480,7 @@ function pickCookie(list, name) {
 /* 解析「MUSIC_U=xxx; __csrf=yyy」这类手贴 Cookie，只留真正需要的几个 */
 function cleanCookie(raw) {
   const s = String(raw || '').trim();
-if (!s) return '';
+  if (!s) return '';
   const keep = ['MUSIC_U', '__csrf', 'MUSIC_A', 'NMTID'];
   const out = [];
   s.split(';').forEach((part) => {
@@ -486,7 +516,7 @@ function musicTrack(s) {
     id: 'nc_' + s.id,
     nid: s.id,
     title: s.name || '无题',
-artist: ar || '未知',
+    artist: ar || '未知',
     album: (s.al || s.album || {}).name || '',
     duration: Math.round((s.dt || s.duration || 0) / 1000),
     coverUrl: (s.al || s.album || {}).picUrl || '',
@@ -522,7 +552,7 @@ async function handleMusic(request, env) {
           error: 'need_key',
           message: kvReady(env) ? '缺 x-miya-key，刷新页面重试' : 'Worker 没绑定 MIYA_KV，音乐没法存登录状态'
         });
-}
+      }
       try {
         await kvPut(env, 'music:owner', key);
         owner = key;
@@ -552,7 +582,7 @@ async function handleMusic(request, env) {
     /* ---------------- 扫码登录 ---------------- */
     if (action === 'qr') {
       const r = await nc('/api/login/qrcode/unikey?type=1', '', { method: 'POST', body: 'type=1' });
-const d = r.data || {};
+      const d = r.data || {};
       if (d.code !== 200 || !d.unikey) {
         return json(502, { error: 'qr_fail', detail: d });
       }
@@ -577,7 +607,7 @@ const d = r.data || {};
         if (!mu) return json(200, { code: 803, loggedIn: false, note: '没拿到登录凭据' });
         const next = mu + (csrf ? '; ' + csrf : '');
         await kvPut(env, 'music:cookie', next);
-const me = await ncWhoami(next);
+        const me = await ncWhoami(next);
         if (me) await kvPut(env, 'music:uid', String(me.uid)).catch(() => {});
         return json(200, { code: 803, loggedIn: !!me, me: me });
       }
@@ -603,7 +633,7 @@ const me = await ncWhoami(next);
     }
 
     /* ---------------- 以下都要登录 ---------------- */
-if (!ncHasLogin(cookie)) return json(401, { error: 'not_logged_in' });
+    if (!ncHasLogin(cookie)) return json(401, { error: 'not_logged_in' });
 
     if (action === 'playlists') {
       let uid = String((await kvGet(env, 'music:uid')) || '');
@@ -629,7 +659,7 @@ if (!ncHasLogin(cookie)) return json(401, { error: 'not_logged_in' });
       const id = String(q.get('id') || '');
       if (!id) return json(400, { error: 'no_id' });
       const r = await nc('/api/v6/playlist/detail?id=' + encodeURIComponent(id) + '&n=1000&s=8', cookie);
-const d = r.data || {};
+      const d = r.data || {};
       if (d.code !== 200 || !d.playlist) return json(502, { error: 'detail_fail', detail: d });
       const p = d.playlist;
       const tracks = (p.tracks || []).map(musicTrack);
@@ -654,7 +684,7 @@ const d = r.data || {};
         return json(502, { error: 'url_fail', code: d.code, msg: d.msg || d.message || '' });
       }
       if (!one) return json(200, { url: '', reason: '这首没返回数据' });
-const playUrl = String(one.url || '').replace(/^http:\/\//, 'https://');
+      const playUrl = String(one.url || '').replace(/^http:\/\//, 'https://');
       return json(200, {
         url: playUrl,
         br: one.br || 0,
@@ -682,7 +712,7 @@ const playUrl = String(one.url || '').replace(/^http:\/\//, 'https://');
       const d = r.data || {};
       const songs = (d.result && d.result.songs) || [];
       return json(200, { songs: songs.map(musicTrack) });
-}
+    }
 
     return json(400, { error: 'unknown_action', action: action });
   } catch (err) {
@@ -715,7 +745,7 @@ async function loadInbox(env, token) {
 async function saveInbox(env, token, data) {
   await kvPutJSON(env, 'bridge:inbox:' + token, {
     items: data.items.slice(-MAX_EVENTS),
-wakeAt: Number(data.wakeAt) || 0,
+    wakeAt: Number(data.wakeAt) || 0,
     updatedAt: Date.now()
   });
 }
@@ -747,7 +777,7 @@ async function composeReply(env, snapshot, eventText) {
     '你是' + who + '，正在用小手机给手机主人发一条消息。',
     persona ? '你的人设：' + persona : '',
     '规则：用第一人称，只写这一句要说的话，60 字以内，不要旁白，不要解释，不要加引号。'
-].filter(Boolean).join('\n');
+  ].filter(Boolean).join('\n');
 
   const usr = eventText
     ? '刚刚发生：' + String(eventText).slice(0, 600) + '\n结合这件事说一句。'
@@ -775,7 +805,7 @@ async function composeReply(env, snapshot, eventText) {
     const text = c && c.message ? String(c.message.content || '') : '';
     return text.replace(/^["“”']|["“”']$/g, '').trim().slice(0, 200);
   } catch (err) {
-clearTimeout(timer);
+    clearTimeout(timer);
     return '';
   }
 }
@@ -809,7 +839,7 @@ function concatBytes(...arrs) {
 
 async function hkdf(ikm, salt, info, bits) {
   const key = await crypto.subtle.importKey('raw', ikm, { name: 'HKDF' }, false, ['deriveBits']);
-const out = await crypto.subtle.deriveBits(
+  const out = await crypto.subtle.deriveBits(
     { name: 'HKDF', hash: 'SHA-256', salt: salt, info: info },
     key,
     bits
@@ -840,7 +870,7 @@ async function vapidJwt(env, audience, subject) {
     sub: subject
   })));
   const data = enc.encode(header + '.' + payload);
-const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data);
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data);
   return header + '.' + payload + '.' + bytesToB64u(new Uint8Array(sig));
 }
 
@@ -863,7 +893,7 @@ async function sendPush(env, subscription, message) {
 
     /* 一次性的 P-256 密钥对 */
     const as = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey));
+    const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey));
     const uaKey = await crypto.subtle.importKey('raw', uaPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
     const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, as.privateKey, 256));
 
@@ -880,7 +910,7 @@ const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey))
     const plaintext = concatBytes(bodyBytes, new Uint8Array([2]));
 
     const aesKey = await crypto.subtle.importKey('raw', cek, { name: 'AES-GCM' }, false, ['encrypt']);
-const cipher = new Uint8Array(await crypto.subtle.encrypt(
+    const cipher = new Uint8Array(await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: nonce, tagLength: 128 },
       aesKey,
       plaintext
@@ -911,7 +941,7 @@ const cipher = new Uint8Array(await crypto.subtle.encrypt(
     return { ok: false, reason: 'status ' + res.status };
   } catch (err) {
     return { ok: false, reason: String((err && err.message) || err).slice(0, 80) };
-}
+  }
 }
 
 async function handleBridge(request, env) {
@@ -950,7 +980,7 @@ async function handleBridge(request, env) {
       const sub = body.subscription;
       if (!sub || !sub.endpoint) {
         return json(400, { error: 'bad_subscription', message: '订阅对象不完整' });
-}
+      }
       try {
         await kvPutJSON(env, 'bridge:push:' + token, { subscription: sub, at: Date.now() });
         return json(200, { ok: true });
@@ -977,7 +1007,7 @@ async function handleBridge(request, env) {
         return json(200, { ok: true });
       } catch (err) {
         return json(502, { error: 'store_write_failed', message: String((err && err.message) || err).slice(0, 200) });
-}
+      }
     }
 
     if (action === 'pull') {
@@ -1010,7 +1040,7 @@ async function handleBridge(request, env) {
     let payloadText = '';
     if (typeof rawPayload === 'string') payloadText = rawPayload;
     else if (rawPayload && typeof rawPayload === 'object') payloadText = JSON.stringify(rawPayload);
-payloadText = payloadText.slice(0, MAX_PAYLOAD);
+    payloadText = payloadText.slice(0, MAX_PAYLOAD);
 
     const item = {
       id: makeEventId(),
@@ -1044,7 +1074,8 @@ payloadText = payloadText.slice(0, MAX_PAYLOAD);
     try {
       const saved = await kvGetJSON(env, 'bridge:push:' + token);
       const snap = await kvGetJSON(env, 'bridge:persona:' + token);
-if (saved && saved.subscription) {
+
+      if (saved && saved.subscription) {
         const last = box.items.length ? box.items[box.items.length - 1] : null;
         const eventText = last ? String(last.payload || '') : '';
 

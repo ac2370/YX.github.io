@@ -115,6 +115,58 @@
   }
   const saveBindings = (cfg) => Miya.store.set(BIND_KEY, cfg);
 
+  /* ---------------- 模块开关：同一本世界书接到哪些功能 ----------------
+     chat 默认跟着原绑定走（不配置 = 和以前完全一样）；
+     theater 与 image 是补充注入，同样默认开着，关掉就不进那一处。 */
+  const MOD_KEY = 'world.modules.v1';
+  const MOD_DEFAULT = { chat: true, theater: true, image: true };
+  const MODS = ['chat', 'theater', 'image'];
+
+  function loadModules() {
+    const raw = Miya.store.get(MOD_KEY, null);
+    return (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+  }
+  const saveModules = (m) => Miya.store.set(MOD_KEY, m);
+
+  function moduleOn(bookId, mod) {
+    const one = loadModules()[bookId] || {};
+    return one[mod] === undefined ? !!MOD_DEFAULT[mod] : !!one[mod];
+  }
+
+  function setModule(bookId, mod, on) {
+    if (MODS.indexOf(mod) < 0) return;
+    const all = loadModules();
+    all[bookId] = Object.assign({}, all[bookId] || {});
+    all[bookId][mod] = !!on;
+    saveModules(all);
+  }
+
+  /* 剧场 / 生图用：没有聊天历史，就拿给定的那段文字当激活文本来匹配关键词 */
+  function modulePrompt(mod, character, activationText, limit) {
+    const ch = character || {};
+    const ctx = {
+      char: ch.name || '',
+      user: ch.userName || '',
+      description: ch.persona || '',
+      personality: ch.personality || '',
+      time: '',
+      weekday: ''
+    };
+    const lines = [];
+    loadBooks().forEach((book) => {
+      if (!moduleOn(book.id, mod)) return;
+      (book.entries || []).forEach((entry) => {
+        if (!isActivated(entry, activationText, false)) return;
+        const text = macro(entry.content, ctx).trim();
+        if (text && lines.indexOf(text) < 0) lines.push(text);
+      });
+    });
+    let out = lines.join('\n\n').trim();
+    const cap = limit || 1200;
+    if (out.length > cap) out = out.slice(0, cap).replace(/[，、。；：\s]+$/, '') + '…';
+    return out;
+  }
+
   /* 预设归一：块顺序补齐、清掉已不存在的块；正则按 id 合并，缺的补默认 */
   function loadPreset() {
     const raw = Miya.store.get(PRESET_KEY, null) || {};
@@ -312,7 +364,7 @@
 
     const slot = resolveBinding(character && character.id);
     const wantIds = Array.isArray(slot.worldBookIds) ? slot.worldBookIds : [];
-    const books = loadBooks().filter((b) => !wantIds.length || wantIds.indexOf(b.id) >= 0);
+    const books = loadBooks().filter((b) => (!wantIds.length || wantIds.indexOf(b.id) >= 0) && moduleOn(b.id, 'chat'));
 
     const activationText = recentContext(history, 10);
     const before = [];
@@ -461,6 +513,12 @@
     saveGroups: saveGroups,
     loadBindings: loadBindings,
     saveBindings: saveBindings,
+    loadModules: loadModules,
+    saveModules: saveModules,
+    moduleOn: moduleOn,
+    setModule: setModule,
+    modulePrompt: modulePrompt,
+    MODS: MODS,
     resolveBinding: resolveBinding,
     setBinding: setBinding,
     loadPreset: loadPreset,

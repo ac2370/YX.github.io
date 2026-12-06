@@ -64,6 +64,73 @@
     return r;
   }
 
+  /* 流式：边收边把整行交出去，一整行就是一颗气泡。
+     上游不吃流式就直接报错回去，调用方退回整段模式。 */
+  async function askStream(messages, opts, onLine) {
+    const api = (window.Miya && Miya.api) ? Miya.api.get('chat') : {};
+    const ctrl = new AbortController();
+    let lastAt = Date.now();
+    /* 不再按总时长掐表，改成「多久没新数据」：慢可以慢，卡住就断 */
+    const watch = setInterval(() => {
+      if (Date.now() - lastAt > 45000) ctrl.abort();
+    }, 1500);
+    let full = '';
+    let line = '';
+    try {
+      const res = await fetch(AI_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(Object.assign(
+          { messages: messages, api: api, stream: true }, opts || {})),
+        signal: ctrl.signal
+      });
+      if (!res.ok || !res.body) {
+        const data = await res.json().catch(() => null);
+        return { error: (data && data.error) || ('http_' + res.status), message: (data && data.message) || '', got: full };
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let done = false;
+      while (!done) {
+        const step = await reader.read();
+        if (step.done) break;
+        lastAt = Date.now();
+        buf += dec.decode(step.value, { stream: true });
+        let cut;
+        while ((cut = buf.indexOf('\n')) >= 0) {
+          const raw = buf.slice(0, cut).replace(/\r$/, '').trim();
+          buf = buf.slice(cut + 1);
+          if (!raw || raw.slice(0, 5) !== 'data:') continue;
+          const pay = raw.slice(5).trim();
+          if (!pay || pay === '[DONE]') { if (pay === '[DONE]') done = true; continue; }
+          let j = null;
+          try { j = JSON.parse(pay); } catch (e) { continue; }
+          const ch = (j && j.choices && j.choices[0]) || null;
+          const piece = (ch && ((ch.delta && ch.delta.content) || (ch.message && ch.message.content))) || '';
+          if (!piece) continue;
+          full += piece;
+          line += piece;
+          let nl;
+          while ((nl = line.indexOf('\n')) >= 0) {
+            const seg = line.slice(0, nl).trim();
+            line = line.slice(nl + 1);
+            if (seg) onLine(seg, false);
+          }
+          if (line.trim()) onLine(line.trim(), true);
+        }
+        if (done) break;
+      }
+      if (line.trim()) onLine(line.trim(), false);
+      return { reply: full };
+    } catch (err) {
+      const aborted = err && err.name === 'AbortError';
+      return { error: aborted ? 'timeout' : 'offline', got: full };
+    } finally {
+      clearInterval(watch);
+    }
+  }
+
   /* 人设 → system prompt。规则写死几条，能明显压掉「AI 味」 */
   function systemPrompt(c) {
     const bits = ['你正在扮演「' + (c.name || '一个人') + '」，用手机和「' + ME.name + '」聊天。'];
@@ -2840,14 +2907,60 @@
       const sawImg = await attachLastImage(messages, t0);
 
       const started = Date.now();
-      let result = await askAI(messages, sampling);
+      let result = null;
+      let streamed = 0;      /* 流式下已经真正发出去的泡泡数 */
+      let draftNode = null;
+
+      /* 半成品气泡：还在生成的那一行，边收边变长 */
+      function showDraft(text) {
+        if (!draftNode || !document.body.contains(draftNode)) {
+          draftNode = document.createElement('div');
+          draftNode.className = 'oq-row them';
+          draftNode.innerHTML = avatar(t0) + '<div class="oq-cell"><div class="oq-bubble"><div class="oq-text"></div></div></div>';
+          log.appendChild(draftNode);
+        }
+        const box = draftNode.querySelector('.oq-text');
+        if (box) box.textContent = text;
+        log.scrollTop = log.scrollHeight;
+      }
+      function dropDraft() {
+        if (draftNode && draftNode.parentNode) draftNode.parentNode.removeChild(draftNode);
+        draftNode = null;
+      }
+      /* 一整行到齐就落成一条正式消息，跟真人发消息一样 */
+      function commitLine(text) {
+        dropDraft();
+        const arrS = load();
+        const tS = findContact(arrS, id);
+        if (!tS) return;
+        tS.messages.push({ from: 'them', type: 'text', text: text, t: nowText(), ts: Date.now() });
+        tS.ts = Date.now();
+        save(arrS);
+        streamed += 1;
+        renderLog();
+        log.scrollTop = log.scrollHeight;
+      }
+
+      const useStream = !(window.Miya && Miya.settings) || Miya.settings.chatStream !== false;
+      if (useStream) {
+        result = await askStream(messages, sampling, (text, preview) => {
+          if (typing.parentNode) typing.parentNode.removeChild(typing);
+          if (preview) showDraft(text); else commitLine(text);
+        });
+        /* 上游不吃流式就直接退回整段；已经落了气泡就别重来一遍 */
+        if (result && result.error && !streamed) result = await askAI(messages, sampling);
+      } else {
+        result = await askAI(messages, sampling);
+      }
+      dropDraft();
+      if (!result) result = { error: 'offline' };
       /* 这套接口不认图（多半是 400）就退回纯文字再问一次；
          超时的不重试——重试只会让人再多等一个超时 */
-      if (sawImg && result.error === 'upstream_error') {
+      if (sawImg && !streamed && result.error === 'upstream_error') {
         result = await askAI(buildFor(t0, memoHistory(t0, budget)), sampling);
       }
       const waited = Date.now() - started;
-      if (waited < 700) await new Promise((r) => setTimeout(r, 700 - waited));
+      if (!streamed && waited < 700) await new Promise((r) => setTimeout(r, 700 - waited));
 
       sending = false;
       if (replyBtn) replyBtn.classList.remove('is-busy');
@@ -2868,6 +2981,30 @@
       const parsed = (window.Miya && Miya.World)
         ? Miya.World.parseReply(result.reply, t0.name)
         : { text: result.reply, status: '', inner: '', think: '' };
+
+      /* 流式：每一行已经当气泡发过了，这里只补状态/内心/思考 */
+      if (streamed > 0) {
+        const arr3 = load();
+        const t3 = findContact(arr3, id);
+        if (t3 && t3.messages.length) {
+          for (let i = t3.messages.length - 1; i >= 0; i--) {
+            const m3 = t3.messages[i];
+            if (m3 && m3.from === 'them') {
+              m3.st = parsed.status || '';
+              m3.inner = parsed.inner || '';
+              m3.think = parsed.think || '';
+              break;
+            }
+          }
+          memoOf(t3).turns = (memoOf(t3).turns || 0) + 1;
+          save(arr3);
+          nudgeDrop(id);
+          maybeMemo(id);
+          if (document.body.contains(log)) renderLog();
+        }
+        return;
+      }
+
       if (!parsed.text) return;
 
       const arr2 = load();

@@ -234,6 +234,18 @@
     return f ? String(f.note || '').trim() : '';
   }
 
+  /* 世界书：勾了「生图」的书，按场景文字命中关键词的条目才进提示词（截短，别把画面带跑） */
+  function worldBit(o) {
+    const W = Miya.World;
+    if (!W || typeof W.modulePrompt !== 'function') return '';
+    const who = o.otherName || (o.otherKey ? labelOf(o.otherKey) : '') || '';
+    const txt = W.modulePrompt('image', {
+      name: who,
+      persona: o.otherKey ? (noteOf(o.otherKey) || '') : (noteOf('me') || '')
+    }, [String(o.scene || ''), who].join(' '), 300);
+    return txt ? ('画面所处的世界设定：' + txt) : '';
+  }
+
   function buildPrompt(o, refsText) {
     const cfg = imageCfg();
     const bits = [STYLE];
@@ -253,6 +265,9 @@
     if (people.length) bits.push(people.join('；'));
 
     if (refsText) bits.push(refsText);
+
+    const wp = worldBit(o);
+    if (wp) bits.push(wp);
 
     bits.push(TAIL);
     return bits.join('。').replace(/。。+/g, '。');

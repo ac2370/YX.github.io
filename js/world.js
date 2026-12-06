@@ -207,11 +207,34 @@
     Object.keys(over || {}).forEach((k) => {
       const v = over[k];
       if (v === undefined || v === null) return;
-      if (Array.isArray(v) && !v.length) return;
+      /* worldBookIds 的空数组是「明确不绑」，要能压过全局，不能被当成没填 */
+      if (Array.isArray(v) && !v.length && k !== 'worldBookIds') return;
       if (typeof v === 'string' && !v.trim()) return;
       out[k] = v;
     });
     return out;
+  }
+
+  /* 绑定归一：
+     - 从没配置过（undefined）= 老数据，沿用旧行为「全部书」
+     - ['*'] = 明确要全部书，跟着书单增减
+     - [] = 明确不绑任何书
+     - ['id1','id2'] = 只用这两本 */
+  const ALL_BOOKS = '*';
+
+  function bookIdsOf(slot) {
+    const raw = slot ? slot.worldBookIds : undefined;
+    if (raw === undefined) return null;
+    if (!Array.isArray(raw)) return [];
+    if (raw.indexOf(ALL_BOOKS) >= 0) return ALL_BOOKS;
+    return raw.filter(Boolean);
+  }
+
+  function booksForChat(characterId) {
+    const ids = bookIdsOf(resolveBinding(characterId));
+    const all = loadBooks();
+    if (ids === null || ids === ALL_BOOKS) return all.filter((b) => moduleOn(b.id, 'chat'));
+    return all.filter((b) => ids.indexOf(b.id) >= 0 && moduleOn(b.id, 'chat'));
   }
 
   function resolveBinding(characterId) {
@@ -274,6 +297,26 @@
     return groups.filter((g) => (g.memberIds || []).indexOf(characterId) >= 0)[0] || null;
   }
 
+  function contactOf(id) {
+    if (!(window.Miya && Miya.ChatPeek)) return null;
+    if (typeof Miya.ChatPeek.get === 'function') return Miya.ChatPeek.get(id) || null;
+    return null;
+  }
+
+  /* 别人眼里的一句话：优先 briefPersona（本来就是写给别人看的），
+     没写就退人设首句，再不行留空——宁可少一句，不要编。 */
+  function briefOf(id) {
+    const c = contactOf(id);
+    if (!c) return '';
+    const b = String(c.briefPersona || '').trim().replace(/\s+/g, ' ');
+    if (b) return b;
+    const p = String(c.persona || '').trim().replace(/\s+/g, ' ');
+    if (!p) return '';
+    const first = p.split(/[。！？!?\n]/)[0] || p;
+    return first.length > 40 ? first.slice(0, 40) + '…' : first;
+  }
+
+  /* characterId 是「我」在扮演的人；同世界的其他人按名字+一句话介绍列进来，防 OOC */
   function formatRelations(characterId, nameOf) {
     const groups = loadGroups();
     const g = groupOf(characterId, groups);
@@ -284,19 +327,36 @@
     if (g.description) parts.push('世界观描述：' + g.description);
 
     const others = (g.memberIds || []).filter((id) => id !== characterId);
+
+    /* 关系行先算，方便给同世界的人标一句他们和「我」是什么关系 */
+    const relOf = {};
+    (g.relations || []).forEach((r) => {
+      if (r.from === characterId && r.to !== characterId && !relOf[r.to]) relOf[r.to] = r.label;
+      else if (r.to === characterId && r.from !== characterId && !relOf[r.from]) relOf[r.from] = r.label;
+    });
+
     if (others.length) {
-      parts.push('同世界角色：' + others.map((id) => nameOf(id)).filter(Boolean).join('、'));
+      const lines = others.map((id) => {
+        const nm = nameOf(id);
+        if (!nm) return '';
+        const bit = briefOf(id);
+        const rel = relOf[id] ? ('（是你的' + relOf[id] + '）') : '';
+        return bit ? ('- ' + nm + rel + '：' + bit) : ('- ' + nm + rel);
+      }).filter(Boolean);
+      if (lines.length) {
+        parts.push('同世界的其他人（各自的样子，别写成你自己的口吻）：\n' + lines.join('\n'));
+      }
     }
 
-    const lines = [];
+    const lines2 = [];
     (g.relations || []).forEach((r) => {
       if (r.from === characterId && r.to !== characterId) {
-        lines.push(nameOf(characterId) + '是' + nameOf(r.to) + '的' + r.label + '。');
+        lines2.push(nameOf(characterId) + '是' + nameOf(r.to) + '的' + r.label + '。');
       } else if (r.to === characterId && r.from !== characterId) {
-        lines.push(nameOf(r.from) + '是' + nameOf(characterId) + '的' + r.label + '。');
+        lines2.push(nameOf(r.from) + '是' + nameOf(characterId) + '的' + r.label + '。');
       }
     });
-    if (lines.length) parts.push('\n' + lines.join('\n'));
+    if (lines2.length) parts.push('\n' + lines2.join('\n'));
 
     return parts.join('\n');
   }
@@ -363,8 +423,7 @@
     };
 
     const slot = resolveBinding(character && character.id);
-    const wantIds = Array.isArray(slot.worldBookIds) ? slot.worldBookIds : [];
-    const books = loadBooks().filter((b) => (!wantIds.length || wantIds.indexOf(b.id) >= 0) && moduleOn(b.id, 'chat'));
+    const books = booksForChat(character && character.id);
 
     const activationText = recentContext(history, 10);
     const before = [];
@@ -521,6 +580,9 @@
     MODS: MODS,
     resolveBinding: resolveBinding,
     setBinding: setBinding,
+    bookIdsOf: bookIdsOf,
+    booksForChat: booksForChat,
+    ALL_BOOKS: ALL_BOOKS,
     loadPreset: loadPreset,
     savePreset: savePreset,
     sampling: sampling,

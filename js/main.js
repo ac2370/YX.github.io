@@ -173,6 +173,8 @@ window.APP_CONFIG = {
     chatTimeout: 60,       // 接口超时（秒），慢模型可以调到 90
     chatRetry: false,      // 超时后是否自动再发一次
     chatStream: true,      // 流式输出：边生成边发气泡
+    multiSendGap: 800,     // 连发多条之间的间隔（毫秒）
+    anxietyThreshold: 50,  // 焦虑值到这个数，没回就提前追
     wall: ''               // 桌面壁纸 dataURL
   };
   const settings = Object.assign({}, SETTINGS_DEFAULT, store.get('settings', {}));
@@ -360,9 +362,11 @@ window.APP_CONFIG = {
       face: '',
       cap1: '',
       cap2: '',
-      cap3: ''
+      cap3: '',
+      pillA: '',
+      pillB: ''
     };
-    ['photoA', 'photoB', 'shot1', 'shot2', 'shot3', 'face', 'cap1', 'cap2', 'cap3'].forEach((k) => {
+    ['photoA', 'photoB', 'shot1', 'shot2', 'shot3', 'face', 'cap1', 'cap2', 'cap3', 'pillA', 'pillB'].forEach((k) => {
       if (typeof raw[k] === 'string') out[k] = raw[k];
     });
     return out;
@@ -471,11 +475,17 @@ window.APP_CONFIG = {
   }
 
   function noticesHTML() {
-    return (CFG.notices || []).map((n) => {
+    const card = homeCard();
+    return (CFG.notices || []).map((n, i) => {
       const right = n.side === 'right';
+      /* 上下两个胶囊按位置取图：pillA / pillB */
+      const key = i ? 'pillB' : 'pillA';
+      const val = card[key] || '';
       return [
         '<div class="capsule' + (right ? ' flip' : '') + '" data-app="' + esc(n.app || 'chat') + '" role="button" tabindex="0">',
-        '  <span class="avatar avatar-' + esc(n.avatar || 'a') + '"></span>',
+        '  <span class="avatar avatar-' + esc(n.avatar || 'a') + (val ? ' has-photo' : '') +
+          '" role="button" tabindex="0" data-photo="' + key + '" aria-label="换成你选的图片">' +
+          (val ? '<img src="' + String(val).replace(/"/g, '&quot;') + '" alt="">' : '') + '</span>',
         '  <span class="cap-text">',
         '    <span class="cap-main">' + esc(n.main) + '</span>',
         '    <span class="cap-sub">' + esc(n.sub) + '</span>',
@@ -595,6 +605,8 @@ window.APP_CONFIG = {
   function bindEvents() {
     /* 图标 / 胶囊点击（事件委托，无需给每个按钮绑定） */
     document.addEventListener('click', (e) => {
+      /* 图片是头像的话只管换图，不进 app */
+      if (e.target.closest && e.target.closest('[data-photo]')) return;
       const trigger = e.target.closest('[data-app]');
       if (trigger) {
         e.preventDefault();
@@ -604,7 +616,8 @@ window.APP_CONFIG = {
 
     /* 键盘可访问 */
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && document.activeElement && document.activeElement.dataset && document.activeElement.dataset.app) {
+      if (e.key === 'Enter' && document.activeElement && document.activeElement.dataset &&
+        document.activeElement.dataset.app && !document.activeElement.dataset.photo) {
         Miya.openApp(document.activeElement.dataset.app);
       }
       if (e.key === 'Escape' && state.currentApp) Miya.closeApp();
@@ -674,7 +687,8 @@ window.APP_CONFIG = {
       if (!key || key === 'photoA' || key === 'photoB') return;
       const val = card[key];
       if (!val) return;
-      const img = el.tagName === 'IMG' ? el : el.querySelector('img');
+      let img = el.tagName === 'IMG' ? el : el.querySelector('img');
+      if (!img && val) { img = document.createElement('img'); img.alt = ''; el.appendChild(img); }
       if (img) img.src = val;
       el.classList.add('has-photo');
     });

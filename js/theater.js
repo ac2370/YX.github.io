@@ -560,6 +560,8 @@
     if (e === 'not_configured') return '还没配对话接口，先去设置里填';
     if (e === 'timeout' || e === 'http_504') return '想太久了，再来一次';
     if (e === 'upstream_unreachable' || e === 'offline') return '连不上接口，检查一下网络';
+    if (e === 'empty_reply') return '模型这次没写出东西，重试也空，多半是输出额度太小';
+    if (e === 'no_body' || e === 'not_stream') return '中转站这次没回内容，再点一次试试';
     if (r && r.message) return String(r.message).slice(0, 48);
     return '没接上，再试一次';
   }

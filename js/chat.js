@@ -1,15 +1,15 @@
 /* =========================================================
  * js/chat.js
- * 聊天模块（老版手机 QQ）：消息 / 联系人 / 动态 + 对话框
+ * 聊天模块：消息列表 + 对话框（不做朋友圈，不做联系人分组）
  * ---------------------------------------------------------
  * 结构参考 doremy1203/doremy.float.phone 的 contacts 实现：
- *   - ChatContact 是一等公民（这里额外挂了消息与动态）
+ *   - ChatContact 是一等公民（挂消息、记忆、状态）
  *   - 添加好友走「搜索 → 详细资料 → 朋友验证」三段，
  *     成功后写一条系统消息再进会话
  *   - 联系人按拼音首字母分组，右侧字母索引
  *
  * 路由：
- *   #/app/chat              三页（消息 / 联系人 / 动态）
+ *   #/app/chat              消息列表
  *   #/app/chat/new          添加朋友（搜索 → 资料 → 验证）
  *   #/app/chat/requests     新的朋友
  *   #/app/chat/<id>         和某人的对话框
@@ -44,9 +44,8 @@
       const data = await res.json().catch(() => null);
       if (data && data.error) return { error: data.error, message: data.message || '' };
       if (!res.ok) return { error: 'http_' + res.status };
-            /* finish 一起带出去：length 表示被 max_tokens 截断，剧场会据此续写 */
+      /* finish 一起带出去：length 表示被 max_tokens 截断，剧场会据此续写 */
       return { reply: (data && data.reply) || '', finish: (data && data.finish) || '' };
-
     } catch (err) {
       const aborted = err && err.name === 'AbortError';
       if (!aborted) console.warn('[chat] 后端函数不可用：', err);
@@ -308,8 +307,6 @@
   const MEMO_TURNS_MIN = 4;
   const NUDGE_SEC_DEFAULT = 60;       /* 发完最后一条后，第一次主动开口等多少秒 */
   const NUDGE_STOPS = [10, 30];       /* 之后第 10 分钟、第 30 分钟各再来一次 */
-  const POST_GAP = 6 * 60 * 60 * 1000; /* 主动发动态的最小间隔：6 小时 */
-  const POST_MAX_DAY = 2;             /* 一天最多几条 */
 
   /* 主动行为的状态单独存在两个小 key 里：
      tick 每十几秒跑一次，只读这两个小对象，不去碰整张联系人表（里面可能有几 MB 的图） */
@@ -649,46 +646,18 @@
     if (c) c.classList.add('is-chat-full');
   }
 
-  function headHTML(tab) {
-    if (tab === 'chat') {
-      return [
-        '<header class="oq-head">',
-        '  <span class="oq-face is-a oq-home" role="button" tabindex="0" data-home aria-label="回到桌面">' + meFace() + '</span>',
-        '  <div class="oq-me">',
-        '    <div class="oq-me-info">',
-        '      <span class="oq-me-name">' + esc(ME.name) + '<i class="oq-dot is-off"></i></span>',
-        '      <span class="oq-me-state">离线</span>',
-        '    </div>',
-        '  </div>',
-        '  <button class="oq-plus" type="button" data-new aria-label="添加朋友">' + plusIcon() + '</button>',
-        '</header>'
-      ].join('');
-    }
-    if (tab === 'moments') {
-      return [
-        '<header class="oq-head">',
-        '  <span class="oq-head-title">动态</span>',
-        '  <button class="oq-plus" type="button" data-postnew aria-label="发布动态">' + plusIcon() + '</button>',
-        '</header>'
-      ].join('');
-    }
+  function headHTML() {
     return [
-      '<header class="oq-head is-plain">',
-      '  <span class="oq-head-title">联系人</span>',
+      '<header class="oq-head">',
+      '  <span class="oq-face is-a oq-home" role="button" tabindex="0" data-home aria-label="回到桌面">' + meFace() + '</span>',
+      '  <div class="oq-me">',
+      '    <div class="oq-me-info">',
+      '      <span class="oq-me-name">' + esc(ME.name) + '<i class="oq-dot is-off"></i></span>',
+      '      <span class="oq-me-state">离线</span>',
+      '    </div>',
+      '  </div>',
+      '  <button class="oq-plus" type="button" data-new aria-label="添加朋友">' + plusIcon() + '</button>',
       '</header>'
-    ].join('');
-  }
-
-  function tabbarHTML(tab) {
-    const item = (key, icon, label) =>
-      '<button class="oq-tab' + (tab === key ? ' is-on' : '') + '" type="button" data-tab="' + key + '">' +
-      icon + '<span>' + label + '</span></button>';
-    return [
-      '<nav class="oq-tabbar">',
-      item('chat', msgIcon(), '消息'),
-      item('contacts', contactIcon(), '联系人'),
-      item('moments', starIcon(), '动态'),
-      '</nav>'
     ].join('');
   }
 
@@ -696,42 +665,23 @@
     enterFull();
     bindMeHead();
     host.className = 'app-page oq-host';
-    const showSearch = currentTab === 'chat' || currentTab === 'contacts';
     host.innerHTML = [
       '<div class="oq-app">',
-      headHTML(currentTab),
-      showSearch
-        ? '<div class="oq-search">' + searchIcon() +
-          '<input type="text" data-filter placeholder="' + (currentTab === 'chat' ? '搜索' : '搜索联系人') + '" value="' + esc(filterText) + '">' +
-          '</div>'
-        : '',
+      headHTML(),
+      '<div class="oq-search">' + searchIcon() +
+        '<input type="text" data-filter placeholder="搜索" value="' + esc(filterText) + '">' +
+        '</div>',
       '<div class="oq-body" data-list></div>',
-      tabbarHTML(currentTab),
       '</div>'
     ].join('');
-
-    Miya.$$('[data-tab]', host).forEach((btn) => {
-      btn.addEventListener('click', () => {
-        if (currentTab === btn.dataset.tab) return;
-        currentTab = btn.dataset.tab;
-        filterText = '';
-        shell(host);
-      });
-    });
 
     const addBtn = host.querySelector('[data-new]');
     if (addBtn) addBtn.addEventListener('click', () => { location.hash = '#/app/chat/new'; });
 
-    const postNew = host.querySelector('[data-postnew]');
-    if (postNew) postNew.addEventListener('click', () => { location.hash = '#/app/chat/post'; });
-
     /* 点左上角自己的头像 → 回桌面 */
     const home = host.querySelector('[data-home]');
     if (home) {
-      const goHome = () => {
-        currentTab = 'chat';
-        Miya.closeApp();
-      };
+      const goHome = () => { Miya.closeApp(); };
       home.addEventListener('click', goHome);
       home.addEventListener('keydown', (e) => {
         if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goHome(); }
@@ -754,12 +704,6 @@
     const list = host.querySelector('[data-list]');
     if (!list) return;
     list.className = 'oq-body';
-    const app = host.querySelector('.oq-app');
-    const oldAlpha = app.querySelector('.oq-alpha');
-    if (oldAlpha) oldAlpha.remove();
-
-    if (currentTab === 'moments') { momentsView(host, list); return; }
-    if (currentTab === 'contacts') { contactsView(list, app); return; }
     chatView(list);
   }
 
@@ -787,364 +731,6 @@
       : emptyBox(kw ? '没有匹配的会话' : '还没有聊天', kw ? '换个词试试' : '点右上角的 +，先加一个人');
 
     bindOpen(list);
-  }
-
-  /* ---------- 3.2 联系人 ---------- */
-  function contactsView(list, app) {
-    list.classList.add('is-contacts');
-    const kw = filterText.trim().toLowerCase();
-    const all = load();
-    const filtered = kw
-      ? all.filter((c) => ((c.name || '') + ' ' + (c.note || '') + ' ' + (c.number || '')).toLowerCase().indexOf(kw) >= 0)
-      : all;
-
-    const groups = {};
-    filtered.forEach((c) => {
-      const L = contactInitial(c);
-      (groups[L] = groups[L] || []).push(c);
-    });
-    const letters = Object.keys(groups).sort((a, b) => (a === '#' ? 1 : b === '#' ? -1 : a.localeCompare(b)));
-
-    let html = '';
-
-    if (!kw) {
-      html += [
-        '<button class="oq-item is-contacts" type="button" data-requests>',
-        '  <span class="oq-face is-new">' + contactIcon() + '</span>',
-        '  <span class="oq-item-main">',
-        '    <span class="oq-item-top"><span class="oq-item-name">新的朋友</span></span>',
-        '    <span class="oq-item-sub">' + (pendingCount() ? (pendingCount() + ' 条待处理') : '暂无待处理') + '</span>',
-        '  </span>',
-        '  <span class="oq-item-arrow">' + chevronRight() + '</span>',
-        '</button>'
-      ].join('');
-    }
-
-    if (!filtered.length) {
-      html += emptyBox(kw ? '没有找到这个人' : '还没有联系人', kw ? '换个名字试试' : '去「新的朋友」里加一个人');
-    } else {
-      letters.forEach((L) => {
-        html += '<div class="oq-letter-head" data-letter="' + L + '">' + L + '</div>';
-        groups[L].forEach((c) => {
-          html += [
-            '<button class="oq-item is-contacts" type="button" data-open="' + esc(c.id) + '">',
-            avatar(c),
-            '  <span class="oq-item-main">',
-            '    <span class="oq-item-top">',
-            '      <span class="oq-item-name">' + esc(c.note || c.name) + '</span>',
-            '      <span class="oq-item-time">' + esc(lastTime(c)) + '</span>',
-            '    </span>',
-            '    <span class="oq-item-sub">' + esc(c.note ? c.name : (c.number ? ('号码 ' + c.number) : '这个人很安静，什么也没写')) + '</span>',
-            '  </span>',
-            '  <span class="oq-item-arrow">' + chevronRight() + '</span>',
-            '</button>'
-          ].join('');
-        });
-      });
-    }
-
-    list.innerHTML = html;
-
-    const reqBtn = list.querySelector('[data-requests]');
-    if (reqBtn) reqBtn.addEventListener('click', () => { location.hash = '#/app/chat/requests'; });
-
-    bindOpen(list);
-
-    if (letters.length > 1 && !kw) {
-      const bar = document.createElement('div');
-      bar.className = 'oq-alpha';
-      bar.innerHTML = letters.map((L) => '<button type="button" data-letter-go="' + L + '">' + L + '</button>').join('');
-      app.appendChild(bar);
-      Miya.$$('[data-letter-go]', bar).forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const head = list.querySelector('[data-letter="' + btn.dataset.letterGo + '"]');
-          if (!head) return;
-          const delta = head.getBoundingClientRect().top - list.getBoundingClientRect().top;
-          list.scrollTop += delta - 1;
-        });
-      });
-    }
-  }
-
-  function pendingCount() {
-    return (Miya.store.get(REQ_KEY, []) || []).filter((r) => r.status === 'pending').length;
-  }
-
-  /* ---------- 3.3 动态 ---------- */
-  let momentKw = '';
-
-  function feedPool() {
-    const all = [];
-    load().forEach((c) => {
-      (c.moments || []).forEach((m) => all.push({ who: c, m: m }));
-    });
-    all.sort((a, b) => (b.m.ts || 0) - (a.m.ts || 0));
-    return all;
-  }
-
-  function feedHTML(kw) {
-    let all = feedPool();
-    const k = String(kw || '').trim().toLowerCase();
-    if (k) {
-      all = all.filter((it) =>
-        String(it.m.text || '').toLowerCase().indexOf(k) >= 0 ||
-        String(it.who.note || it.who.name || '').toLowerCase().indexOf(k) >= 0);
-    }
-    if (!all.length) {
-      return k
-        ? emptyBox('没有找到相关的动态', '换个词试试')
-        : emptyBox('还没有动态', '点右上角的 +，发第一条');
-    }
-    return all.map((it) => postHTML(it.who, it.m)).join('');
-  }
-
-  function bindLikes(root) {
-    Miya.$$('[data-like]', root).forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const arr = load();
-        const owner = findContact(arr, btn.dataset.who);
-        if (!owner) return;
-        const one = (owner.moments || []).filter((x) => x.id === btn.dataset.like)[0];
-        if (!one) return;
-        one.liked = !one.liked;
-        one.likes = (one.likes || 0) + (one.liked ? 1 : -1);
-        save(arr);
-        btn.classList.toggle('is-on', one.liked);
-        btn.querySelector('span').textContent = one.likes;
-      });
-    });
-  }
-
-  function momentsView(host, list) {
-    list.classList.add('is-feed');
-    list.innerHTML = [
-      '<div class="oq-feed">',
-      '  <div class="oq-msearch">' + searchIcon() +
-        '<input type="text" data-msearch placeholder="搜索动态" value="' + esc(momentKw) + '" autocomplete="off" enterkeyhint="search">' +
-        '</div>',
-      '  <div class="oq-feed-list" data-mlist>' + feedHTML(momentKw) + '</div>',
-      '</div>'
-    ].join('');
-
-    const box = list.querySelector('[data-mlist]');
-    bindLikes(box);
-
-    const input = list.querySelector('[data-msearch]');
-    let timer = 0;
-    const apply = () => {
-      box.innerHTML = feedHTML(momentKw);
-      bindLikes(box);
-    };
-    input.addEventListener('input', () => {
-      momentKw = input.value;
-      clearTimeout(timer);
-      timer = setTimeout(apply, 120);
-    });
-    input.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      e.preventDefault();
-      clearTimeout(timer);
-      apply();
-      input.blur();
-    });
-  }
-
-  function postHTML(who, m) {
-    const imgs = (m.images || []).filter(Boolean).slice(0, 9);
-    const grid = imgs.length
-      ? '  <div class="oq-post-imgs is-' + imgs.length + '">' +
-        imgs.map((src) => '<span class="oq-post-img"><img src="' + esc(src) + '" alt="" loading="lazy"></span>').join('') +
-        '</div>'
-      : '';
-    const isMe = who.id === ME.id;
-    return [
-      '<article class="oq-post">',
-      '  <div class="oq-post-top">',
-      '    <span class="oq-face ' + faceOf(who) + '">' + (isMe ? meFace(initial(who.name)) : esc(initial(who.name))) + '</span>',
-      '    <span class="oq-post-name">' + esc(isMe ? ME.name : (who.note || who.name)) + '</span>',
-      '    <span class="oq-post-time">' + esc(m.time || '') + '</span>',
-      '  </div>',
-      m.text ? '  <p class="oq-post-text">' + esc(m.text) + '</p>' : '',
-      grid,
-      m.system ? '' : [
-        '  <div class="oq-post-foot">',
-        '    <button class="oq-post-act' + (m.liked ? ' is-on' : '') + '" type="button" data-like="' + esc(m.id) + '" data-who="' + esc(who.id) + '">',
-        heartIcon(),
-        '      <span>' + (m.likes || 0) + '</span>',
-        '    </button>',
-        '  </div>'
-      ].join(''),
-      '</article>'
-    ].join('');
-  }
-
-  /* ---------- 3.4 发布动态（文字 / 图片 / 图文） ---------- */
-  function compressPic(file) {
-    return new Promise((resolve, reject) => {
-      if (!/^image\//.test(file.type || '')) { reject(new Error('不是图片')); return; }
-      const fr = new FileReader();
-      fr.onload = () => {
-        const img = new Image();
-        img.onload = () => {
-          const MAX = 1280;
-          let w = img.naturalWidth || img.width || 1;
-          let h = img.naturalHeight || img.height || 1;
-          const k = Math.min(1, MAX / Math.max(w, h));
-          w = Math.max(1, Math.round(w * k));
-          h = Math.max(1, Math.round(h * k));
-          const cv = document.createElement('canvas');
-          cv.width = w; cv.height = h;
-          const g = cv.getContext('2d');
-          g.fillStyle = '#ffffff';
-          g.fillRect(0, 0, w, h);
-          g.drawImage(img, 0, 0, w, h);
-          try { resolve(cv.toDataURL('image/jpeg', 0.82)); }
-          catch (e) { reject(e); }
-        };
-        img.onerror = () => reject(new Error('读不出来'));
-        img.src = fr.result;
-      };
-      fr.onerror = () => reject(new Error('读不出来'));
-      fr.readAsDataURL(file);
-    });
-  }
-
-  function postView(host) {
-    enterFull();
-    let pics = [];
-    let text = '';
-    let busy = false;
-    let aiBusy = false;
-
-    host.className = 'app-page oq-host';
-    host.innerHTML = [
-      '<div class="oq-app oq-pub">',
-      '  <header class="pub-top">',
-      '    <button class="pub-back" type="button" data-cancel aria-label="返回">' + chevronLeft() + '</button>',
-      '    <span class="pub-title">发布动态</span>',
-      '    <button class="pub-send" type="button" data-send disabled>发布</button>',
-      '  </header>',
-      '  <div class="pub-scroll">',
-      '    <textarea class="pub-text" data-text maxlength="800" rows="6" placeholder="这一刻想留下什么…"></textarea>',
-      '    <div class="pub-pics" data-pics></div>',
-      '    <input type="file" accept="image/*" multiple hidden data-file>',
-      '  </div>',
-      '</div>'
-    ].join('');
-
-    const ta = host.querySelector('[data-text]');
-    const picsBox = host.querySelector('[data-pics]');
-    const file = host.querySelector('[data-file]');
-    const send = host.querySelector('[data-send]');
-
-    const sync = () => { send.disabled = busy || (!text.trim() && !pics.length); };
-
-    function drawPics() {
-      const cells = pics.map((src, i) => [
-        '<span class="pub-pic">',
-        '  <img src="' + src + '" alt="">',
-        '  <button class="pub-pic-del" type="button" data-del="' + i + '" aria-label="删掉">' + closeIcon() + '</button>',
-        '</span>'
-      ].join('')).join('');
-      const adder = pics.length < 9
-        ? '<button class="pub-add" type="button" data-pick aria-label="添加图片">' + imageIcon() + '<em>' + (pics.length ? '' : '图片') + '</em></button>'
-        : '';
-      const aiBtn = pics.length < 9
-        ? '<button class="pub-ai' + (aiBusy ? ' is-wait' : '') + '" type="button" data-aigen' +
-          (aiBusy ? ' disabled' : '') + ' aria-label="AI 配图">' +
-          '<span>' + (aiBusy ? '···' : 'AI') + '</span><em>' + (aiBusy ? '在画' : '配图') + '</em></button>'
-        : '';
-      picsBox.innerHTML = cells + adder + aiBtn;
-      sync();
-    }
-
-    /* 按上面写的文字让 AI 配一张图 */
-    function aiPic() {
-      if (aiBusy) return;
-      if (!Miya.Face) { Miya.toast('画像模块还没加载'); return; }
-      if (!Miya.api.ready('image')) { Miya.toast('先去设置 → 生图模型里填接口'); return; }
-      if (pics.length >= 9) { Miya.toast('最多 9 张'); return; }
-
-      aiBusy = true;
-      drawPics();
-      Miya.toast('正在配图…');
-
-      const t = text.trim();
-      Miya.Face.make({
-        refs: ['me'],
-        meKey: true,
-        scene: (t ? '照片拍的是：' + t : '一张生活里随手拍下的照片') +
-          '。像自己拿手机拍下来发朋友圈的那种，不摆拍',
-        log: () => {}
-      }).then((src) => {
-        aiBusy = false;
-        pics.push(src);
-        drawPics();
-        Miya.toast('配好了，可以删掉或再配一张');
-        if (Miya.Photos) Miya.Photos.save(src, { name: '朋友圈配图', kind: 'ai' }).catch(() => {});
-      }).catch((err) => {
-        aiBusy = false;
-        drawPics();
-        Miya.toast(String((err && err.message) || err).slice(0, 40));
-      });
-    }
-
-    ta.addEventListener('input', () => { text = ta.value; sync(); });
-    setTimeout(() => { try { ta.focus(); } catch (e) {} }, 60);
-
-    host.querySelector('[data-cancel]').addEventListener('click', () => {
-      if ((text.trim() || pics.length) && !window.confirm('放弃这条动态？')) return;
-      location.hash = '#/app/chat';
-    });
-
-    picsBox.addEventListener('click', (e) => {
-      const del = e.target.closest('[data-del]');
-      if (del) { pics.splice(Number(del.dataset.del), 1); drawPics(); return; }
-      if (e.target.closest('[data-aigen]')) { aiPic(); return; }
-      if (e.target.closest('[data-pick]')) file.click();
-    });
-
-    file.addEventListener('change', () => {
-      const files = Array.prototype.slice.call(file.files || []).slice(0, 9 - pics.length);
-      file.value = '';
-      if (!files.length) return;
-      busy = true; sync();
-      Promise.all(files.map((f) => compressPic(f).catch(() => ''))).then((arr) => {
-        const ok = arr.filter(Boolean);
-        ok.forEach((src) => { if (pics.length < 9) pics.push(src); });
-        busy = false;
-        drawPics();
-        if (!ok.length) Miya.toast('这几张图读不出来');
-      });
-    });
-
-    send.addEventListener('click', () => {
-      const t = text.trim();
-      if (!t && !pics.length) { Miya.toast('写点什么再发吧'); return; }
-
-      const arr = load();
-      if (!findContact(arr, ME.id)) {
-        arr.push({ id: ME.id, name: ME.name, cls: 'is-a', note: '', number: '', messages: [], moments: [], ts: Date.now() });
-      }
-      findContact(arr, ME.id).moments.unshift({
-        id: 'my' + Date.now(),
-        ts: Date.now(),
-        time: '刚刚',
-        text: t,
-        images: pics.slice(),
-        likes: 0,
-        liked: false
-      });
-      try { save(arr); }
-      catch (e) { Miya.toast('图片太大，存不下了'); return; }
-
-      momentKw = '';
-      currentTab = 'moments';
-      Miya.toast('已发布');
-      location.hash = '#/app/chat';
-    });
-
-    drawPics();
   }
 
   function bindOpen(root) {
@@ -1309,7 +895,7 @@
 
     function leave() {
       if (isNew) {
-        currentTab = 'contacts';
+        currentTab = 'chat';
         location.hash = '#/app/chat';
         return;
       }
@@ -1766,11 +1352,11 @@
         paint();
       });
       foot.querySelector('[data-del]').addEventListener('click', () => {
-        dialog('删掉「' + (src.name || 'UNNAMED') + '」？', '聊天记录和动态会一起消失，不能恢复。', '删除', () => {
+        dialog('删掉「' + (src.name || 'UNNAMED') + '」？', '聊天记录会一起消失，不能恢复。', '删除', () => {
           const arr = load().filter((x) => x.id !== src.id);
           save(arr);
           Miya.toast('已删除');
-          currentTab = 'contacts';
+          currentTab = 'chat';
           location.hash = '#/app/chat';
         });
       });
@@ -1822,10 +1408,7 @@
         arr.push(c);
         save(arr);
 
-        /* 新角色默认不绑任何世界书；老角色没写过这个键的，行为照旧（= 全部） */
-        if (window.Miya && Miya.World && Miya.World.setBinding) {
-          Miya.World.setBinding(newId, { worldBookIds: [] });
-        }
+        /* 新角色不写绑定：等于「从没配过」，按全局默认走（默认是全部书） */
 
         src = c;
         form = Object.assign({}, c);
@@ -1908,7 +1491,7 @@
     ].join('');
 
     host.querySelector('[data-back]').addEventListener('click', () => {
-      currentTab = 'contacts';
+      currentTab = 'chat';
       location.hash = '#/app/chat';
     });
     host.querySelector('[data-new]').addEventListener('click', () => {
@@ -3390,9 +2973,8 @@
       '    <label class="ci-row"><span class="ci-label">第一次等</span>' +
         '<input class="ci-num" type="number" data-nudge-sec min="10" max="600" step="10" value="' +
         Math.max(10, Number(c.nudgeSec) || NUDGE_SEC_DEFAULT) + '"><span class="ci-unit">秒</span></label>',
-      ciToggle('postOn', '主动发朋友圈', c.postOn === true),
       '  </div>',
-      '  <p class="ci-hint">主动发消息：你发完最后一条后，第 N 秒、第 10 分钟、第 30 分钟各主动说一句，每次都会调一次接口；从后台切回来最多补一句。主动发朋友圈：每 6 小时最多一条，一天不超过 2 条。</p>',
+      '  <p class="ci-hint">主动发消息：你发完最后一条后，第 N 秒、第 10 分钟、第 30 分钟各主动说一句，每次都会调一次接口；从后台切回来最多补一句。',
 
       '  <p class="ci-title">外观</p>',
       '  <div class="ci-group">',
@@ -3446,7 +3028,7 @@
       '  <div class="ci-group">',
       '    <button class="ci-row is-danger" type="button" data-act="delete"><span class="ci-label">删除好友</span></button>',
       '  </div>',
-      '  <p class="ci-hint">备注只改显示名，不动人设。删除好友会把角色卡、聊天记录和朋友圈一起删掉。</p>',
+      '  <p class="ci-hint">备注只改显示名，不动人设。删除好友会把角色卡和聊天记录一起删掉。</p>',
       '</div>'
     ].join('');
   }
@@ -3599,17 +3181,6 @@
           }
         }
 
-        if (key === 'postOn') {
-          if (on) {
-            postSet(c.id, { last: 0 });
-            Miya.toast('TA 会自己发动态');
-          } else {
-            const all = readMap(POST_KEY);
-            delete all[c.id];
-            writeMap(POST_KEY, all);
-            Miya.toast('已关掉主动发朋友圈');
-          }
-        }
       });
     });
 
@@ -3781,7 +3352,7 @@
         }
 
         if (act === 'delete') {
-          if (!window.confirm('删除好友？角色卡、聊天记录、朋友圈会一起消失。')) return;
+          if (!window.confirm('删除好友？角色卡和聊天记录会一起消失。')) return;
           save(load().filter((x) => x.id !== c.id));
           Miya.toast('已删除');
           location.hash = '#/app/chat';
@@ -4004,6 +3575,78 @@
         content: messages[0].content + '\n\n' + wxText
       };
     }
+    return packAllFromSettings(c, messages);
+  }
+
+  /* 把设置里存的世界书和人设，全量压进第一条 system。
+     buildMessages 只放「被关键词触发的条目」，没触发的等于没写；
+     这里把剩下的补齐：逐段查重，已经在里面的不重复放。 */
+  function packAllFromSettings(c, messages) {
+    if (!messages || !messages.length) return messages;
+    if (!messages[0] || messages[0].role !== 'system') {
+      messages.unshift({ role: 'system', content: '' });
+    }
+    const sys = String(messages[0].content || '');
+    /* 人设卡和世界书分两组：前者按原样补；后者统一挂「既成事实」的元指令，
+       不然模型会把它当背景资料，而不是必须遵守的设定 */
+    const extra = [];
+    const wExtra = [];
+
+    const seen = (t) => {
+      const head = t.slice(0, 30);
+      return sys.indexOf(head) >= 0 ||
+        extra.some((x) => x.indexOf(head) >= 0) ||
+        wExtra.some((x) => x.indexOf(head) >= 0);
+    };
+    const push = (title, body, world) => {
+      const t = String(body == null ? '' : body).trim();
+      if (!t) return;
+      /* 拿开头 30 个字判重：这段已经在 system 里就不放第二遍 */
+      if (seen(t)) return;
+      (world ? wExtra : extra).push(title ? '【' + title + '】\n' + t : t);
+    };
+
+    /* 人设卡：就存 miya.chat.contacts.v5 里这一条 */
+    if (c) {
+      push('人设', c.persona);
+      push('性格', c.personality);
+      push('关系摘要', c.briefPersona);
+      if (c.tags && c.tags.length && sys.indexOf('【标签】') < 0) {
+        extra.push('【标签】' + c.tags.join('、'));
+      }
+    }
+
+    /* 世界书：miya.world.books.v1 里这个角色绑定的那几本（没绑过就是全部），
+       条目不分关键词，一条不落 */
+    try {
+      const W = window.Miya && Miya.World;
+      const books = (W && W.booksForChat) ? W.booksForChat(c && c.id) : [];
+      books.forEach((b) => {
+        (b.entries || []).forEach((e) => {
+          if (!e || e.disable) return;
+          push(String(e.title || b.name || '世界设定').trim(), e.content, true);
+        });
+      });
+    } catch (e) { /* 世界书坏了不影响发消息 */ }
+
+    const tail = sys.indexOf('【强制指令】') >= 0
+      ? ''
+      : '\n\n---\n\n【强制指令】请完全沉浸角色，拒绝任何客服与 AI 套话。';
+
+    const blocks = [];
+    if (extra.length) blocks.push(extra.join('\n\n---\n\n'));
+    if (wExtra.length) {
+      const head = (window.Miya && Miya.World && Miya.World.WS_HEAD)
+        ? Miya.World.WS_HEAD
+        : '【世界设定】';
+      blocks.push(head + '\n' + wExtra.join('\n\n---\n\n'));
+    }
+
+    if (!blocks.length) {
+      if (tail) messages[0].content = sys + tail;
+      return messages;
+    }
+    messages[0].content = sys + '\n\n---\n\n' + blocks.join('\n\n---\n\n') + tail;
     return messages;
   }
 
@@ -4074,7 +3717,7 @@
     setTimeout(() => { summarize(id).catch(() => {}); }, 1500);
   }
 
-  /* ============ 7.5 主动行为：TA 自己开口、自己发动态 ============ */
+  /* ============ 7.5 主动行为：TA 自己开口 ============ */
   let tickTimer = 0;
   const nudging = {};
   let postingBusy = false;
@@ -4148,6 +3791,7 @@
     if (wxNudge && messages[0] && messages[0].role === 'system') {
       messages[0] = { role: 'system', content: messages[0].content + '\n\n' + wxNudge };
     }
+    packAllFromSettings(c, messages);
     messages.push({
       role: 'user',
       content: '（只有你能看到的提示：上一句发出去已经 ' + gapMin + ' 分钟了，对方一直没说话。' +
@@ -4168,72 +3812,6 @@
     if (ALn && !ALn.bubbles.length) return;              /* 她决定不说话 */
     if (!parsed.text) return;
     landTheirs(id, parsed);
-  }
-
-  /* TA 自己发一条动态 */
-  async function firePost(id) {
-    const c = findContact(load(), id);
-    if (!c) {
-      /* 角色已经删了，这条记录留着会每 12 秒占掉唯一的那次机会，清掉 */
-      const all = readMap(POST_KEY);
-      if (all[id]) { delete all[id]; writeMap(POST_KEY, all); }
-      return;
-    }
-    const memo = memoOf(c);
-    const recent = (c.messages || []).slice(-6)
-      .map((m) => (m.from === 'me' ? ME.name : (c.note || c.name)) + '：' + briefOf(m))
-      .filter((x) => x.trim().length > 2).join('\n');
-
-    const sys = [
-      '你在扮演「' + (c.name || '一个人') + '」，现在要发一条朋友圈。',
-      '只输出正文，一到两句话，不超过 40 个字，像普通人随手写的。',
-      '不要 emoji，不要引号，不要话题标签，不要空泛的抒情。',
-      '不要提 AI、不要提聊天、不要解释你在干什么。'
-    ].join('\n');
-
-    const user = [
-      c.persona ? '【人设】' + c.persona : '',
-      c.personality ? '【性格】' + c.personality : '',
-      memo.text ? '【近期记忆】' + memo.text : '',
-      recent ? '【最近聊到】\n' + recent : '',
-      '现在是 ' + nowText() + '，写一条这个时间点会发的动态。'
-    ].filter(Boolean).join('\n');
-
-    /* 先占位再请求：这次就算「试过了」。万一接口超时或抛错，
-       也不会每 12 秒都咬住同一个角色、把后面的角色全堵死。
-       真正发成功之后再把当天的条数记上。 */
-    const at = Date.now();
-    postSet(id, Object.assign({}, readMap(POST_KEY)[id] || {}, { last: at }));
-
-    let r = { error: 'offline' };
-    try {
-      r = await askAI([
-        { role: 'system', content: sys },
-        { role: 'user', content: user }
-      ], { maxTokens: 200 });
-    } catch (e) { r = { error: 'offline' }; }
-
-    if (!r || !r.reply) return;      /* 没写成就只留上面那个「试过了」，不占当天的条数 */
-
-    const now = Date.now();
-    const d = new Date();
-    const dayKey = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
-    const prev = readMap(POST_KEY)[id] || {};
-    postSet(id, { last: now, day: dayKey, n: (prev.day === dayKey ? (prev.n || 0) : 0) + 1 });
-
-    const text = String(r.reply)
-      .replace(/^[\s"'“”「」]+/, '').replace(/[\s"'“”「」]+$/, '')
-      .replace(/\s+/g, ' ').trim().slice(0, 120);
-    if (!text) return;
-
-    const arr = load();
-    const t = findContact(arr, id);
-    if (!t) return;
-    if (!Array.isArray(t.moments)) t.moments = [];
-    t.moments.unshift({ id: 'ac' + now, ts: now, time: nowText(), text: text, images: [], likes: 0, liked: false });
-    t.postTs = now;
-    save(arr);
-    Miya.toast((t.note || t.name) + ' 发了条动态');
   }
 
   /* 档位：第 1 档按角色设的秒数，第 2、3 档固定在第 10、30 分钟 */
@@ -4261,22 +3839,6 @@
       fireNudge(id, want, gapMin).catch(() => {}).then(() => { delete nudging[id]; });
     });
 
-    /* 主动发动态：一次只放一条，免得一堆角色同时烧接口 */
-    if (postingBusy) return;
-    const pmap = readMap(POST_KEY);
-    const now2 = Date.now();
-    const d = new Date();
-    const dayKey = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
-    const ids = Object.keys(pmap);
-    for (let i = 0; i < ids.length; i++) {
-      const id = ids[i];
-      const one = pmap[id] || {};
-      if (one.last && now2 - one.last < POST_GAP) continue;
-      if (one.day === dayKey && (one.n || 0) >= POST_MAX_DAY) continue;
-      postingBusy = true;
-      firePost(id).catch(() => {}).then(() => { postingBusy = false; });
-      break;
-    }
   }
 
   function startActive() {
@@ -4320,12 +3882,11 @@
     id: 'chat',
     name: '聊天',
     icon: 'chat',
-    subtitle: '消息 · 联系人 · 动态',
+    subtitle: '消息',
     render(host, ctx) {
       const param = ctx && ctx.param ? ctx.param : '';
       if (param === 'new') { archiveView(host, ''); return; }
       if (param === 'requests') { requestsView(host); return; }
-      if (param === 'post') { postView(host); return; }
       if (param.indexOf('char/') === 0) {
         const rest = param.slice(5);
         if (/\/edit$/.test(rest)) archiveView(host, rest.replace(/\/edit$/, ''), true);
@@ -4340,6 +3901,6 @@
 
   Miya.askAI = askAI;
 
-  /* 主动消息 / 主动动态的调度器，整个 app 生命周期开一份 */
+  /* 主动消息的调度器，整个 app 生命周期开一份 */
   startActive();
 })();

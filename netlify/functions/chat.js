@@ -189,11 +189,19 @@ exports.handler = async (event) => {
     max_tokens: maxTokens
   };
 
+  /* Netlify 的函数是「跑完一次性返回」，最长也撑不到百来秒；
+     超时默认 24 秒，前端传 timeoutMs 就按它的来，但封顶 25 秒。 */
+  const chatTimeout = Math.round(clamp(
+    typeof body.timeoutMs === 'number' ? body.timeoutMs : body.timeout_ms,
+    5000, 25000, TIMEOUT_MS
+  ));
+
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => ctrl.abort(), chatTimeout);
 
   let res;
   let data = null;
+  let rawText = '';
   try {
     res = await fetch(url, {
       method: 'POST',
@@ -204,7 +212,10 @@ exports.handler = async (event) => {
       body: JSON.stringify(payload),
       signal: ctrl.signal
     });
-    data = await res.json().catch(() => null);
+    /* 先读文本再解析：上游报错时经常回 HTML，直接 json() 会把 body 吃掉，
+       最后只剩一句「未知」 */
+    rawText = await res.text().catch(() => '');
+    try { data = rawText ? JSON.parse(rawText) : null; } catch (e) { data = null; }
   } catch (err) {
     clearTimeout(timer);
     const aborted = err && err.name === 'AbortError';
@@ -216,15 +227,20 @@ exports.handler = async (event) => {
   clearTimeout(timer);
 
   if (!res.ok) {
-    const detail = data && data.error
-      ? (data.error.message || JSON.stringify(data.error))
-      : (typeof data === 'string' ? data : '');
+    let detail = '';
+    const bodyText = String(rawText || '').trim();
+    if (data && data.error) detail = data.error.message || JSON.stringify(data.error);
+    else if (bodyText) detail = /^</.test(bodyText) ? '上游返回了 HTML（多半是网关或中转站出错）' : bodyText;
+    detail = String(detail || '上游没给原因').replace(/\s+/g, ' ').slice(0, 240);
     return json(502, {
       error: 'upstream_error',
       status: res.status,
-      message: String(detail).slice(0, 300)
+      message: 'HTTP ' + res.status + ' · ' + detail
     });
   }
+
+  /* 前端要流式，这个函数没法真流（Netlify 是整段返回）。
+     直接回一整段 JSON，前端已经认得这种「不认流式」的回包了。 */
 
   const choice = data && data.choices && data.choices[0];
   const reply = choice && choice.message ? String(choice.message.content || '') : '';

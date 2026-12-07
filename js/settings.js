@@ -28,7 +28,7 @@
     worldbook: { title: '世界书', sub: '接到聊天 · 剧场 · 生图' },
     weather: { title: '天气', sub: '和风天气' },
     chat: { title: '聊天', sub: '显示与上下文' },
-    look: { title: '外观', sub: '桌面壁纸' },
+    look: { title: '外观', sub: '主题 · 字体 · 壁纸' },
     chatApi: { title: '对话模型', sub: '地址 · 密钥 · 模型' },
     imageApi: { title: '生图模型', sub: '画幅 · 画像 · 提示词' },
     voiceApi: { title: '语音模型', sub: '地址 · 音色 · 试听' },
@@ -191,7 +191,7 @@
       item('chat', 'chat', '聊天与显示', '逐字 · 状态 · 思维链 · 上下文',
         (s.historyChars || 3200) + ' 字'),
       item('worldbook', 'worldbook', '世界书', '接到聊天 · 剧场 · 生图', wbVal()),
-      item('look', 'photos', '外观', '桌面壁纸', s.wall ? '已设置' : '默认'),
+      item('look', 'photos', '外观', '主题 · 字体 · 壁纸', s.wall ? '已设置' : '默认'),
       item('weather', 'weather', '天气', '和风天气 · 城市', wxVal),
       '</div>',
 
@@ -455,8 +455,29 @@
   function lookHTML() {
     const s = Miya.settings;
     const wall = s.wall || '';
+    const theme = (window.MiyaTheme && MiyaTheme.mode()) || 'light';
+    const fm = (window.MiyaTheme && MiyaTheme.meta()) || {};
+    const SEG = [['light', '浅色'], ['dark', '深色'], ['auto', '跟随系统']];
     return [
       '<button class="st-crumb" type="button" data-back>' + SVG('back') + '<span>设置</span></button>',
+
+      '<p class="st-group">主题</p>',
+      '<div class="st-seg is-3">' + SEG.map((p) =>
+        '<button class="st-segbtn' + (theme === p[0] ? ' is-on' : '') + '" type="button" data-theme="' + p[0] + '">' +
+        p[1] + '</button>').join('') + '</div>',
+      '<p class="st-note">暗夜模式作用到整台手机：桌面、状态栏、聊天和各个 App。选「跟随系统」就跟着手机本身的深浅色走。</p>',
+
+      '<p class="st-group">字体</p>',
+      '<div class="st-fontbox">',
+      '  <span class="st-fontname">' + (fm.name ? esc(String(fm.name).replace(/\.[a-z0-9]+$/i, '')) : '系统默认') + '</span>',
+      '  <span class="st-fontsub">' + (fm.name ? fmtBytes(fm.size || 0) + ' · 已应用到全局' : '还没有上传字体文件') + '</span>',
+      '</div>',
+      '<div class="st-actions">',
+      '<label class="st-btn">上传字体文件<input type="file" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2" data-fontfile hidden></label>',
+      fm.name ? '<button class="st-btn is-ghost" type="button" data-fontclear>恢复默认</button>' : '',
+      '</div>',
+      '<p class="st-note">ttf / otf / woff / woff2 都行，建议 8MB 以内。字体文件存在本机浏览器的 IndexedDB 里，不进 localStorage（那边只有 5MB，会被聊天记录挤掉），也不会上传服务器。</p>',
+
       '<p class="st-group">壁纸</p>',
       '<div class="st-wallwrap">',
       wall
@@ -1330,6 +1351,24 @@
         return;
       }
 
+      /* 主题：浅色 / 深色 / 跟随系统 */
+      const th = e.target.closest('[data-theme]');
+      if (th) {
+        if (window.MiyaTheme) MiyaTheme.setMode(th.dataset.theme);
+        paint(true);
+        return;
+      }
+
+      /* 字体：恢复默认 */
+      if (e.target.closest('[data-fontclear]')) {
+        if (!window.MiyaTheme) { Miya.toast('主题模块没加载'); return; }
+        MiyaTheme.clearFont().then(() => {
+          Miya.toast('已恢复系统默认字体');
+          paint(true);
+        });
+        return;
+      }
+
       /* 壁纸 */
       const wc = e.target.closest('[data-wallclear]');
       if (wc) {
@@ -1603,6 +1642,19 @@
 
     host.onchange = (e) => {
       const el = e.target;
+      if (el.matches('[data-fontfile]')) {
+        const f = el.files && el.files[0];
+        el.value = '';
+        if (!f) return;
+        if (!window.MiyaTheme) { Miya.toast('主题模块没加载'); return; }
+        Miya.toast('正在读字体…');
+        MiyaTheme.setFont(f).then((info) => {
+          Miya.toast('字体已换成 ' + String(info.name).replace(/\.[a-z0-9]+$/i, ''));
+          if (S.page === 'look') paint(true);
+        }).catch((err) => {
+          Miya.toast((err && err.message) || '这个字体文件用不了');
+        });
+      }
       if (el.matches('[data-wall]')) {
         pickWall(el.files && el.files[0]);
         el.value = '';

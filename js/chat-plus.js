@@ -429,6 +429,8 @@
 
   /* ---------------- 启动 ---------------- */
   function boot() {
+    /* 顶栏只剩通话了，人设入口挪进底栏加号面板，用这个钩子叫起来 */
+    try { window.MiyaChatPlus = { openPersona: openPersona }; } catch (e) {}
     patchBuild();
     patchStore();
     patchFetch();

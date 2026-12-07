@@ -74,6 +74,13 @@
     '6. 不知道的就含糊带过，不要编造设定以外的身份和经历，不要复述对方刚说过的话，不要提你是 AI、模型或任何产品名。'
   ].join('\n');
 
+  /* 世界书条目统一带这句：让模型当既成事实，而不是背景资料 */
+  const WS_HEAD = [
+    '【世界设定 · 必须遵守】',
+    '以下内容是这个世界的既成事实：时间、地点、天气、人物关系、已经发生过的事，一律以这里为准。',
+    '与它冲突的描写不要写，也不要让角色质疑、改写或解释这些设定。'
+  ].join('\n');
+
   /* 回复清理规则：跑在模型回包之后、落库之前。
      find 里的 {{char}} 会替换成当前角色名。 */
   const DEFAULT_REGEX = [
@@ -144,27 +151,59 @@
   /* 剧场 / 生图用：没有聊天历史，就拿给定的那段文字当激活文本来匹配关键词 */
   function modulePrompt(mod, character, activationText, limit) {
     const ch = character || {};
+    const tp = zonedParts('');
     const ctx = {
       char: ch.name || '',
       user: ch.userName || '',
       description: ch.persona || '',
       personality: ch.personality || '',
-      time: '',
-      weekday: ''
+      time: ('0' + tp.h).slice(-2) + ':' + ('0' + tp.mi).slice(-2),
+      weekday: WEEK[tp.wd]
     };
-    const lines = [];
-    loadBooks().forEach((book) => {
-      if (!moduleOn(book.id, mod)) return;
+    /* 逐条累加预算：一条超长的设定不许把后面的条目全挤掉。
+       原来的写法是把拼好的整段从头切一刀，长条排前面时，后面一条都剩不下。 */
+    const picked = [];
+    /* 绑定优先：只取这个角色绑定的那几本（可以是多本），再叠该模块的开关。
+       没传 id 的调用方退回「按模块开关全量」，兼容旧版。 */
+    const pool = ch.id
+      ? booksForChat(ch.id, mod)
+      : loadBooks().filter((b) => moduleOn(b.id, mod));
+    pool.forEach((book) => {
       (book.entries || []).forEach((entry) => {
-        if (!isActivated(entry, activationText, false)) return;
+        /* 剧场没有聊天历史，用前情里有没有某个词当门槛没道理：勾了「剧场」就整本进 */
+        if (!isActivated(entry, activationText, mod === 'theater')) return;
         const text = macro(entry.content, ctx).trim();
-        if (text && lines.indexOf(text) < 0) lines.push(text);
+        if (text && picked.indexOf(text) < 0) picked.push(text);
       });
     });
-    let out = lines.join('\n\n').trim();
-    const cap = limit || 1200;
-    if (out.length > cap) out = out.slice(0, cap).replace(/[，、。；：\s]+$/, '') + '…';
-    return out;
+
+    /* 剧场 1500、生图 300 都偏紧，抬到一个够用的下限；单条最多占一半，剩下的留给后面的条目 */
+    const baseCap = limit || 1200;
+    const cap = Math.max(baseCap, mod === 'theater' ? 3000 : (mod === 'image' ? 600 : 0));
+    const perEntry = Math.max(80, Math.round(cap / 2));
+
+    const parts = [];
+    let used = 0;
+    let full = false;
+    picked.forEach((text) => {
+      if (full) return;
+      const sep = parts.length ? 2 : 0;
+      const left = cap - used - sep;
+      if (left < 60) { full = true; return; }
+      let one = text.length > perEntry ? clipText(text, perEntry) : text;
+      if (one.length > left) one = clipText(one, left);
+      parts.push(one);
+      used += one.length + sep;
+    });
+    return parts.join('\n\n').trim();
+  }
+
+  /* 截一段话：尽量停在标点后，结尾补省略号 */
+  function clipText(text, n) {
+    const s = String(text == null ? '' : text);
+    if (s.length <= n) return s;
+    const cut = s.slice(0, Math.max(1, n - 1)).replace(/[，、。；：\s]+$/, '');
+    return cut + '…';
   }
 
   /* 预设归一：块顺序补齐、清掉已不存在的块；正则按 id 合并，缺的补默认 */
@@ -237,11 +276,13 @@
     return raw.filter(Boolean);
   }
 
-  function booksForChat(characterId) {
+  /* 绑定（可以多本）× 模块开关：三处场景用同一套口径 */
+  function booksForChat(characterId, mod) {
+    const m = mod || 'chat';
     const ids = bookIdsOf(resolveBinding(characterId));
     const all = loadBooks();
-    if (ids === null || ids === ALL_BOOKS) return all.filter((b) => moduleOn(b.id, 'chat'));
-    return all.filter((b) => ids.indexOf(b.id) >= 0 && moduleOn(b.id, 'chat'));
+    if (ids === null || ids === ALL_BOOKS) return all.filter((b) => moduleOn(b.id, m));
+    return all.filter((b) => ids.indexOf(b.id) >= 0 && moduleOn(b.id, m));
   }
 
   function resolveBinding(characterId) {
@@ -252,7 +293,8 @@
 
   function setBinding(characterId, slot) {
     const cfg = loadBindings();
-    cfg.byCharacter[characterId] = Object.assign({}, cfg.byCharacter[characterId], slot);
+    /* touched = 用户手动动过这个角色的绑定，之后的一次性迁移不再碰它 */
+    cfg.byCharacter[characterId] = Object.assign({}, cfg.byCharacter[characterId], slot, { touched: true });
     saveBindings(cfg);
   }
 
@@ -534,13 +576,16 @@
       ? !!character.thinking
       : !!gs.showThink;
 
+    const wbBefore = before.map((x) => x.text).join('\n\n');
+    const wbAfter = after.map((x) => x.text).join('\n\n');
     const block = {
-      world_before: before.map((x) => x.text).join('\n\n'),
+      world_before: wbBefore ? WS_HEAD + '\n' + wbBefore : '',
       core: core.join('\n\n'),
       rules: RULES,
       status: statusOn ? STATUS : '',
       thinking: thinkOn ? THINKING : '',
-      world_after: after.map((x) => x.text).join('\n\n'),
+      /* 两块只带一次元指令：设定前那块的句首已经说过 */
+      world_after: wbAfter ? (wbBefore ? wbAfter : WS_HEAD + '\n' + wbAfter) : '',
       relations: rel ? '【世界】\n' + rel : '',
       time: (gs.timeAware === false) ? '' : timeText(tz, character)
     };
@@ -655,6 +700,7 @@
     bookIdsOf: bookIdsOf,
     booksForChat: booksForChat,
     ALL_BOOKS: ALL_BOOKS,
+    WS_HEAD: WS_HEAD,
     loadPreset: loadPreset,
     savePreset: savePreset,
     sampling: sampling,
@@ -671,4 +717,23 @@
     PIECES: PIECES,
     DEFAULT_WORLD_ID: DEFAULT_WORLD.id
   };
+
+  /* 一次性迁移：早期新建角色会被写成「一本都不绑」（worldBookIds: []），
+     设置里填的世界书在聊天里一条都进不去。只补那些从没在绑定面板动过的。 */
+  (function migrateEmptyBindings() {
+    try {
+      const cfg = loadBindings();
+      const by = cfg.byCharacter || {};
+      let changed = false;
+      Object.keys(by).forEach((id) => {
+        const one = by[id] || {};
+        if (one.touched) return;
+        if (Array.isArray(one.worldBookIds) && !one.worldBookIds.length) {
+          by[id] = Object.assign({}, one, { worldBookIds: [ALL_BOOKS] });
+          changed = true;
+        }
+      });
+      if (changed) saveBindings(cfg);
+    } catch (e) { /* 坏数据不影响启动 */ }
+  })();
 })();

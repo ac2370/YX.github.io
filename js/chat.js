@@ -141,11 +141,11 @@
     bits.push([
       '【聊天规则】',
       '1. 你正在用微信跟对方聊天，你在输入框里打字，发出去的只有消息气泡里的文字，除此以外什么都不发送。',
-      '2. 只能写要发出去的话。禁止心理描写、环境描写、动作描写、旁白；禁止括号；禁止星号；禁止任何 markdown 标记。',
-      '3. 一条消息独立成行，消息与消息之间空一行。本轮 1~3 条，每条不超过 20 个字。',
-      '4. 像真人打字：短句、口语，允许碎片化、允许只说半句，允许「嗯」「啊」「哦」「哈哈」「……」这类语气词。',
-      '5. 不要解释、不要总结、不要旁白式语气，不要写「角色名：」前缀，不要提你是 AI。',
-      '6. 不要复述对方刚说的话，不要每句都反问。不知道的就含糊带过，不要编造设定以外的身份和经历。'
+      '2. 只能写要发出去的话。不要写心理描写、环境描写、动作描写，不要写旁白，不要加括号、星号，不要用任何 markdown 标记。',
+      '3. 一条消息独立成行，消息与消息之间空一行。平时闲聊一轮 1~3 条，每条几个字到二十来字，像随手打字；遇上去解释一件事、安慰人、讲道理、吐槽一段经历，就把话说完，允许一条长到四五十个字，不要故意把句子砍碎。',
+      '4. 像真人打字：短句、口语，可以有「嗯」「啊」「哦」「哈哈」「……」这类语气词，也可以有「说实话」「你别嫌我啰嗦」这种口头衔接。',
+      '5. 顺着对方的话头往下接，可以接梗、轻轻调侃、说自己的情绪，不要每句都端着客服腔，也不要每句都用反问收尾。',
+      '6. 不知道的就含糊带过，不要编造设定以外的身份和经历，不要复述对方刚说过的话，不要提你是 AI、模型或任何产品名。'
     ].join('\n'));
     if (c && c.memo && c.memo.text) {
       bits.push('【长期记忆】\n以下是你们之前发生过的事，聊到相关的地方可以自然带出来，但不要整段复述：\n' + c.memo.text);
@@ -284,7 +284,9 @@
         role: m.from === 'me' ? 'user' : 'assistant',
         content: m.type === 'text'
           ? (m.text || '')
-          : '（发了一条' + (m.type === 'voice' ? '语音' : m.type === 'transfer' ? '转账' : '图片') + '）'
+          : '（发了一条' + (m.type === 'voice' ? '语音' : m.type === 'transfer' ? '转账' : '图片') + '）',
+        /* 真实发送时间：世界层给最近几条历史加「[昨天 21:03]」前缀用 */
+        ts: typeof m.ts === 'number' ? m.ts : 0
       }));
 
     const kept = [];
@@ -337,6 +339,22 @@
     writeMap(POST_KEY, all);
   }
 
+  /* 状态栏那一行：模型这轮报的四组数值 + 「在哪儿」，拼成气泡下面那颗小药丸。
+     活人感契约让 TA 吐的是 [好感度:62][占有欲:31][焦虑值:58][倦怠值:20] 在：卧室，
+     没有 [状态栏] 块，所以不能只等 panel —— 直接从数值拼。 */
+  const STATE_NAME = { '好感度': '好感', '占有欲': '占有', '焦虑值': '焦虑', '倦怠值': '倦怠' };
+  function stateChip(AL) {
+    if (!AL) return '';
+    const st = AL.state || {};
+    const bits = [];
+    Object.keys(STATE_NAME).forEach((k) => {
+      const v = st[k];
+      if (typeof v === 'number' && isFinite(v)) bits.push(STATE_NAME[k] + v);
+    });
+    if (AL.place) bits.push('在' + AL.place);
+    return bits.join(' · ');
+  }
+
   /* 一条消息压成一句话，摘要和旁白都用它 */
   function briefOf(m) {
     if (!m) return '';
@@ -351,14 +369,49 @@
     return '[' + (m.type || '消息') + ']';
   }
 
-  /* 记忆挂在联系人身上：{ text, upto, turns, ts }
-     upto = 已经总结到第几条消息，之后的原始记录才进上下文 */
+  /* 记忆挂在联系人身上：{ text, upto, uptoAt, turns, ts }
+     upto   = 已经总结到第几条消息（老字段，留着兼容）
+     uptoAt = 最后一条被总结的消息的 ts —— 真正的游标，删了消息也不会错位
+     turns  = 距上次整理又聊了几回合 */
   function memoOf(c) {
-    if (!c.memo || typeof c.memo !== 'object') c.memo = { text: '', upto: 0, turns: 0, ts: 0 };
+    if (!c.memo || typeof c.memo !== 'object') c.memo = { text: '', upto: 0, uptoAt: 0, turns: 0, ts: 0 };
     if (typeof c.memo.text !== 'string') c.memo.text = '';
     if (typeof c.memo.upto !== 'number') c.memo.upto = 0;
+    if (typeof c.memo.uptoAt !== 'number') c.memo.uptoAt = 0;
     if (typeof c.memo.turns !== 'number') c.memo.turns = 0;
     return c.memo;
+  }
+
+  /* 第一条「还没被总结」的消息在 messages 里的下标。
+     优先按 ts 找：这样即使中间删过消息，也不会把已总结的再喂一遍、或漏掉后面的。
+     老数据只有 upto（条数）就先换算成 ts；换算不出来才退回按条数。 */
+  function memoCursor(c, memo) {
+    const list = (c && c.messages) || [];
+    const m = memo || memoOf(c || {});
+    const at = typeof m.uptoAt === 'number' ? m.uptoAt : 0;
+    if (at > 0) {
+      const i = list.findIndex((x) => x && (x.ts || 0) > at);
+      return i < 0 ? list.length : i;
+    }
+    const n = Math.min(m.upto || 0, list.length);
+    if (n > 0) {
+      const pivot = list[n - 1];
+      if (pivot && pivot.ts) {
+        m.uptoAt = pivot.ts;
+        const i = list.findIndex((x) => x && (x.ts || 0) > pivot.ts);
+        return i < 0 ? list.length : i;
+      }
+    }
+    return n;
+  }
+
+  /* 记忆整理到哪了：有 ts 就说「今天 21:03」，老数据退回「第 N 条」 */
+  function memoMark(c, memo) {
+    const at = memo && memo.uptoAt;
+    if (at && window.Miya && Miya.World && Miya.World.stampText) {
+      try { return Miya.World.stampText(at, (c && c.timeZone) || ''); } catch (e) {}
+    }
+    return '第 ' + ((memo && memo.upto) || 0) + ' 条消息';
   }
 
   /* ============ 1. 数据 ============ */
@@ -3036,7 +3089,7 @@
           for (let i = t3.messages.length - 1; i >= 0; i--) {
             const m3 = t3.messages[i];
             if (m3 && m3.from === 'them') {
-              m3.st = (ALs && ALs.panel) || parsed.status || '';
+              m3.st = (ALs && ALs.panel) || parsed.status || stateChip(ALs);
               m3.inner = (ALs && ALs.inner) || parsed.inner || '';
               m3.think = parsed.think || '';
               break;
@@ -3071,7 +3124,7 @@
         const last = k === bubbles.length - 1;
         t2.messages.push({
           from: 'them', type: 'text', text: line,
-          st: last ? ((AL && AL.panel) || parsed.status || '') : '',
+          st: last ? ((AL && AL.panel) || parsed.status || stateChip(AL)) : '',
           inner: last ? ((AL && AL.inner) || parsed.inner || '') : '',
           think: last ? (parsed.think || '') : '',
           t: nowText(), ts: at + k
@@ -3437,7 +3490,7 @@
         : '  <div class="ci-group"><div class="ci-row"><span class="ci-label">还没有整理过</span>' +
           '<span class="ci-value">' + (memo.turns || 0) + ' / ' + limit + ' 回合</span></div></div>',
       '  <p class="ci-hint">' + (memo.text
-        ? '记到第 ' + (memo.upto || 0) + ' 条消息' + (when ? '，上次整理于 ' + esc(when) : '') +
+        ? '记到 ' + (memoMark(c, memo)) + ' 那一条' + (when ? '，上次整理于 ' + esc(when) : '') +
           '。之后只把这段话加上最近的原始对话一起发出去，聊得再久也不会丢掉前面的设定。'
         : '前面的对话会被压成一段话，代替原记录进上下文，防止聊久了跑偏。') + '</p>',
 
@@ -3497,7 +3550,10 @@
       const t = findContact(arr, c.id);
       if (!t) return;
       fn(t);
-      t.updatedAt = Date.now();
+      /* 联系人列表排序只认 ts，档案页的「UPDATE」只认 updatedAt：两个一起写，
+         免得改完备注列表顺序不动、档案时间也不动 */
+      t.ts = Date.now();
+      t.updatedAt = t.ts;
       save(arr);
     }
 
@@ -3685,7 +3741,7 @@
         }
 
         if (act === 'memo-clear') {
-          patch((t) => { t.memo = { text: '', upto: 0, turns: 0, ts: 0 }; });
+          patch((t) => { t.memo = { text: '', upto: 0, uptoAt: 0, turns: 0, ts: 0 }; });
           Miya.toast('记忆清空了，原始记录还在');
           paintInfo(host);
           return;
@@ -3716,7 +3772,7 @@
 
         if (act === 'clear') {
           if (!window.confirm('清空和 TA 的全部聊天记录？世界书和设定不受影响。')) return;
-          patch((t) => { t.messages = []; t.memo = { text: '', upto: 0, turns: 0, ts: 0 }; });
+          patch((t) => { t.messages = []; t.memo = { text: '', upto: 0, uptoAt: 0, turns: 0, ts: 0 }; });
           Miya.toast('记录清空了');
           paintInfo(host);
           return;
@@ -3909,7 +3965,7 @@
   /* ---------- 长期记忆：把一大段对话压成一段自述，防止聊久了 OOC ---------- */
   function memoHistory(c, budget) {
     const memo = memoOf(c);
-    const from = Math.min(memo.upto || 0, (c.messages || []).length);
+    const from = memoCursor(c, memo);
     return trimHistory((c.messages || []).slice(from), budget);
   }
 
@@ -3961,7 +4017,7 @@
     if (!c) return { error: 'no_contact' };
 
     const memo = memoOf(c);
-    const from = Math.min(memo.upto || 0, (c.messages || []).length);
+    const from = memoCursor(c, memo);
     const batch = (c.messages || []).slice(from).filter((m) => m.type !== 'system');
     if (batch.length < 4 && !o.force) return { error: 'short' };
     if (!batch.length) return { error: 'short' };
@@ -3997,7 +4053,9 @@
     if (!c2) return { error: 'no_contact' };
     const m2 = memoOf(c2);
     m2.text = text;
-    m2.upto = (c2.messages || []).length;
+    const done = c2.messages || [];
+    m2.upto = done.length;
+    m2.uptoAt = done.length ? (done[done.length - 1].ts || 0) : 0;
     m2.turns = 0;
     m2.ts = Date.now();
     save(arr2);
@@ -4034,7 +4092,7 @@
       const last = k === bubbles.length - 1;
       t.messages.push({
         from: 'them', type: 'text', text: line,
-        st: last ? (parsed.status || '') : '',
+        st: last ? (parsed.status || stateChip(ALl)) : '',
         inner: last ? (parsed.inner || '') : '',
         think: last ? (parsed.think || '') : '',
         t: nowText(), ts: at + k, active: last
@@ -4075,7 +4133,7 @@
     const baseAt = ((readMap(NUDGE_KEY)[id] || {}).base) || 0;
     const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
     const memo = memoOf(c);
-    const upto = Math.min(memo.upto || 0, (c.messages || []).length);
+    const upto = memoCursor(c, memo);
     const history = trimHistory((c.messages || []).slice(upto), budget);
     const hasWorld = !!(window.Miya && Miya.World);
     const messages = hasWorld
@@ -4113,7 +4171,12 @@
   /* TA 自己发一条动态 */
   async function firePost(id) {
     const c = findContact(load(), id);
-    if (!c) return;
+    if (!c) {
+      /* 角色已经删了，这条记录留着会每 12 秒占掉唯一的那次机会，清掉 */
+      const all = readMap(POST_KEY);
+      if (all[id]) { delete all[id]; writeMap(POST_KEY, all); }
+      return;
+    }
     const memo = memoOf(c);
     const recent = (c.messages || []).slice(-6)
       .map((m) => (m.from === 'me' ? ME.name : (c.note || c.name)) + '：' + briefOf(m))
@@ -4134,17 +4197,27 @@
       '现在是 ' + nowText() + '，写一条这个时间点会发的动态。'
     ].filter(Boolean).join('\n');
 
-    const r = await askAI([
-      { role: 'system', content: sys },
-      { role: 'user', content: user }
-    ], { maxTokens: 200 });
+    /* 先占位再请求：这次就算「试过了」。万一接口超时或抛错，
+       也不会每 12 秒都咬住同一个角色、把后面的角色全堵死。
+       真正发成功之后再把当天的条数记上。 */
+    const at = Date.now();
+    postSet(id, Object.assign({}, readMap(POST_KEY)[id] || {}, { last: at }));
+
+    let r = { error: 'offline' };
+    try {
+      r = await askAI([
+        { role: 'system', content: sys },
+        { role: 'user', content: user }
+      ], { maxTokens: 200 });
+    } catch (e) { r = { error: 'offline' }; }
+
+    if (!r || !r.reply) return;      /* 没写成就只留上面那个「试过了」，不占当天的条数 */
 
     const now = Date.now();
     const d = new Date();
     const dayKey = d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate();
     const prev = readMap(POST_KEY)[id] || {};
     postSet(id, { last: now, day: dayKey, n: (prev.day === dayKey ? (prev.n || 0) : 0) + 1 });
-    if (!r.reply) return;
 
     const text = String(r.reply)
       .replace(/^[\s"'“”「」]+/, '').replace(/[\s"'“”「」]+$/, '')

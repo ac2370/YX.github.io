@@ -7999,3 +7999,277 @@ border-radius:24px 24px 0 0;background:#fff;color:#1c1c1e;
 /* 桌面图标用 dataURL 图片时的填充 */
 .app .icon .icon-img,
 .dock-item .icon .icon-img{display:block;width:100%;height:100%;object-fit:cover;border-radius:inherit;}
+
+/* ==========================================================
+   聊天页 · iMessage 玻璃皮肤
+   版式参考「iOS 27 · iMessage 水滴折射玻璃」：悬浮胶囊顶栏、
+   头像浮在名字上方、22px 圆角气泡、上下毛玻璃渐隐、玻璃输入框。
+   只作用于 .oq-thread，列表 / 信息 / 剧场等页面不受影响。
+   有聊天背景图时（.is-wall）自动切成暗色玻璃材质。
+   ========================================================== */
+.oq-thread{
+  position:relative;
+  overflow:hidden;
+  background:#f3f4f8;
+  --sk-ink:#111;
+  --sk-soft:#8e8e93;
+  --sk-cap:rgba(255,255,255,.52);
+  --sk-line:rgba(255,255,255,.92);
+  --sk-shadow:inset 0 1px 1.5px rgba(255,255,255,1),inset 0 -.5px 1px rgba(255,255,255,.5),0 3px 10px rgba(0,0,0,.05);
+  --sk-in:#e5e6eb;
+  --sk-in-ink:#111;
+  --sk-in-shadow:none;
+  --sk-in-ts:none;
+  --sk-out:#3b93f7;
+  --sk-out-ink:#fff;
+  --sk-ph:#99999e;
+  --sk-chip:rgba(120,120,128,.15);
+  --sk-chip-ink:#6e6e75;
+  --sk-panel:rgba(255,255,255,.74);
+  --sk-cell:rgba(120,120,128,.10);
+  --sk-ic:rgba(120,120,128,.12);
+  --sk-edge:rgba(0,0,0,.10);
+}
+.oq-thread.is-wall{
+  --sk-ink:#fff;
+  --sk-soft:rgba(255,255,255,.82);
+  --sk-cap:rgba(45,52,56,.34);
+  --sk-line:transparent;
+  --sk-shadow:inset 0 0 0 .5px rgba(255,255,255,.55),0 2px 8px rgba(0,0,0,.08);
+  --sk-in:rgba(33,46,52,.74);
+  --sk-in-ink:#fff;
+  --sk-in-shadow:inset 0 0 0 .5px rgba(255,255,255,.48);
+  --sk-in-ts:0 0 1px rgba(255,255,255,.6),0 .5px 1.5px rgba(0,0,0,.35);
+  --sk-ph:rgba(255,255,255,.65);
+  --sk-chip:rgba(18,22,26,.42);
+  --sk-chip-ink:rgba(255,255,255,.86);
+  --sk-panel:rgba(26,32,36,.62);
+  --sk-cell:rgba(255,255,255,.12);
+  --sk-ic:rgba(255,255,255,.14);
+  --sk-edge:rgba(255,255,255,.18);
+  background-size:cover;
+  background-position:center;
+  background-repeat:no-repeat;
+}
+/* 壁纸模式下压一层暗角，让玻璃更透 */
+.oq-thread.is-wall::after{
+  content:'';position:absolute;inset:0;z-index:1;pointer-events:none;
+  background:linear-gradient(180deg,rgba(20,16,12,.18) 0%,rgba(20,16,12,0) 26%,rgba(20,16,12,0) 64%,rgba(20,16,12,.24) 100%);
+}
+
+/* ---- 上下毛玻璃渐隐：父层做 mask，子层做 backdrop-filter ---- */
+.oq-sct{position:absolute;left:0;right:0;z-index:3;pointer-events:none}
+.oq-sct-t{top:0;height:186px;
+  -webkit-mask-image:linear-gradient(180deg,#000 0%,#000 54%,transparent 100%);
+  mask-image:linear-gradient(180deg,#000 0%,#000 54%,transparent 100%);}
+.oq-sct-b{bottom:0;height:140px;
+  -webkit-mask-image:linear-gradient(180deg,transparent 0%,#000 46%,#000 100%);
+  mask-image:linear-gradient(180deg,transparent 0%,#000 46%,#000 100%);}
+.oq-sct-blur{position:absolute;inset:0;
+  -webkit-backdrop-filter:blur(18px) saturate(125%);backdrop-filter:blur(18px) saturate(125%);}
+.oq-sct-tint{position:absolute;inset:0;transition:background .25s ease;}
+.oq-sct-t .oq-sct-tint{background:linear-gradient(180deg,rgba(243,244,248,.92) 0%,rgba(243,244,248,.72) 55%,rgba(243,244,248,0) 100%);}
+.oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(243,244,248,0) 0%,rgba(243,244,248,.5) 50%,rgba(243,244,248,.9) 100%);}
+.oq-thread.is-wall .oq-sct-t .oq-sct-tint{background:linear-gradient(180deg,rgba(12,9,7,.6) 0%,rgba(12,9,7,.45) 55%,rgba(12,9,7,0) 100%);}
+.oq-thread.is-wall .oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(12,9,7,0) 0%,rgba(12,9,7,.42) 45%,rgba(12,9,7,.88) 100%);}
+
+/* ---- 顶栏：左返回胶囊 · 中间头像+名字胶囊 · 右通话 ---- */
+.oq-thd{position:absolute;top:0;left:0;right:0;height:116px;z-index:6;pointer-events:none;}
+.oq-thd-back{
+  position:absolute;top:14px;left:12px;
+  width:38px;height:38px;padding:0;border-radius:50%;
+  display:grid;place-items:center;
+  background:var(--sk-cap);border:1px solid var(--sk-line);box-shadow:var(--sk-shadow);
+  -webkit-backdrop-filter:blur(8px) saturate(180%);backdrop-filter:blur(8px) saturate(180%);
+  color:var(--sk-ink);cursor:pointer;pointer-events:auto;
+}
+.oq-thd-back svg{width:18px;height:18px;}
+.oq-thd-back:active{transform:scale(.94);}
+.oq-thd-mid{
+  position:absolute;top:0;left:50%;transform:translateX(-50%);
+  display:flex;flex-direction:column;align-items:center;
+  max-width:190px;pointer-events:auto;cursor:pointer;
+}
+.oq-thd-ava{
+  width:56px;height:56px;margin-top:8px;font-size:15px;
+  box-shadow:0 2px 8px rgba(0,0,0,.1),0 0 0 .5px rgba(255,255,255,.6);
+}
+.oq-thd-name{
+  margin-top:6px;height:26px;max-width:190px;
+  display:inline-flex;align-items:center;gap:5px;
+  padding:0 22px 0 12px;border-radius:13px;
+  background-color:var(--sk-cap);border:1px solid var(--sk-line);box-shadow:var(--sk-shadow);
+  -webkit-backdrop-filter:blur(8px) saturate(180%);backdrop-filter:blur(8px) saturate(180%);
+  color:var(--sk-ink);font-size:13.5px;font-weight:600;letter-spacing:.2px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 12' fill='none'><path d='M2 2.2 L5.8 6 L2 9.8' stroke='%238e8e93' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+  background-repeat:no-repeat;background-position:right 8px center;background-size:6px 9px;
+}
+.oq-thread.is-wall .oq-thd-name{
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 12' fill='none'><path d='M2 2.2 L5.8 6 L2 9.8' stroke='rgba(255,255,255,0.75)' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+}
+.oq-thd-dot{
+  flex:none;width:6px;height:6px;border-radius:50%;
+  background:#4cd07e;box-shadow:0 0 0 2px rgba(76,208,126,.2);
+}
+.oq-thd-dot.is-off{background:#b3b3b9;box-shadow:none;}
+.oq-thd-end{position:absolute;top:14px;right:12px;display:flex;align-items:center;gap:6px;pointer-events:auto;}
+.oq-thd-btn{
+  width:38px;height:38px;padding:0;border-radius:50%;
+  display:grid;place-items:center;
+  background:var(--sk-cap);border:1px solid var(--sk-line);box-shadow:var(--sk-shadow);
+  -webkit-backdrop-filter:blur(8px) saturate(180%);backdrop-filter:blur(8px) saturate(180%);
+  color:var(--sk-ink);cursor:pointer;
+}
+.oq-thd-btn svg{width:18px;height:18px;}
+.oq-thd-btn:active{transform:scale(.94);}
+
+/* ---- 消息区 ---- */
+.oq-thread .oq-log{
+  position:relative;z-index:2;
+  flex:1;min-height:0;
+  display:flex;flex-direction:column;gap:3px;
+  padding:120px 12px 10px;
+  overflow-y:auto;overflow-x:hidden;
+  background:transparent;
+  scrollbar-width:none;
+}
+.oq-thread .oq-log::-webkit-scrollbar{display:none;}
+.oq-thread .oq-row{max-width:82%;gap:0;margin-bottom:2px;}
+.oq-thread .oq-row .oq-face{display:none;}
+.oq-thread .oq-bubble{
+  padding:8px 13px;border-radius:21px;
+  font-size:14px;line-height:1.44;letter-spacing:0;
+  box-shadow:none;
+}
+.oq-thread .oq-row.them .oq-bubble{
+  background:var(--sk-in);color:var(--sk-in-ink);
+  box-shadow:var(--sk-in-shadow);text-shadow:var(--sk-in-ts);
+}
+.oq-thread .oq-row.me .oq-bubble{background:var(--sk-out);color:var(--sk-out-ink);}
+.oq-thread .oq-day,
+.oq-thread .oq-sys{
+  align-self:center;max-width:88%;
+  padding:2px 10px;border-radius:9px;
+  background:var(--sk-chip);color:var(--sk-chip-ink);
+  font-size:10px;letter-spacing:.2px;
+  -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);
+}
+.oq-thread .oq-day{margin:5px 0;}
+.oq-thread .oq-day:first-child{margin-top:auto;}
+.oq-thread .oq-time{display:none;}
+.oq-thread .oq-st{
+  background:var(--sk-chip);color:var(--sk-chip-ink);
+  box-shadow:none;font-size:10.5px;padding:4px 9px;
+  -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);
+}
+.oq-thread .oq-st i{color:var(--sk-soft);}
+.oq-thread .oq-inner{
+  background:var(--sk-chip);color:var(--sk-chip-ink);
+  box-shadow:none;font-size:11px;
+  -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);
+}
+.oq-thread .oq-think-btn{background:var(--sk-chip);color:var(--sk-chip-ink);}
+.oq-thread .oq-think{background:var(--sk-panel);color:var(--sk-chip-ink);box-shadow:none;}
+.oq-thread .oq-row.is-hit .oq-bubble{box-shadow:0 0 0 2px rgba(59,147,247,.8)!important;}
+
+/* 语音条 */
+.oq-thread .oq-row.them .oq-wave i{background:var(--sk-in-ink);}
+.oq-thread .oq-row.me .oq-wave i{background:#fff;}
+.oq-thread .oq-row.them .oq-dur{color:var(--sk-in-ink);opacity:.7;}
+.oq-thread .oq-row.me .oq-dur{color:rgba(255,255,255,.88);}
+
+/* 卡片类气泡：图片 / 文件 / 位置 / 转账 / 红包 */
+.oq-thread .oq-row .oq-bubble.is-transfer,
+.oq-thread .oq-row .oq-bubble.is-file,
+.oq-thread .oq-row .oq-bubble.is-loc{
+  background:#fff;color:#1c2636;border-radius:18px;
+  box-shadow:0 4px 14px rgba(30,60,110,.1);
+}
+.oq-thread .oq-row .oq-bubble.is-transfer{border:0;}
+.oq-thread .oq-row .oq-bubble.is-red{border-radius:18px;}
+.oq-thread .oq-row .oq-bubble.is-transfer .oq-tr-title,
+.oq-thread .oq-row .oq-bubble.is-transfer .oq-tr-amt{color:#1c2636;}
+.oq-thread .oq-row .oq-bubble.is-transfer .oq-tr-title{color:#7c8694;}
+.oq-thread .oq-row .oq-bubble.is-loc .oq-loc-body b{color:#111;}
+.oq-thread .oq-row .oq-bubble.is-loc .oq-loc-body span{color:#8e8e93;}
+.oq-thread .oq-row .oq-bubble.is-file .oq-file-body b{color:#111;}
+.oq-thread .oq-bubble.is-img img,
+.oq-thread .oq-bubble.is-stk img{border-radius:16px;}
+.oq-thread .oq-row.me .oq-quote{background:rgba(255,255,255,.22);border-left-color:rgba(255,255,255,.65);}
+.oq-thread .oq-row.me .oq-quote b,
+.oq-thread .oq-row.me .oq-quote span{color:rgba(255,255,255,.92);}
+
+/* ---- 底栏：玻璃输入框 + 加号 ---- */
+.oq-thread .oq-compose{
+  position:relative;z-index:6;flex:none;
+  display:flex;flex-direction:column;gap:8px;
+  padding:6px 12px calc(8px + env(safe-area-inset-bottom));
+  background:transparent;
+}
+.oq-rowin{display:flex;align-items:center;gap:8px;}
+.oq-thread .oq-plusbtn{
+  flex:none;width:38px;height:38px;padding:0;border-radius:50%;
+  display:grid;place-items:center;
+  background:var(--sk-cap);border:1px solid var(--sk-line);box-shadow:var(--sk-shadow);
+  -webkit-backdrop-filter:blur(8px) saturate(180%);backdrop-filter:blur(8px) saturate(180%);
+  color:var(--sk-ink);cursor:pointer;
+}
+.oq-thread .oq-plusbtn svg{width:20px;height:20px;}
+.oq-thread .oq-plusbtn:active{transform:scale(.94);}
+.oq-thread .oq-field{
+  flex:1;min-width:0;height:38px;gap:4px;
+  padding:0 5px 0 14px;border-radius:19px;
+  background:var(--sk-cap);border:1px solid var(--sk-line);box-shadow:var(--sk-shadow);
+  -webkit-backdrop-filter:blur(8px) saturate(180%);backdrop-filter:blur(8px) saturate(180%);
+}
+.oq-thread .oq-field input{font-size:14.5px;color:var(--sk-ink);}
+.oq-thread .oq-field input::placeholder{color:var(--sk-ph);font-size:14px;}
+.oq-thread .oq-send{
+  width:28px;height:28px;border-radius:50%;
+  background:#3b93f7;color:#fff;
+  box-shadow:0 2px 6px rgba(43,134,246,.28);
+}
+.oq-thread .oq-reply{
+  width:28px;height:28px;border:0;border-radius:50%;
+  background:transparent;color:var(--sk-soft);
+}
+.oq-thread .oq-reply:active{background:var(--sk-cell);transform:none;}
+.oq-thread .oq-tools{
+  justify-content:space-around;gap:0;padding:0 4px;
+}
+.oq-thread .oq-tool{
+  width:44px;height:30px;border-radius:10px;
+  color:var(--sk-ink);opacity:.62;
+}
+.oq-thread .oq-tool:active{opacity:1;background:var(--sk-cell);}
+
+/* 面板（语音 / 表情 / 更多）跟着材质走 */
+.oq-thread .oq-panel{
+  margin-top:0;border-radius:16px;
+  background:var(--sk-panel);
+  -webkit-backdrop-filter:blur(14px) saturate(160%);backdrop-filter:blur(14px) saturate(160%);
+}
+.oq-thread .oq-hold{
+  border:1px solid var(--sk-edge);background:var(--sk-cell);color:var(--sk-ink);
+}
+.oq-thread .oq-vtype input{
+  border:1px solid var(--sk-edge);background:var(--sk-cell);color:var(--sk-ink);
+}
+.oq-thread .oq-vtype input::placeholder{color:var(--sk-ph);}
+.oq-thread .oq-stk-add{border-color:var(--sk-edge);color:var(--sk-soft);}
+.oq-thread .oq-stk-empty{color:var(--sk-soft);}
+.oq-thread .oq-grid-item{background:var(--sk-cell);color:var(--sk-ink);border-radius:12px;}
+.oq-thread .oq-grid-item:active{background:var(--sk-ic);}
+.oq-thread .oq-grid-ic{background:var(--sk-ic);box-shadow:none;}
+.oq-thread .oq-grid-item b{color:var(--sk-ink);opacity:.86;}
+.oq-thread .oq-panel.is-emoji button:active{background:var(--sk-cell);}
+
+/* 录音条浮在输入框上方 */
+.oq-thread .oq-bar{
+  position:relative;z-index:7;flex:none;
+  margin:0 12px 2px;border-radius:14px;
+  background:rgba(30,30,36,.88);
+  box-shadow:0 10px 24px -14px rgba(0,0,0,.6);
+  -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
+}

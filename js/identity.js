@@ -27,7 +27,7 @@
     if (raw && typeof raw === 'object') {
       FIELDS.forEach((k) => {
         if (raw[k] != null) o[k] = String(raw[k]);
-      });
+});
     }
     return o;
   }
@@ -68,6 +68,14 @@
 
   function avatar() {
     return String(load().avatar || '');
+}
+
+  /* 别人提起我时该用哪个第三人称：只有明确选了男/女才给，其余一律 TA */
+  function pronoun() {
+    const g = String(load().gender || '').trim();
+    if (g === '女') return '她';
+    if (g === '男') return '他';
+    return 'TA';
   }
 
   /* 除头像和性别之外，有没有填过东西 */
@@ -87,15 +95,28 @@
     const bio = String(o.bio || '').trim();
     const custom = String(o.custom || '').trim();
 
+    /* 这张卡说的是「用户」，不是对面那个人。提示词里一律点名，
+       免得和角色的【人设】混成一份——之前写成「我」，模型会把角色也按这个性别写 */
+    const who = (nm && nm !== '(^_^)') ? '「' + nm + '」' : '对方';
+
     /* 「(^_^)」是默认占位名，不值得为它单独占一行提示词 */
     if (nm && nm !== '(^_^)') out.push('名字：' + nm);
-    if (g && g !== '保密') out.push('性别：' + g);
+    if (g && g !== '保密') {
+      out.push('性别：' + g);
+      /* 只写「性别：女」，模型照样会用「他」；这里把指代一句讲死，并且点明是谁 */
+      if (g === '女' || g === '男') {
+        out.push('提到' + who + '的时候，第三人称一律用「' + (g === '女' ? '她' : '他') + '」，别用另一个。');
+      } else if (g === '其他') {
+        out.push('提到' + who + '的时候用「TA」，别猜成他或她。');
+      }
+    }
     if (age) out.push('年龄：' + age);
     if (job) out.push('职业：' + job);
     if (bio) out.push('简介：' + bio);
     if (custom) out.push(custom);
 
-    return out.length ? '【关于我】\n' + out.join('\n') : '';
+    /* 标题也点名：这是「用户」的卡，和角色的【人设】是两个人 */
+    return out.length ? '【关于' + who + '】\n' + out.join('\n') : '';
   }
 
   Miya.Identity = {
@@ -106,6 +127,7 @@
     ensure: ensure,
     name: name,
     avatar: avatar,
+    pronoun: pronoun,
     filled: filled,
     prompt: prompt
   };

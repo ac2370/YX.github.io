@@ -18,6 +18,17 @@
 
   <!-- 样式：全部合并进一份 style.css（变量 → 桌面 → 第二页 → 应用外壳） -->
   <link rel="stylesheet" href="css/style.css">
+
+  <!-- 暗夜模式：样式生效前先把 class 定好，避免开屏白一下 -->
+  <script>
+    try {
+      var s0 = JSON.parse(localStorage.getItem('miya.settings') || '{}');
+      var m0 = s0.theme || 'light';
+      if (m0 === 'dark' || (m0 === 'auto' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.classList.add('is-night');
+      }
+    } catch (e) {}
+  </script>
 </head>
 <body>
 
@@ -211,6 +222,7 @@
 <!-- main.js：ICONS + APP_CONFIG + 内核(桌面/路由) + 分页 + 内置小应用 -->
 <script src="js/main.js"></script>
 <!-- 以下模块在 main.js 之后注册，kernel 会在 DOMContentLoaded 时统一渲染桌面 -->
+<script src="js/theme.js"></script>       <!-- 主题：暗夜模式 + 自定义字体 -->
 <script src="js/identity.js"></script>   <!-- 我的人设卡：名字 / 性别 / 简介，替换各模块里写死的 (^_^) -->
 <script src="js/chat.js"></script>       <!-- 聊天 + 论坛，AI 请求走 /.netlify/functions/chat -->
 <script src="js/world.js"></script>      <!-- 世界层：世界书 / 卷宗 / 绑定，把设定拼进 messages -->

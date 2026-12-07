@@ -240,6 +240,8 @@
     if (!W || typeof W.modulePrompt !== 'function') return '';
     const who = o.otherName || (o.otherKey ? labelOf(o.otherKey) : '') || '';
     const txt = W.modulePrompt('image', {
+      /* 把角色 id 传进去：生图也按这个角色绑定的那几本世界书来 */
+      id: o.otherKey || '',
       name: who,
       persona: o.otherKey ? (noteOf(o.otherKey) || '') : (noteOf('me') || '')
     }, [String(o.scene || ''), who].join(' '), 300);

@@ -8273,3 +8273,63 @@ border-radius:24px 24px 0 0;background:#fff;color:#1c1c1e;
   box-shadow:0 10px 24px -14px rgba(0,0,0,.6);
   -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);
 }
+
+/* ==========================================================
+   会话列表页 · 同一套玻璃材质
+   只作用于 .oq-home-page，其他子页面（新的朋友 / 信息 / 档案）不受影响
+   ========================================================== */
+.oq-home-page{
+  background:#f3f4f8;
+  --hk-cap:rgba(255,255,255,.55);
+  --hk-line:rgba(255,255,255,.92);
+  --hk-shadow:inset 0 1px 1.5px rgba(255,255,255,1),inset 0 -.5px 1px rgba(255,255,255,.5),0 3px 10px rgba(0,0,0,.05);
+}
+.oq-home-page .oq-head{
+  background:transparent;
+  gap:10px;
+  padding:calc(14px + env(safe-area-inset-top)) 12px 6px;
+}
+.oq-home-page .oq-head .oq-face{
+  width:38px;height:38px;font-size:12px;
+  border:1px solid rgba(255,255,255,.9);
+  box-shadow:0 2px 8px rgba(0,0,0,.1),0 0 0 .5px rgba(255,255,255,.7);
+}
+.oq-home-page .oq-me-name{color:#111;font-size:14px;font-weight:600;letter-spacing:0;}
+.oq-home-page .oq-me-state{color:#8e8e93;font-size:9.5px;letter-spacing:.4px;}
+.oq-home-page .oq-dot.is-off{background:#c7c7cc;box-shadow:none;}
+.oq-home-page .oq-plus{
+  width:38px;height:38px;
+  border-radius:50%;
+  background:var(--hk-cap);border:1px solid var(--hk-line);box-shadow:var(--hk-shadow);
+  -webkit-backdrop-filter:blur(8px) saturate(180%);backdrop-filter:blur(8px) saturate(180%);
+  color:#111;
+}
+.oq-home-page .oq-plus svg{width:20px;height:20px;}
+.oq-home-page .oq-plus:active{opacity:.6;}
+
+.oq-home-page .oq-search{
+  height:36px;margin:4px 12px 10px;
+  border-radius:18px;
+  background:var(--hk-cap);border:1px solid var(--hk-line);box-shadow:var(--hk-shadow);
+  -webkit-backdrop-filter:blur(8px) saturate(180%);backdrop-filter:blur(8px) saturate(180%);
+  color:#8e8e93;
+}
+.oq-home-page .oq-search svg{width:13px;height:13px;}
+.oq-home-page .oq-search input{font-size:13px;color:#111;}
+.oq-home-page .oq-search input::placeholder{color:#99999e;}
+
+.oq-home-page .oq-body{background:transparent;padding:2px 12px 10px;}
+.oq-home-page .oq-item{
+  background:#fff;
+  border:0;border-radius:16px;
+  margin-bottom:8px;
+  padding:11px 12px;
+  box-shadow:0 6px 18px -14px rgba(30,40,60,.75);
+}
+.oq-home-page .oq-item:active{background:#fbfbfd;}
+.oq-home-page .oq-item .oq-face{width:44px;height:44px;font-size:13px;}
+.oq-home-page .oq-item-name{color:#111;font-size:14.5px;font-weight:500;}
+.oq-home-page .oq-item-time{color:#a6a6ae;font-size:10px;}
+.oq-home-page .oq-item-sub{color:#8e8e93;font-size:12px;}
+.oq-home-page .oq-unread{background:#3b93f7;color:#fff;font-weight:600;}
+.oq-home-page .oq-empty{color:#8e8e93;}

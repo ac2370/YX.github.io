@@ -26,14 +26,14 @@
   }
   var IC = {
     back: svg('<path d="M15 5 8 12l7 7"/>', 2),
-    more: svg('<circle cx="5.6" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="18.4" cy="12" r="1.35" fill="currentColor" stroke="none"/>'),
+more: svg('<circle cx="5.6" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="18.4" cy="12" r="1.35" fill="currentColor" stroke="none"/>'),
     plus: svg('<path d="M12 5.2v13.6M5.2 12h13.6"/>', 1.9),
     search: svg('<circle cx="10.9" cy="10.9" r="6.1"/><path d="M15.4 15.4 20.2 20.2"/>'),
     pin: svg('<path d="M9.4 3.8h5.2l.5 6.1 3 2.4v1.9H5.9v-1.9l3-2.4z"/><path d="M12 14.2v6"/>'),
     pinFill: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9.4 3.8h5.2l.5 6.1 3 2.4v1.9H5.9v-1.9l3-2.4z"/><path d="M12 14.2v6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>',
     archive: svg('<rect x="3.6" y="4.6" width="16.8" height="4.2" rx="1.5"/><path d="M5.2 8.8v8.6a1.8 1.8 0 0 0 1.8 1.8h10a1.8 1.8 0 0 0 1.8-1.8V8.8"/><path d="M9.6 12.4h4.8"/>'),
     trash: svg('<path d="M4.6 6.8h14.8"/><path d="M9.4 6.8V4.9a1.2 1.2 0 0 1 1.2-1.2h2.8a1.2 1.2 0 0 1 1.2 1.2v1.9"/><path d="M6.6 6.8 7.5 19a1.6 1.6 0 0 0 1.6 1.5h5.8a1.6 1.6 0 0 0 1.6-1.5l.9-12.2"/>'),
-    restore: svg('<path d="M4.6 9.4A8 8 0 1 1 12 20a7.9 7.9 0 0 1-6-2.7"/><path d="M4.2 4.4v5h5"/>'),
+restore: svg('<path d="M4.6 9.4A8 8 0 1 1 12 20a7.9 7.9 0 0 1-6-2.7"/><path d="M4.2 4.4v5h5"/>'),
     share: svg('<circle cx="17.4" cy="6.2" r="2.6"/><circle cx="6.6" cy="12" r="2.6"/><circle cx="17.4" cy="17.8" r="2.6"/><path d="M9 10.7 15 7.6M9 13.3l6 3.1"/>'),
     tag: svg('<path d="M11.4 3.9H19a1.2 1.2 0 0 1 1.2 1.2v7.6a1.7 1.7 0 0 1-.5 1.2l-6.4 6.4a1.7 1.7 0 0 1-2.4 0l-5.5-5.5a1.7 1.7 0 0 1 0-2.4l6.4-6.4a1.7 1.7 0 0 1 1.2-.5z"/><circle cx="15.6" cy="8.4" r="1.25"/>'),
     check: svg('<path d="M4.8 12.6 9.6 17.3 19.2 6.9"/>', 2.2),
@@ -42,7 +42,7 @@
     sparkle: svg('<path d="M12 3.6l1.9 5.3 5.3 1.9-5.3 1.9L12 18l-1.9-5.3-5.3-1.9 5.3-1.9z"/>'),
     pen: svg('<path d="M4.8 19.2h3.4l9.3-9.3-3.4-3.4-9.3 9.3z"/><path d="M13.9 6.9l3.4 3.4"/>'),
     chat: svg('<path d="M4.4 12c0-3.6 3.4-6.4 7.6-6.4S19.6 8.4 19.6 12s-3.4 6.4-7.6 6.4c-.9 0-1.7-.12-2.5-.34L5.4 19.4l.9-2.9A6.1 6.1 0 0 1 4.4 12z"/>')
-  };
+};
 
   /* ======================= 时间 ======================= */
   function pad(n) { return String(n).padStart(2, '0'); }
@@ -69,7 +69,7 @@
 
   function openDB() {
     if (dbP) return dbP;
-    dbP = new Promise(function (res, rej) {
+dbP = new Promise(function (res, rej) {
       if (!window.indexedDB) { rej(new Error('浏览器不支持本地备忘录')); return; }
       var req = indexedDB.open(DB_NAME, 1);
       req.onupgradeneeded = function (e) {
@@ -97,7 +97,7 @@
   function putRec(rec) {
     return openDB().then(function (d) {
       return new Promise(function (res, rej) {
-        var t = d.transaction(STORE, 'readwrite');
+var t = d.transaction(STORE, 'readwrite');
         var req = t.objectStore(STORE).put(rec);
         req.onsuccess = function () { res(rec); };
         req.onerror = function () { rej(req.error); };
@@ -130,7 +130,7 @@
   }
 
   /* ======================= 联系人 ======================= */
-  function contacts() {
+function contacts() {
     return (Miya.store.get(CONTACT_KEY, []) || []).map(function (c) {
       return {
         id: c.id,
@@ -173,7 +173,7 @@
   }
   function alive() {
     return S.notes.filter(function (n) { return !n.deletedAt; });
-  }
+}
   function todoStat(n) {
     var t = n.todos || [];
     return { all: t.length, done: t.filter(function (x) { return x.done; }).length };
@@ -203,7 +203,7 @@
     } else {
       list.innerHTML = hs.map(function (n, i) {
         var txt = String(n.title || n.body || '').trim();
-        return '<li><span class="idx">' + (i + 1) + '</span><span class="txt">' + esc(txt) + '</span></li>';
+return '<li><span class="idx">' + (i + 1) + '</span><span class="txt">' + esc(txt) + '</span></li>';
       }).join('');
     }
 
@@ -232,8 +232,7 @@
     var owner = ownerOf(n);
     var preview = String(n.body || '').replace(/\s+/g, ' ').trim();
     if (!preview && st.all) preview = '待办 ' + st.done + '/' + st.all;
-
-    var bits = [];
+var bits = [];
     if (n.due) bits.push(n.due);
     if (st.all) bits.push('待办 ' + st.done + '/' + st.all);
     if (n.sharedWith && n.sharedWith.length) bits.push('已分享');
@@ -256,7 +255,7 @@
       '        <span>' + esc(dayLabel(n.u || n.t)) + '</span>',
       '      </div>',
       preview ? '      <p>' + esc(preview.length > 70 ? preview.slice(0, 70) + '…' : preview) + '</p>' : '',
-      bits.length ? '      <div class="mm-rmeta">' + bits.map(function (b) { return '<span>' + esc(b) + '</span>'; }).join('') + '</div>' : '',
+bits.length ? '      <div class="mm-rmeta">' + bits.map(function (b) { return '<span>' + esc(b) + '</span>'; }).join('') + '</div>' : '',
       '    </div>',
       '  </div>',
       '</article>'
@@ -282,7 +281,7 @@
     if (!list.length) {
       body = '<div class="mm-empty"><p>' + (S.q ? '没找到' : (isArchive ? '归档里是空的' : '还没有备忘录')) + '</p>' +
         '<span>' + (S.q ? '换个词试试' : (isArchive ? '在一条的更多里可以归档' : '点右上角的闪，让 TA 记一笔')) + '</span></div>';
-    } else {
+} else {
       var hinted = list.filter(function (n) { return ownerOf(n) === 'hint' && !n.done; });
       var charred = list.filter(function (n) { return ownerOf(n) === 'character' && !n.done; });
       var mine = list.filter(function (n) { return ownerOf(n) === 'me' && !n.done; });
@@ -306,7 +305,7 @@
 
     var acts = [
       '<button class="mm-icon" type="button" data-mm="sync" aria-label="让 TA 记一笔">' + IC.sparkle + '</button>',
-      '<button class="mm-icon" type="button" data-mm="new" aria-label="新建">' + IC.plus + '</button>',
+'<button class="mm-icon" type="button" data-mm="new" aria-label="新建">' + IC.plus + '</button>',
       '<button class="mm-icon" type="button" data-mm="menu" aria-label="更多">' + IC.more + '</button>'
     ].join('');
 
@@ -330,7 +329,7 @@
 
     var todos = (d.todos || []).map(function (t, i) {
       return '<div class="mm-todo' + (t.done ? ' is-done' : '') + '">' +
-        '<button class="mm-tick" type="button" data-mm-tick="' + i + '" aria-label="勾选">' +
+'<button class="mm-tick" type="button" data-mm-tick="' + i + '" aria-label="勾选">' +
         (t.done ? IC.check : '') + '</button>' +
         '<span class="mm-ttext">' + esc(t.text) + '</span>' +
         '<button class="mm-tdel" type="button" data-mm-tdel="' + i + '" aria-label="删除待办">' + IC.close + '</button>' +
@@ -349,7 +348,7 @@
       '<div class="mm-ehead">',
       '  <button class="mm-icon" type="button" data-mm="back" aria-label="返回">' + IC.back + '</button>',
       '  <div class="mm-etitle">',
-      '    <b>' + esc(dayLabel(n.u || n.t)) + '</b>',
+'    <b>' + esc(dayLabel(n.u || n.t)) + '</b>',
       '    <i>' + (n.pinned ? '已置顶 · ' : '') + (st.all ? '待办 ' + st.done + '/' + st.all : '正文 ' + String(d.body || '').length + ' 字') + '</i>',
       '  </div>',
       '  <button class="mm-icon" type="button" data-mm="emenu" aria-label="更多">' + IC.more + '</button>',
@@ -366,7 +365,7 @@
       '    </div>',
       '  </div>',
       '  <div class="mm-tagrow"><span>' + IC.tag + '</span>' +
-        '<input type="text" data-mm-f="tags" placeholder="标签，用逗号分开" value="' + esc((d.tags || []).join(',')) + '"></div>',
+'<input type="text" data-mm-f="tags" placeholder="标签，用逗号分开" value="' + esc((d.tags || []).join(',')) + '"></div>',
       '</div>'
     ].join('');
   }
@@ -385,7 +384,7 @@
           '  </div>',
           '</article>'
         ].join('');
-      }).join('')
+}).join('')
       : '<div class="mm-empty"><p>回收站是空的</p><span>删掉的备忘录会先放这里</span></div>';
 
     return headHTML('回收站', list.length ? list.length + ' 条' : '',
@@ -407,7 +406,7 @@
         '    <span class="fs-tt">让 TA 记一笔<em>按记忆和这段对话自己写</em></span></button>',
         '  <button class="fs-row" type="button" data-mm-act="new"><span class="fs-ic">' + IC.plus + '</span>' +
         '    <span class="fs-tt">自己记一条<em>空白一页</em></span></button>',
-        '  <button class="fs-row" type="button" data-mm-act="archive"><span class="fs-ic">' + IC.archive + '</span>' +
+'  <button class="fs-row" type="button" data-mm-act="archive"><span class="fs-ic">' + IC.archive + '</span>' +
         '    <span class="fs-tt">归档<em>' + alive().filter(function (n) { return n.archived; }).length + ' 条</em></span></button>',
         '  <button class="fs-row" type="button" data-mm-act="trash"><span class="fs-ic">' + IC.trash + '</span>' +
         '    <span class="fs-tt">回收站<em>' + (trashed ? trashed + ' 条待处理' : '空的') + '</em></span></button>',
@@ -423,7 +422,7 @@
           var n = (c.messages || []).filter(function (m) { return m.type === 'text' && m.text; }).length;
           return '<button class="fs-row' + (S.picked === c.id ? ' is-on' : '') + '" type="button" data-mm-pickchar="' + esc(c.id) + '">' +
             '<span class="fs-ic">' + (S.picked === c.id ? IC.check : IC.chat) + '</span>' +
-            '<span class="fs-tt">' + esc(c.name) + '<em>' + (n ? '有 ' + n + ' 条对话可以参考' : '还没聊过，没什么可写的') + '</em></span></button>';
+'<span class="fs-tt">' + esc(c.name) + '<em>' + (n ? '有 ' + n + ' 条对话可以参考' : '还没聊过，没什么可写的') + '</em></span></button>';
         }).join('')
         : '<p class="fs-note">还没有联系人。先去聊天里加一个人。</p>';
 
@@ -447,7 +446,7 @@
         '  <div class="fs-grab"></div>',
         '  <button class="fs-row" type="button" data-mm-act="pin"><span class="fs-ic">' + (n2.pinned ? IC.pinFill : IC.pin) + '</span>' +
         '    <span class="fs-tt">' + (n2.pinned ? '取消置顶' : '置顶') + '<em>' + (n2.pinned ? '放回普通列表' : '钉在最上面') + '</em></span></button>',
-        '  <button class="fs-row" type="button" data-mm-act="share"><span class="fs-ic">' + IC.share + '</span>' +
+'  <button class="fs-row" type="button" data-mm-act="share"><span class="fs-ic">' + IC.share + '</span>' +
         '    <span class="fs-tt">分享给 TA<em>' + ((n2.sharedWith || []).length ? '已分享 ' + (n2.sharedWith || []).length + ' 人' : '对方只能看，不能改') + '</em></span></button>',
         '  <button class="fs-row" type="button" data-mm-act="archive"><span class="fs-ic">' + IC.archive + '</span>' +
         '    <span class="fs-tt">' + (n2.archived ? '取消归档' : '归档') + '<em>' + (n2.archived ? '放回主列表' : '移到归档，不再占地') + '</em></span></button>',
@@ -463,7 +462,7 @@
       var rows2 = cs2.length
         ? cs2.map(function (c) {
           var on = S.sharePick.indexOf(c.id) >= 0;
-          return '<button class="fs-row' + (on ? ' is-on' : '') + '" type="button" data-mm-pickshare="' + esc(c.id) + '">' +
+return '<button class="fs-row' + (on ? ' is-on' : '') + '" type="button" data-mm-pickshare="' + esc(c.id) + '">' +
             '<span class="fs-ic">' + (on ? IC.check : IC.share) + '</span>' +
             '<span class="fs-tt">' + esc(c.name) + '<em>' + (on ? '已选中' : '分享给 TA 看') + '</em></span></button>';
         }).join('')
@@ -488,7 +487,7 @@
         '  <p>' + esc(a.text || '确定吗？') + '</p>',
         '  <div class="fs-askbtns">',
         '    <button type="button" class="is-plain" data-mm-close>取消</button>',
-        '    <button type="button" class="is-danger" data-mm-ask-ok>确定</button>',
+'    <button type="button" class="is-danger" data-mm-ask-ok>确定</button>',
         '  </div>',
         '</div>'
       ].join('');
@@ -517,7 +516,7 @@
   function ask(text, onOk) { S.ask = { text: text, onOk: onOk }; openOv('ask'); }
 
   /* ======================= 自动保存 ======================= */
-  function syncDraftToNote() {
+function syncDraftToNote() {
     var n = findNote(S.id);
     if (!n || !S.draft) return null;
     n.title = S.draft.title || '';
@@ -554,7 +553,7 @@
     S.todoInput = '';
     S.draft = {
       title: n.title || '',
-      body: n.body || '',
+body: n.body || '',
       tags: (n.tags || []).slice(),
       todos: (n.todos || []).map(function (t) { return { id: t.id, text: t.text, done: !!t.done }; })
     };
@@ -586,7 +585,7 @@
         n.tags = Array.isArray(n.tags) ? n.tags : [];
         n.todos = Array.isArray(n.todos) ? n.todos : [];
         n.sharedWith = Array.isArray(n.sharedWith) ? n.sharedWith : [];
-        n.pinned = !!n.pinned;
+n.pinned = !!n.pinned;
         n.archived = !!n.archived;
         n.deletedAt = n.deletedAt || 0;
         n.owner = ownerOf(n);
@@ -616,7 +615,7 @@
     return fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + c.apiKey },
-      body: JSON.stringify({
+body: JSON.stringify({
         model: String(c.model || '').trim() || 'gpt-4o-mini',
         messages: messages,
         temperature: 0.4
@@ -646,7 +645,7 @@
     var raw = stripFence(text);
     var a = raw.indexOf('['), b = raw.lastIndexOf(']');
     if (a < 0 || b <= a) return [];
-    var arr;
+var arr;
     try { arr = JSON.parse(raw.slice(a, b + 1)); } catch (e) { return []; }
     if (!Array.isArray(arr)) return [];
     return arr.map(function (it) {
@@ -672,7 +671,7 @@
     }).slice(-40);
 
     return msgs.map(function (m) {
-      var who = m.from === 'me' ? '我' : (c.name || 'TA');
+var who = m.from === 'me' ? '我' : (c.name || 'TA');
       return who + '：' + String(m.text).replace(/\s+/g, ' ').slice(0, 200);
     }).join('\n');
   }
@@ -704,12 +703,14 @@
     /* 日记 = 他的记忆，是写备忘录时最该翻的东西 */
     var memList = (Miya.Diary && Miya.Diary.memories) ? Miya.Diary.memories(c.id, 6) : [];
     var memText = memList.map(function (e) {
-      return '【' + dayLabel(e.t) + '】' + (e.title || '') + '：' + String(e.body || '').replace(/\s+/g, ' ').slice(0, 160);
+return '【' + dayLabel(e.t) + '】' + (e.title || '') + '：' + String(e.body || '').replace(/\s+/g, ' ').slice(0, 160);
     }).join('\n');
 
     var sys = [
       '你在扮演「' + (c.name || 'TA') + '」，现在要写一份自己的备忘录，不是做摘要。',
       c.persona ? '你的设定：' + c.persona : '',
+      /* 「对方」的性别和身份，省得提起 TA 时写错他她 */
+      (Miya.Identity && Miya.Identity.prompt) ? Miya.Identity.prompt() : '',
       '写两类东西：',
       'A. owner="character" —— 你自己要记住的事：你答应过什么、你打算做什么、关于对方的细节（喜好、身体、怕什么、说过的话）。',
       'B. owner="hint" —— 你要提醒对方的事：这几天聊下来，你觉得对方该被提醒、该去做的（别熬夜、带伞、要回的消息、约好的时间）。',
@@ -724,8 +725,7 @@
       '只输出 JSON 数组，不要任何解释、不要代码块：',
       '[{"owner":"hint","title":"12字内","body":"一句话","due":"今天","tags":["短标签"]}]'
     ].filter(function (x) { return !!x; }).join('\n');
-
-    var usr = [
+var usr = [
       memText ? '你写下的记忆（日记里记着的事）：\n' + memText : '',
       memoText ? '你已经记下的备忘（这是你的记忆，别重复写）：\n' + memoText : '你还没记过什么。',
       '',
@@ -758,7 +758,7 @@
             old.body = it.body || old.body;
             old.due = it.due || old.due;
             if (it.tags && it.tags.length) old.tags = it.tags;
-            old.u = Date.now();
+old.u = Date.now();
             updated++;
             return putRec(JSON.parse(JSON.stringify(old)));
           }
@@ -787,7 +787,7 @@
         var m = err && err.message ? err.message : '';
         if (m === 'NO_API') Miya.toast('还没配对话接口，先去设置里填');
         else if (m.indexOf('abort') >= 0 || m.indexOf('Abort') >= 0) Miya.toast('等太久了，稍后再试');
-        else Miya.toast('没整理成：' + m.slice(0, 48));
+else Miya.toast('没整理成：' + m.slice(0, 48));
       });
   }
 
@@ -826,7 +826,7 @@
       }
 
       var open = t.closest('[data-mm-open]');
-      if (open) { openNote(open.getAttribute('data-mm-open')); return; }
+if (open) { openNote(open.getAttribute('data-mm-open')); return; }
 
       var tick = t.closest('[data-mm-tick]');
       if (tick) {
@@ -861,7 +861,7 @@
       if (pickShare) {
         var cid = pickShare.getAttribute('data-mm-pickshare');
         var k = S.sharePick.indexOf(cid);
-        if (k >= 0) S.sharePick.splice(k, 1); else S.sharePick.push(cid);
+if (k >= 0) S.sharePick.splice(k, 1); else S.sharePick.push(cid);
         paint();
         return;
       }
@@ -897,7 +897,7 @@
 
         if (a === 'sync') { S.ov = 'pick'; S.picked = ''; paint(); return; }
         if (a === 'syngook') {
-          if (!S.picked) { Miya.toast('先选一个人'); return; }
+if (!S.picked) { Miya.toast('先选一个人'); return; }
           runSync(S.picked);
           return;
         }
@@ -922,7 +922,7 @@
             var wasArch = n.archived;
             putRec(JSON.parse(JSON.stringify(n))).then(function () {
               S.ov = ''; S.page = 'list'; S.id = null; S.draft = null;
-              paint();
+paint();
               Miya.toast(wasArch ? '已归档' : '已放回列表');
             });
             return;
@@ -956,8 +956,7 @@
           return;
         }
       }
-
-      var cmd = t.closest('[data-mm]');
+var cmd = t.closest('[data-mm]');
       if (cmd) {
         var c = cmd.getAttribute('data-mm');
         if (c === 'new') { createNote(); return; }
@@ -984,7 +983,7 @@
 
     hostEl.addEventListener('input', function (e) {
       var f = e.target.getAttribute && e.target.getAttribute('data-mm-f');
-      if (f) {
+if (f) {
         S.draft = S.draft || { title: '', body: '', tags: [], todos: [] };
         if (f === 'tags') {
           S.draft.tags = String(e.target.value || '').split(/[,，\s]+/).map(function (x) { return x.replace(/^#/, '').trim(); })
@@ -1013,7 +1012,7 @@
 
     hostEl.addEventListener('keydown', function (e) {
       if (!e.target.hasAttribute || !e.target.hasAttribute('data-mm-tinput')) return;
-      if (e.key !== 'Enter') return;
+if (e.key !== 'Enter') return;
       e.preventDefault();
       var txt = String(e.target.value || '').trim();
       if (!txt) return;
@@ -1040,7 +1039,7 @@
     var host = app ? app.parentElement : null;
     var full = !!host && host.classList.contains('is-full');
     shell.classList.toggle('is-full', full);
-    shell.classList.toggle('is-memo', !!shell.querySelector('.mm-app'));
+shell.classList.toggle('is-memo', !!shell.querySelector('.mm-app'));
   }
 
   var watched = false;

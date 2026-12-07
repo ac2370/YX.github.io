@@ -41,9 +41,17 @@
           { messages: messages, api: api, timeoutMs: sec * 1000 }, opts || {})),
         signal: ctrl.signal
       });
-      const data = await res.json().catch(() => null);
+      /* 先读文本再解析：后端回 HTML 时 .json() 会失败，原因就没了 */
+      const raw = await res.text().catch(() => '');
+      let data = null;
+      try { data = raw ? JSON.parse(raw) : null; } catch (e) { data = null; }
       if (data && data.error) return { error: data.error, message: data.message || '' };
-      if (!res.ok) return { error: 'http_' + res.status };
+      if (!res.ok) {
+        const tip = /^\s*</.test(raw)
+          ? '上游返回了 HTML（多半是网关出错）'
+          : String(raw || '').replace(/\s+/g, ' ').slice(0, 120);
+        return { error: 'upstream_error', message: 'HTTP ' + res.status + (tip ? ' · ' + tip : '') };
+      }
       /* finish 一起带出去：length 表示被 max_tokens 截断，剧场会据此续写 */
       return { reply: (data && data.reply) || '', finish: (data && data.finish) || '' };
     } catch (err) {
@@ -71,9 +79,11 @@
     const api = (window.Miya && Miya.api) ? Miya.api.get('chat') : {};
     const ctrl = new AbortController();
     let lastAt = Date.now();
-    /* 不再按总时长掐表，改成「多久没新数据」：慢可以慢，卡住就断 */
+    /* 不再按总时长掐表，改成「多久没新数据」：慢可以慢，卡住就断。
+       窗口跟着「接口超时」走，别写死 45 秒 —— 上下文长的时候首字就是慢。 */
+    const idleMs = (chatTimeoutSec() + 10) * 1000;
     const watch = setInterval(() => {
-      if (Date.now() - lastAt > 45000) ctrl.abort();
+      if (Date.now() - lastAt > idleMs) ctrl.abort();
     }, 1500);
     let full = '';
     let line = '';
@@ -85,9 +95,28 @@
           { messages: messages, api: api, stream: true }, opts || {})),
         signal: ctrl.signal
       });
-      if (!res.ok || !res.body) {
-        const data = await res.json().catch(() => null);
-        return { error: (data && data.error) || ('http_' + res.status), message: (data && data.message) || '', got: full };
+      /* 有的中转站不认 stream：照样回 200 + 一整段 JSON，甚至回 HTML。
+         这种不能当 SSE 读 —— 原来会把整段当成「没有 data: 行」直接吞掉，
+         结果上游明明回成功了，前端却报「没拿到回包」。先看 content-type。 */
+      const ctype = String(res.headers.get('content-type') || '').toLowerCase();
+      const isSSE = ctype.indexOf('text/event-stream') >= 0;
+      if (!res.ok || !res.body || (ctype && !isSSE)) {
+        const raw = await res.text().catch(() => '');
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch (e) { data = null; }
+        /* 上游没走流，但整段拿回来了：直接当结果用，别让用户白等一轮 */
+        if (data && typeof data.reply === 'string' && data.reply) {
+          return { reply: data.reply, finish: data.finish || '', streamed: false };
+        }
+        const snippet = String(data && (data.message || data.error)
+          || (/^\s*</.test(raw) ? '上游返回了 HTML（多半是网关出错）' : raw)
+          || '').replace(/\s+/g, ' ').slice(0, 140);
+        return {
+          error: (data && data.error)
+            || (res.ok ? 'not_stream' : (/^\s*</.test(raw) ? 'upstream_error' : ('http_' + res.status))),
+          message: snippet ? ('HTTP ' + res.status + ' · ' + snippet) : '',
+          got: full
+        };
       }
       const reader = res.body.getReader();
       const dec = new TextDecoder();
@@ -2660,7 +2689,11 @@
         return;
       }
 
-      const streamOK = usedStream && !!result && !result.error && !!(result.reply || '').length;
+      /* 关键：只有「真的流式吐过字」才算流式回包。
+         上游不认 stream、回了一整段 JSON 时 result.streamed === false，
+         这里必须当普通回包往下走，否则第一次点击会把拿到的回复直接扔掉。 */
+      const streamOK = usedStream && !!result && !result.error
+        && result.streamed !== false && !!(result.reply || '').length;
 
       const parsed = (window.Miya && Miya.World)
         ? Miya.World.parseReply(result.reply, t0.name)

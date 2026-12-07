@@ -70,6 +70,16 @@
     if (r && r.error === 'timeout' && Miya.settings && Miya.settings.chatRetry) {
       r = await askOnce(messages, opts, sec);
     }
+    /* 空回包：多半是一次性把输出额度烧在「想一想」上了，正文一个字没剩。
+       剧场、通话、日历都走这里，抬一档 maxTokens 自动再来一次，别让人手点第二遍。 */
+    const blank = r && !r.error && !String(r.reply || '').trim();
+    if (r && (r.error === 'empty_reply' || blank)) {
+      const up = Object.assign({}, opts || {});
+      const mt = Number(up.maxTokens || 0);
+      up.maxTokens = Math.min(2000, Math.max(700, mt ? Math.round(mt * 2) : 1200));
+      console.warn('[chat] 回包是空的，抬到 maxTokens=' + up.maxTokens + ' 重试一次');
+      r = await askOnce(messages, up, sec);
+    }
     return r;
   }
 

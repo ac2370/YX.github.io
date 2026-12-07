@@ -1,7 +1,7 @@
 /* =========================================================
  * js/call.js —— 通话（iOS 风格）
  * ---------------------------------------------------------
- * 入口：聊天页右上角电话图标 → 底部弹层选「视频通话 / 语音通话」。
+ * 入口：聊天页右上角电话图标 → 直接进视频通话（语音通话已去掉）。
  *
  * 语音屏：深色模糊底 + 头像圆 + 名字 + 状态计时 + 字幕 + 三格圆钮。
  * 视频屏：对方画面整幅铺满（可在聊天信息里上传），右下角挂自己的
@@ -210,32 +210,9 @@
     const c = Miya.ChatPeek.get(contactId);
     if (!c) return;
     closeSheet();
-
-    const mask = document.createElement('div');
-    mask.className = 'cl-sheet-mask';
-    mask.innerHTML = [
-      '<div class="cl-sheet-group">',
-      '  <button class="cl-sheet-btn" type="button" data-pick="video">' + S(ICON.video) + '<span>视频通话</span></button>',
-      '  <button class="cl-sheet-btn" type="button" data-pick="voice">' + S(ICON.phone) + '<span>语音通话</span></button>',
-      '</div>',
-      '<div class="cl-sheet-group is-single">',
-      '  <button class="cl-sheet-btn is-cancel" type="button" data-cancel><span>取消</span></button>',
-      '</div>'
-    ].join('');
-    document.body.appendChild(mask);
-    sheet = mask;
-    requestAnimationFrame(() => mask.classList.add('is-in'));
-
-    mask.addEventListener('click', (e) => {
-      if (e.target === mask) return closeSheet();
-      if (e.target.closest('[data-cancel]')) return closeSheet();
-      const b = e.target.closest('[data-pick]');
-      if (!b) return;
-      const mode = b.dataset.pick;
-      closeSheet();
-      unlockSpeech();
-      start(contactId, mode);
-    });
+    /* 语音通话已去掉，这里直接进视频通话 */
+    unlockSpeech();
+    start(contactId, 'video');
   }
 
   /* ---------------- 界面 ---------------- */

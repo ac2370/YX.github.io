@@ -44,7 +44,9 @@
       const data = await res.json().catch(() => null);
       if (data && data.error) return { error: data.error, message: data.message || '' };
       if (!res.ok) return { error: 'http_' + res.status };
-      return { reply: (data && data.reply) || '' };
+            /* finish 一起带出去：length 表示被 max_tokens 截断，剧场会据此续写 */
+      return { reply: (data && data.reply) || '', finish: (data && data.finish) || '' };
+
     } catch (err) {
       const aborted = err && err.name === 'AbortError';
       if (!aborted) console.warn('[chat] 后端函数不可用：', err);

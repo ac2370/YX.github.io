@@ -138,8 +138,14 @@ S.plays = list;
     return null;
   }
   function meName() {
+    /* 先认「设置 → 我的身份」那张卡；settings 里的旧 name 只是上一版的遗留，
+       以前只读它，导致身份卡改了名字剧场还叫「我」 */
+    if (Miya.Identity && Miya.Identity.name) {
+      var nm = Miya.Identity.name();
+      if (nm && nm !== '(^_^)') return nm;
+    }
     var m = Miya.settings && Miya.settings.get ? Miya.settings.get() : null;
-    if (m && m.name) return m.name;
+if (m && m.name) return m.name;
     try {
       var s = Miya.store.get('settings.v1', null) || {};
       if (s.name) return s.name;
@@ -148,7 +154,7 @@ S.plays = list;
   }
 
   /* ======================= 状态 ======================= */
-var S = {
+  var S = {
     page: 'home',        // home | edit | brief | scene | story
     plays: [],
     sessions: [],
@@ -177,13 +183,13 @@ var S = {
   }
   function sessionById(id) {
     for (var i = 0; i < S.sessions.length; i++) if (S.sessions[i].id === id) return S.sessions[i];
-    return null;
+return null;
   }
   function liveOf(playId) {
     for (var i = 0; i < S.sessions.length; i++) {
       var s = S.sessions[i];
       if (s.playId === playId && s.status === 'active') return s;
-}
+    }
     return null;
   }
 
@@ -210,14 +216,14 @@ var S = {
     var s = String(text || '').replace(/\s+/g, ' ').trim();
     var max = n || 34;
     return s.length > max ? s.slice(0, max) + '…' : s;
-  }
+}
 
   /* ======================= 首页 ======================= */
   function homeHTML() {
     var live = liveSessions();
     var head = [
       '<header class="th-head">',
-'  <div class="th-head-l">',
+      '  <div class="th-head-l">',
       '    <h1>剧场</h1>',
       '    <p>' + (S.plays.length ? S.plays.length + ' 部戏' : '先写一个前情提要') + '</p>',
       '  </div>',
@@ -238,10 +244,10 @@ var S = {
             '      <b>《' + esc(s.title || '无题') + '》</b>',
             '      <i>' + (isStory ? '写到第 ' + (partsOf(s) + 1) + ' 段' : '第 ' + (turnsOf(s) + 1) + ' 轮') + '</i>',
             '    </span>',
-            '    <span class="th-live-sub">' + esc(s.charName) + ' · ' + esc(dayLabel(s.updatedAt)) + '</span>',
+'    <span class="th-live-sub">' + esc(s.charName) + ' · ' + esc(dayLabel(s.updatedAt)) + '</span>',
             '  </span>',
             '  <span class="th-live-go">' + IC.arrow + '</span>',
-'</button>'
+            '</button>'
           ].join('');
         }).join('')
       ].join('');
@@ -267,11 +273,11 @@ var S = {
           return [
             '<div class="th-item">',
             '  <button class="th-play" type="button" data-brief="' + esc(p.id) + '">',
-            '    <span class="th-cover"><span>' + esc(leadOf(p.title)) + '</span></span>',
+'    <span class="th-cover"><span>' + esc(leadOf(p.title)) + '</span></span>',
             '    <span class="th-play-main">',
             '      <b>' + esc(p.title) + '</b>',
             '      <em>' + esc(oneLine(p.premise, 40)) + '</em>',
-'      <span class="th-tags"><i>' + esc(meta) + '</i></span>',
+            '      <span class="th-tags"><i>' + esc(meta) + '</i></span>',
             '    </span>',
             '  </button>',
             '  <button class="th-item-more" type="button" data-pmenu="' + esc(p.id) + '" aria-label="更多">' + IC.more + '</button>',
@@ -293,7 +299,7 @@ var S = {
       '</div>',
       S.ov ? overlayHTML() : '',
       '</div>'
-    ].join('');
+].join('');
   }
 
   /* ======================= 写前情提要 ======================= */
@@ -303,7 +309,7 @@ var S = {
       '<div class="th-app th-form">',
       '  <header class="th-top">',
       '    <button class="th-top-btn" type="button" data-edit-cancel aria-label="返回">' + IC.back + '</button>',
-'    <div class="th-top-mid"><b>' + (d.id ? '改前情提要' : '新的戏') + '</b></div>',
+      '    <div class="th-top-mid"><b>' + (d.id ? '改前情提要' : '新的戏') + '</b></div>',
       '    <button class="th-top-save" type="button" data-edit-save>保存</button>',
       '  </header>',
       '  <div class="th-fscroll">',
@@ -311,7 +317,7 @@ var S = {
       '    <textarea class="th-in-body" data-f="premise" placeholder="写清楚：谁在哪里、发生了什么、现在停在哪一步。&#10;&#10;比如：她是我大学同学，毕业后五年没见。今天下午在旧书店撞上了，两个人都愣了一下，她手里还抱着那本我们当年一起买的书。&#10;&#10;后面想怎么走，可以不写——剩下的交给它。">' + esc(d.premise || '') + '</textarea>',
       '    <p class="th-tip">保存之后：可以选一个人来演，也可以让它自己往下写。</p>',
       '  </div>',
-      '</div>'
+'</div>'
     ].join('');
   }
 
@@ -323,7 +329,7 @@ var S = {
     var acts = p.premise ? (p.premise.length / 300).toFixed(0) : 1;
     return [
       '<div class="th-app th-brief">',
-'  <header class="th-top">',
+      '  <header class="th-top">',
       '    <button class="th-top-btn" type="button" data-brief-back aria-label="返回">' + IC.back + '</button>',
       '    <div class="th-top-mid"><b>《' + esc(p.title) + '》</b><em>' + esc(p.premise.replace(/\s/g, '').length) + ' 字前情</em></div>',
       '    <button class="th-top-btn" type="button" data-pmenu="' + esc(p.id) + '" aria-label="更多">' + IC.more + '</button>',
@@ -333,13 +339,13 @@ var S = {
       '    <div class="th-bbrief">' + rich(p.premise) + '</div>',
       live
         ? '    <div class="th-bnote">有一场还没收：' + esc(live.charName) + ' · ' +
-          (live.mode === 'story' ? '写到第 ' + (partsOf(live) + 1) + ' 段' : '第 ' + (turnsOf(live) + 1) + ' 轮') + '</div>'
+(live.mode === 'story' ? '写到第 ' + (partsOf(live) + 1) + ' 段' : '第 ' + (turnsOf(live) + 1) + ' 轮') + '</div>'
         : '',
       '  </div>',
       '  <div class="th-acts">',
       live
         ? '    <button class="th-act-btn is-main" type="button" data-continue="' + esc(live.id) + '">继续' + (live.mode === 'story' ? '往下写' : '演这场') + '</button>'
-: [
+        : [
           '    <button class="th-act-btn" type="button" data-go="act"><span class="th-act-ic">' + IC.mask + '</span>选人来演</button>',
           '    <button class="th-act-btn is-main" type="button" data-go="story"><span class="th-act-ic">' + IC.quill + '</span>往下写</button>'
         ].join(''),
@@ -356,14 +362,14 @@ var S = {
       var isStory = S.pickMode === 'story';
       var cs = contacts();
       var rows = cs.length
-        ? cs.map(function (c) {
+? cs.map(function (c) {
           return [
             '<button class="th-pick-row" type="button" data-cast="' + esc(c.id) + '">',
             '  <span class="th-pick-face">' + avatarOf(c.name) + '</span>',
             '  <span class="th-pick-txt">',
             '    <b>' + esc(c.name) + '</b>',
             '    <em>' + (c.persona ? (isStory ? '按 TA 的性子往下写' : '有人设，可以直接入戏') : (isStory ? '没写人设，也能写' : '还没写人设，也能演')) + '</em>',
-'  </span>',
+            '  </span>',
             '</button>'
           ].join('');
         }).join('')
@@ -378,7 +384,7 @@ var S = {
         '    <em>' + (isStory ? '选一个人，按 TA 的性格把剧情往前推' : '选一个人，TA 会带着自己的人设入戏') + '</em>',
         '  </div>',
         '  <div class="th-pick-list">' + rows + '</div>',
-        '  <button class="th-sheet-cancel" type="button" data-close-ov>取消</button>',
+'  <button class="th-sheet-cancel" type="button" data-close-ov>取消</button>',
         '</div>'
       ].join('');
     }
@@ -390,7 +396,7 @@ var S = {
         '<div class="th-sheet">',
         '  <div class="th-grab"></div>',
         '  <button class="th-row" type="button" data-pact="edit"><span class="th-row-ic">' + IC.pen + '</span><span class="th-row-tt">改前情提要<em>已经开演的场次不受影响</em></span></button>',
-'  <button class="th-row is-danger" type="button" data-pact="del"><span class="th-row-ic">' + IC.trash + '</span><span class="th-row-tt">删掉这部戏<em>连它的场次一起删</em></span></button>',
+        '  <button class="th-row is-danger" type="button" data-pact="del"><span class="th-row-ic">' + IC.trash + '</span><span class="th-row-tt">删掉这部戏<em>连它的场次一起删</em></span></button>',
         '  <button class="th-sheet-cancel" type="button" data-close-ov>取消</button>',
         '</div>'
       ].join('');
@@ -402,15 +408,15 @@ var S = {
       return [
         '<div class="th-dim" data-close-ov></div>',
         '<div class="th-sheet">',
-        '  <div class="th-grab"></div>',
+'  <div class="th-grab"></div>',
         '  <button class="th-row" type="button" data-act="undo"><span class="th-row-ic">' + IC.undo + '</span><span class="th-row-tt">撤回<em>退回到上一次生成之前，' + (story ? '删掉最后那一段' : '你那一句也会退回来') + '</em></span></button>',
         '  <button class="th-row" type="button" data-act="end"><span class="th-row-ic">' + IC.flag + '</span><span class="th-row-tt">' + (story ? '收场并写日记' : '结束这场') + '<em>' + (story ? '把写完的剧情收进 TA 的日记' : '收成一段回忆，写进 TA 的日记') + '</em></span></button>',
-'  <button class="th-row" type="button" data-act="restart"><span class="th-row-ic">' + IC.restart + '</span><span class="th-row-tt">重新开始<em>保留已写的日记，这场从头来</em></span></button>',
+        '  <button class="th-row" type="button" data-act="restart"><span class="th-row-ic">' + IC.restart + '</span><span class="th-row-tt">重新开始<em>保留已写的日记，这场从头来</em></span></button>',
         '  <button class="th-row" type="button" data-act="leave"><span class="th-row-ic">' + IC.book + '</span><span class="th-row-tt">先放着<em>回到剧场，下次接着' + (story ? '写' : '演') + '</em></span></button>',
         '  <button class="th-sheet-cancel" type="button" data-close-ov>取消</button>',
         '</div>'
       ].join('');
-    }
+}
 
     if (S.ov === 'ask') {
       var a = S.ask || {};
@@ -430,7 +436,7 @@ var S = {
   }
 
   /* ======================= 演：场景 ======================= */
-function sceneHTML() {
+  function sceneHTML() {
     var s = S.session;
     var turns = turnsOf(s);
 
@@ -447,7 +453,7 @@ function sceneHTML() {
       }
       return [
         '<div class="th-line is-char">',
-        '  <span class="th-face">' + avatarOf(s.charName) + '</span>',
+'  <span class="th-face">' + avatarOf(s.charName) + '</span>',
         '  <div class="th-bub">' + rich(m.text) + '</div>',
         '</div>'
       ].join('');
@@ -461,7 +467,7 @@ function sceneHTML() {
       '<div class="th-app th-scene">',
       '  <header class="th-top">',
       '    <button class="th-top-btn" type="button" data-back aria-label="返回">' + IC.back + '</button>',
-'    <div class="th-top-mid">',
+      '    <div class="th-top-mid">',
       '      <b>《' + esc(s.title) + '》</b>',
       '      <em>' + esc(s.charName) + ' · 第 ' + (turns + 1) + ' 轮</em>',
       '    </div>',
@@ -473,7 +479,7 @@ function sceneHTML() {
       '  </div>',
       '  <div class="th-bar">',
       '    <textarea class="th-input" data-input rows="1" placeholder="写下你这一步做什么…">' + esc(S.input) + '</textarea>',
-      '    <button class="th-send" type="button" data-send' + (S.input.trim() && !S.busy ? '' : ' disabled') + '>' + IC.send + '</button>',
+'    <button class="th-send" type="button" data-send' + (S.input.trim() && !S.busy ? '' : ' disabled') + '>' + IC.send + '</button>',
       '  </div>',
       S.ov ? overlayHTML() : '',
       '</div>'
@@ -486,7 +492,7 @@ function sceneHTML() {
     var parts = s.msgs.filter(function (m) { return m.role === 'story'; });
     var body = parts.map(function (m) {
       return '<p class="th-story-p">' + rich(m.text) + '</p>';
-}).join('');
+    }).join('');
 
     var busy = S.busy
       ? '<p class="th-story-busy"><i></i><i></i><i></i></p>'
@@ -499,7 +505,7 @@ function sceneHTML() {
       '    <div class="th-top-mid">',
       '      <b>《' + esc(s.title) + '》</b>',
       '      <em>' + esc(s.charName) + ' · 已写 ' + (parts.length + (S.busy ? 1 : 0)) + ' 段</em>',
-      '    </div>',
+'    </div>',
       '    <button class="th-top-btn" type="button" data-menu aria-label="更多">' + IC.more + '</button>',
       '  </header>',
       '  <div class="th-astage" data-stage>',
@@ -510,7 +516,7 @@ function sceneHTML() {
       '  </div>',
       '  <div class="th-wbar">',
       '    <button class="th-write" type="button" data-next' + (S.busy ? ' disabled' : '') + '>' + (parts.length ? '接着往下写' : '往下写') + '</button>',
-'  </div>',
+      '  </div>',
       S.ov ? overlayHTML() : '',
       '</div>'
     ].join('');
@@ -526,7 +532,7 @@ function sceneHTML() {
     else if (S.page === 'edit') html = editHTML();
     else if (S.page === 'brief') html = briefHTML();
     else html = homeHTML();
-    hostEl.innerHTML = html;
+hostEl.innerHTML = html;
     bind();
     syncShell();
 
@@ -545,7 +551,7 @@ function sceneHTML() {
 
   /* ======================= 模型 ======================= */
   function errText(r) {
-var e = (r && r.error) || '';
+    var e = (r && r.error) || '';
     if (e === 'not_configured') return '还没配对话接口，先去设置里填';
     if (e === 'timeout' || e === 'http_504') return '想太久了，再来一次';
     if (e === 'upstream_unreachable' || e === 'offline') return '连不上接口，检查一下网络';
@@ -557,7 +563,7 @@ var e = (r && r.error) || '';
     if (typeof Miya.askAI !== 'function') {
       return Promise.reject(new Error('NO_CHAT'));
     }
-    return Miya.askAI(messages, opts || {}).then(function (r) {
+return Miya.askAI(messages, opts || {}).then(function (r) {
       if (!r || r.error) throw new Error(errText(r));
       var t = String(r.reply || '').trim();
       if (!t) throw new Error('模型没说话');
@@ -575,7 +581,7 @@ var e = (r && r.error) || '';
   var LONG_TRIES = 10;
 
   function askLong(messages, opts) {
-var acc = '';
+    var acc = '';
     var tries = 0;
 
     function step() {
@@ -590,7 +596,7 @@ var acc = '';
       }
       return askRaw(sending, opts).then(function (a) {
         var glue = acc && /[。！？…"”』」]$/.test(acc) ? '\n\n' : '';
-        acc = (acc + glue + a.text).trim();
+acc = (acc + glue + a.text).trim();
         /* 它自己写完了，或者已经攒够上限，就收 */
         if (a.finish !== 'length') return acc;
         if (acc.length >= LONG_MAX) return acc;
@@ -611,7 +617,7 @@ var acc = '';
   }
 
   /* 世界书：勾了「剧场」的书，按书名/条目关键词命中这段前情与角色名才进提示词 */
-function worldBit(s) {
+  function worldBit(s) {
     var W = Miya.World;
     if (!W || typeof W.modulePrompt !== 'function') return '';
     var c = charOf(s.charId) || {};
@@ -625,12 +631,17 @@ function worldBit(s) {
   }
 
   /* 扮演：每一轮接着演 */
-  function sceneSystem(s) {
+function sceneSystem(s) {
     var bits = [];
     bits.push('你在扮演「' + s.charName + '」，和「' + s.userName + '」一起演一场戏。这不是聊天，是演。');
     var ps = personaOf(s);
     if (ps) bits.push('【人设】\n' + ps);
     bits.push('【前情提要】\n' + s.premise);
+    /* 「我」是谁：名字、性别、职业、设定。以前只给前情，写的时候容易把「我」写成他 */
+    if (Miya.Identity && Miya.Identity.prompt) {
+      var mePrev = Miya.Identity.prompt();
+      if (mePrev) bits.push(mePrev);
+    }
     var wb1 = worldBit(s);
     if (wb1) bits.push(wb1);
     bits.push([
@@ -641,14 +652,14 @@ function worldBit(s) {
       '只写这一轮发生的事：不要总结，不要替对方说话、替对方做决定，不要问「你想怎么做」。'
     ].join('\n'));
     return bits.join('\n\n');
-}
+  }
 
   function sceneMessages(s) {
     var out = [{ role: 'system', content: sceneSystem(s) }];
     var real = s.msgs.filter(function (m) { return m.role !== 'system'; });
     real.slice(-20).forEach(function (m) {
       out.push({ role: m.role === 'char' ? 'assistant' : 'user', content: m.text });
-    });
+});
     if (out[out.length - 1].role === 'assistant') {
       out.push({ role: 'user', content: '（继续演，接着往下走。）' });
     }
@@ -668,14 +679,19 @@ function worldBit(s) {
     var ps = personaOf(s);
     if (ps) bits.push('【' + s.charName + ' 的人设】\n' + ps);
     bits.push('【前情提要】\n' + s.premise);
+    /* 同上：写的人得知道「读的人」是男是女，不然第三人称默认写「他」 */
+    if (Miya.Identity && Miya.Identity.prompt) {
+      var mePrev2 = Miya.Identity.prompt();
+      if (mePrev2) bits.push(mePrev2);
+    }
     var wb2 = worldBit(s);
     if (wb2) bits.push(wb2);
     bits.push([
       '【输出契约】',
       '接着往下写一段，300~500 字；需要展开的时候可以一直往下写，一段最多 15000 字。',
-'用第三人称叙述，写清楚发生了什么、' + s.charName + ' 做了什么、说了什么、场面怎么变化。',
+      '用第三人称叙述，写清楚发生了什么、' + s.charName + ' 做了什么、说了什么、场面怎么变化。',
       '对话直接写；*星号* 里放动作、神态和环境。',
-      '不要总结全文，不要写「未完待续」，不要解释你在做什么，也不要跳出故事跟读者说话。'
+'不要总结全文，不要写「未完待续」，不要解释你在做什么，也不要跳出故事跟读者说话。'
     ].join('\n'));
     return bits.join('\n\n');
   }
@@ -702,9 +718,10 @@ function worldBit(s) {
     var p = playById(playId);
     var c = charOf(charId);
     if (!p || !c) { Miya.toast('找不到这部戏或这个人'); return; }
-/* 同一部戏、同一个角色已经有一场没演完：直接接着，别开第二场 */
+
+    /* 同一部戏、同一个角色已经有一场没演完：直接接着，别开第二场 */
     for (var i = 0; i < S.sessions.length; i++) {
-      var x = S.sessions[i];
+var x = S.sessions[i];
       if (x.playId === p.id && x.charId === c.id && x.status === 'active' && x.mode === mode) {
         resume(x.id);
         return;
@@ -748,12 +765,12 @@ function worldBit(s) {
     }
 
     s.msgs = [{ role: 'system', text: p.premise, ts: now }];
-S.page = 'scene';
+    S.page = 'scene';
     paint();
 
     putRec(s).then(function () {
       S.sessions.unshift(s);
-      runTurn(s);
+runTurn(s);
     }).catch(function () {
       S.sessions.unshift(s);
       Miya.toast('存档失败，这场可能留不住');
@@ -787,12 +804,11 @@ S.page = 'scene';
     if (!t) { Miya.toast('先写下你要做什么'); return; }
 
     s.msgs.push({ role: 'me', text: t, ts: Date.now() });
-s.updatedAt = Date.now();
+    s.updatedAt = Date.now();
     S.input = '';
     S.busy = s.charName + ' 正在想…';
     paint();
-
-    putRec(s).then(function () {
+putRec(s).then(function () {
       return askScene(s);
     }).then(function (text) {
       s.msgs.push({ role: 'char', text: text, ts: Date.now() });
@@ -825,10 +841,10 @@ s.updatedAt = Date.now();
       paint();
       return putRec(s);
     }).catch(function (err) {
-S.busy = '';
+      S.busy = '';
       paint();
       if (err && err.message === 'NO_CHAT') { Miya.toast('聊天模块没加载，剧场用不了'); return; }
-      Miya.toast(err && err.message ? err.message : '没写出来，再试一次');
+Miya.toast(err && err.message ? err.message : '没写出来，再试一次');
     });
   }
 
@@ -854,13 +870,13 @@ S.busy = '';
       if (s.msgs.length > 1 && s.msgs[s.msgs.length - 1].role === 'me') {
         S.input = s.msgs[s.msgs.length - 1].text;
         s.msgs.pop();
-}
+      }
     }
 
     s.updatedAt = Date.now();
     paint();
     putRec(s).catch(function () { Miya.toast('存档没跟上，这场可能留不住'); });
-    Miya.toast('退回了一步');
+Miya.toast('退回了一步');
   }
 
   /* ======================= 结束 ======================= */
@@ -888,10 +904,10 @@ S.busy = '';
         return loadAll().then(function () {
           paint();
           Miya.toast(written ? '收好了，写进 ' + written + ' 的日记里了' : '这场收好了');
-});
+        });
       }).catch(function () {
         Miya.toast('收场没成功，再试一次');
-      });
+});
       return;
     }
 
@@ -922,8 +938,8 @@ S.busy = '';
       s.status = 'ended';
       s.endedAt = Date.now();
       s.updatedAt = Date.now();
-return putRec(s).then(function () { return writeDiary(s, text); });
-    }).then(function (written) {
+      return putRec(s).then(function () { return writeDiary(s, text); });
+}).then(function (written) {
       S.busy = '';
       S.page = 'home';
       S.session = null;
@@ -954,10 +970,10 @@ return putRec(s).then(function () { return writeDiary(s, text); });
   /* ======================= 交互 ======================= */
   function openPick(playId, mode) {
     S.pickPlay = playById(playId);
-S.pickMode = mode || 'act';
+    S.pickMode = mode || 'act';
     S.ov = 'pick';
     paint();
-  }
+}
 
   function resume(id) {
     var s = sessionById(id);
@@ -997,11 +1013,11 @@ S.pickMode = mode || 'act';
     S.page = 'scene';
     paint();
     putRec(s).then(function () { runTurn(s); });
-}
+  }
 
   function savePlay() {
     var d = S.draft || {};
-    var premise = String(d.premise || '').trim();
+var premise = String(d.premise || '').trim();
     if (!premise) { Miya.toast('先写点前情提要'); return; }
     var title = String(d.title || '').trim();
     if (!title) {

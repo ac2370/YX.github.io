@@ -1508,31 +1508,34 @@
     host.className = 'app-page oq-host';
     host.innerHTML = [
       '<div class="oq-app oq-thread">',
-      '  <header class="oq-nav">',
-      '    <button class="oq-nav-btn" type="button" data-back aria-label="返回">' + chevronLeft() + '</button>',
-      '    <div class="oq-nav-mid" data-profile>',
-      '      <span class="oq-nav-name">' + esc(c.note || c.name) + '</span>',
-      '      <span class="oq-nav-state"><i class="oq-dot' + (c.online === false ? ' is-off' : '') + '"></i>' + (c.online === false ? '离线' : '在线') + '</span>',
+      '  <div class="oq-sct oq-sct-t"><div class="oq-sct-blur"></div><div class="oq-sct-tint"></div></div>',
+      '  <div class="oq-sct oq-sct-b"><div class="oq-sct-blur"></div><div class="oq-sct-tint"></div></div>',
+      '  <header class="oq-thd">',
+      '    <button class="oq-thd-back" type="button" data-back aria-label="返回">' + chevronLeft() + '</button>',
+      '    <div class="oq-thd-mid" data-profile>',
+      '      ' + avatar(c, 'oq-thd-ava'),
+      '      <span class="oq-thd-name"><i class="oq-thd-dot' + (c.online === false ? ' is-off' : '') + '"></i>' + esc(c.note || c.name) + '</span>',
       '    </div>',
-      '    <div class="oq-nav-end">',
-      '      <button class="oq-nav-btn" type="button" data-call aria-label="语音通话">' + phoneIcon() + '</button>',
-      '      <button class="oq-nav-btn is-end" type="button" data-menu aria-label="更多">' + menuIcon() + '</button>',
+      '    <div class="oq-thd-end">',
+      '      <button class="oq-thd-btn" type="button" data-call aria-label="语音通话">' + phoneIcon() + '</button>',
       '    </div>',
       '  </header>',
       '  <div class="oq-log" data-log></div>',
       '  <div class="oq-bar" data-bar hidden></div>',
       '  <div class="oq-compose">',
-      '    <form class="oq-field" data-form>',
-      '      <input type="text" name="text" placeholder="发消息…" autocomplete="off" maxlength="200">',
-      '      <button class="oq-reply" type="button" data-reply aria-label="让对方回一条" title="让对方回一条">' + replyIcon() + '</button>',
-      '      <button class="oq-send" type="submit" aria-label="发送" title="发送">' + sendIcon() + '</button>',
-      '    </form>',
+      '    <div class="oq-rowin">',
+      '      <button class="oq-plusbtn" type="button" data-act="plus" aria-label="更多">' + plusIcon() + '</button>',
+      '      <form class="oq-field" data-form>',
+      '        <input type="text" name="text" placeholder="发消息…" autocomplete="off" maxlength="200">',
+      '        <button class="oq-reply" type="button" data-reply aria-label="让对方回一条" title="让对方回一条">' + replyIcon() + '</button>',
+      '        <button class="oq-send" type="submit" aria-label="发送" title="发送">' + sendIcon() + '</button>',
+      '      </form>',
+      '    </div>',
       '    <div class="oq-tools">',
       '      <button class="oq-tool" type="button" data-act="voice" aria-label="语音">' + micIcon() + '</button>',
       '      <button class="oq-tool" type="button" data-act="image" aria-label="图片">' + imageIcon() + '</button>',
       '      <button class="oq-tool" type="button" data-act="camera" aria-label="相机">' + cameraIcon() + '</button>',
       '      <button class="oq-tool" type="button" data-act="emoji" aria-label="表情">' + stickerIcon() + '</button>',
-      '      <button class="oq-tool" type="button" data-act="plus" aria-label="更多">' + plusCircle() + '</button>',
       '    </div>',
       '    <div class="oq-panel" data-panel hidden></div>',
       '  </div>',
@@ -1609,10 +1612,6 @@
 
     host.querySelector('[data-profile]').addEventListener('click', () => {
       location.hash = '#/app/chat/char/' + c.id + '/edit';
-    });
-
-    host.querySelector('[data-menu]').addEventListener('click', () => {
-      location.hash = '#/app/chat/info/' + c.id;
     });
 
     const callBtn = host.querySelector('[data-call]');
@@ -1784,7 +1783,9 @@
           ['doc', '文档文件', fileIcon()],
           ['red', '红包', redIcon()],
           ['mphone', 'TA的手机', mobileIcon()],
-          ['loc', '位置', locIcon()]
+          ['loc', '位置', locIcon()],
+          ['info', '聊天信息', menuIcon()],
+          ['persona', '人设', contactIcon()]
         ].map((it) => '<button type="button" class="oq-grid-item" data-g="' + it[0] + '">' +
           '<span class="oq-grid-ic">' + it[2] + '</span><b>' + it[1] + '</b></button>').join('');
       }
@@ -1836,6 +1837,11 @@
         openPhone();
       } else if (k === 'loc') {
         openLoc();
+      } else if (k === 'info') {
+        location.hash = '#/app/chat/info/' + id;
+      } else if (k === 'persona') {
+        if (window.MiyaChatPlus && MiyaChatPlus.openPersona) MiyaChatPlus.openPersona(id);
+        else Miya.toast('人设模块没加载');
       }
     });
 
@@ -2843,7 +2849,11 @@
       });
     }
 
-    if (c.chatBg) log.style.backgroundImage = 'url("' + c.chatBg + '")';
+    const th = host.querySelector('.oq-thread');
+    if (th && c.chatBg) {
+      th.classList.add('is-wall');
+      th.style.backgroundImage = 'url("' + c.chatBg + '")';
+    }
 
     renderLog();
 

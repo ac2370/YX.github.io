@@ -67,11 +67,11 @@
   const RULES = [
     '【聊天规则】',
     '1. 你正在用微信跟对方聊天，你在输入框里打字，发出去的只有消息气泡里的文字，除此以外什么都不发送。',
-    '2. 只能写要发出去的话。禁止心理描写、环境描写、动作描写、旁白；禁止括号；禁止星号；禁止任何 markdown 标记。',
-    '3. 一条消息独立成行，消息与消息之间空一行。本轮 1~3 条，每条不超过 20 个字。',
-    '4. 像真人打字：短句、口语，允许碎片化、允许只说半句，允许「嗯」「啊」「哦」「哈哈」「……」这类语气词。',
-    '5. 不要解释、不要总结、不要旁白式语气，不要写「角色名：」前缀，不要提你是 AI。',
-    '6. 不要复述对方刚说的话，不要每句都反问。不知道的就含糊带过，不要编造设定以外的身份和经历。'
+    '2. 只能写要发出去的话。不要写心理描写、环境描写、动作描写，不要写旁白，不要加括号、星号，不要用任何 markdown 标记。',
+    '3. 一条消息独立成行，消息与消息之间空一行。平时闲聊一轮 1~3 条，每条几个字到二十来字，像随手打字；遇上去解释一件事、安慰人、讲道理、吐槽一段经历，就把话说完，允许一条长到四五十个字，不要故意把句子砍碎。',
+    '4. 像真人打字：短句、口语，可以有「嗯」「啊」「哦」「哈哈」「……」这类语气词，也可以有「说实话」「你别嫌我啰嗦」这种口头衔接。',
+    '5. 顺着对方的话头往下接，可以接梗、轻轻调侃、说自己的情绪，不要每句都端着客服腔，也不要每句都用反问收尾。',
+    '6. 不知道的就含糊带过，不要编造设定以外的身份和经历，不要复述对方刚说过的话，不要提你是 AI、模型或任何产品名。'
   ].join('\n');
 
   /* 回复清理规则：跑在模型回包之后、落库之前。
@@ -89,7 +89,7 @@
     pieces: PIECES.map((p) => p.id),
     off: [],
     temperature: 0.9,
-    maxTokens: 400,
+    maxTokens: 800,
     regex: DEFAULT_REGEX
   };
 
@@ -170,6 +170,13 @@
   /* 预设归一：块顺序补齐、清掉已不存在的块；正则按 id 合并，缺的补默认 */
   function loadPreset() {
     const raw = Miya.store.get(PRESET_KEY, null) || {};
+    /* 一次性迁移：老默认 400 是「每条不超过 20 字」时代的预算，
+       规则放开后正文会变长，自动放宽到 800。只跑一次，之后你手动调过的值不再碰。 */
+    if (!raw._mt800 && typeof raw.maxTokens === 'number' && raw.maxTokens <= 400) {
+      raw.maxTokens = 800;
+      raw._mt800 = true;
+      Miya.store.set(PRESET_KEY, raw);
+    }
     const known = PIECES.map((p) => p.id);
     let pieces = Array.isArray(raw.pieces) ? raw.pieces.filter((id) => known.indexOf(id) >= 0) : [];
     known.forEach((id) => { if (pieces.indexOf(id) < 0) pieces.push(id); });
@@ -364,9 +371,10 @@
   /* ---------------- 时间块 ---------------- */
   const WEEK = ['星期日', '星期一', '星期二', '星期三', '星期四', '星期五', '星期六'];
 
-  /* 角色时区：空 = 跟随本机（SYSTEM）。非法值退回本机，不抛错 */
-  function zonedParts(tz) {
-    const d = new Date();
+  /* 角色时区：空 = 跟随本机（SYSTEM）。非法值退回本机，不抛错。
+     第二个参数给一个时间点，取「那个时刻」在角色时区里的年月日时分。 */
+  function zonedParts(tz, when) {
+    const d = (when instanceof Date) ? when : new Date();
     const fallback = {
       y: d.getFullYear(), mo: d.getMonth() + 1, day: d.getDate(),
       h: d.getHours(), mi: d.getMinutes(), wd: d.getDay()
@@ -391,14 +399,59 @@
     }
   }
 
-  function timeText(tz) {
+  /* 把一个时间点说成人话：今天 21:03 / 昨天 21:03 / 3 天前 21:03 */
+  function stampText(ts, tz) {
+    if (!ts) return '';
+    const now = zonedParts(tz);
+    const then = zonedParts(tz, new Date(ts));
+    const a = new Date(now.y, now.mo - 1, now.day).getTime();
+    const b = new Date(then.y, then.mo - 1, then.day).getTime();
+    const days = Math.round((a - b) / 86400000);
+    const hm = ('0' + then.h).slice(-2) + ':' + ('0' + then.mi).slice(-2);
+    if (days <= 0) return '今天 ' + hm;
+    if (days === 1) return '昨天 ' + hm;
+    if (days === 2) return '前天 ' + hm;
+    if (days < 7) return days + ' 天前 ' + hm;
+    return then.mo + '月' + then.day + '日 ' + hm;
+  }
+
+  /* 一段时间说成人话：刚刚 / 12 分钟 / 3 小时 40 分钟 / 2 天 5 小时 */
+  function gapText(ms) {
+    const mi = Math.floor(Math.max(0, ms) / 60000);
+    if (mi < 1) return '刚刚';
+    if (mi < 60) return mi + ' 分钟';
+    const h = Math.floor(mi / 60);
+    const mm = mi % 60;
+    if (h < 24) return h + ' 小时' + (mm ? ' ' + mm + ' 分钟' : '');
+    const dd = Math.floor(h / 24);
+    const rh = h % 24;
+    return dd + ' 天' + (rh ? ' ' + rh + ' 小时' : '');
+  }
+
+  function timeText(tz, character) {
     const t = zonedParts(tz);
     const h = t.h;
     const phase = h < 5 ? '凌晨' : h < 8 ? '早上' : h < 11 ? '上午'
       : h < 13 ? '中午' : h < 17 ? '下午' : h < 19 ? '傍晚' : h < 23 ? '晚上' : '深夜';
     const hm = ('0' + h).slice(-2) + ':' + ('0' + t.mi).slice(-2);
-    return '【当前时间】\n' + t.y + '年' + t.mo + '月' + t.day + '日 ' +
-      WEEK[t.wd] + ' ' + hm + '（' + phase + '）';
+    const out = ['【当前时间】',
+      t.y + '年' + t.mo + '月' + t.day + '日 ' + WEEK[t.wd] + ' ' + hm + '（' + phase + '）'];
+
+    /* 上一句是几点发的、隔了多久：让「这几天、这几个小时」真的进到它的判断里 */
+    const list = (character && character.messages) || [];
+    let last = null;
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (list[i] && list[i].ts) { last = list[i]; break; }
+    }
+    if (last) {
+      const gap = Date.now() - last.ts;
+      out.push(gap > 90 * 1000
+        ? '你们上一句是 ' + stampText(last.ts, tz) + ' 发的，到现在过了 ' + gapText(gap) + '。'
+        : '你们正在连着聊，上一句就在刚才。');
+    }
+
+    out.push('时间是真实的：回话要跟它咬得上——凌晨别问「吃午饭了吗」，隔了一整天才开口，就别装成刚聊完。');
+    return out.join('\n');
   }
 
   /* ---------------- 组装 ---------------- */
@@ -410,7 +463,6 @@
     const preset = loadPreset();
     const name = character && character.name ? character.name : '一个人';
     const me = userName || '我';
-    const now = new Date();
     const tz = (character && character.timeZone) || '';
     const tp = zonedParts(tz);
     const ctx = {
@@ -419,7 +471,7 @@
       description: (character && character.persona) || '',
       personality: (character && character.personality) || '',
       time: ('0' + tp.h).slice(-2) + ':' + ('0' + tp.mi).slice(-2),
-      weekday: WEEK[now.getDay()]
+      weekday: WEEK[tp.wd]
     };
 
     const slot = resolveBinding(character && character.id);
@@ -490,7 +542,7 @@
       thinking: thinkOn ? THINKING : '',
       world_after: after.map((x) => x.text).join('\n\n'),
       relations: rel ? '【世界】\n' + rel : '',
-      time: (gs.timeAware === false) ? '' : timeText(tz)
+      time: (gs.timeAware === false) ? '' : timeText(tz, character)
     };
 
     const sysParts = [];
@@ -500,7 +552,19 @@
       if (text) sysParts.push(text);
     });
 
-    const messages = [{ role: 'system', content: sysParts.join('\n\n') }].concat(history);
+    /* 最后几条带上「这条是几点发的」：隔了四个小时才回、凌晨三点还在聊，
+       这些都写在字面上，模型才接得住。再往前的历史不加，省 token。
+       顺便把 ts 之类的前端字段剥掉，发给上游的只有 role / content。 */
+    const TAIL = 8;
+    const head = history.slice(0, Math.max(0, history.length - TAIL))
+      .map((m) => ({ role: m.role, content: m.content }));
+    const tail = history.slice(-TAIL).map((m) => {
+      const body = { role: m.role, content: m.content };
+      if (m && m.ts) body.content = '[' + stampText(m.ts, tz) + '] ' + (m.content || '');
+      return body;
+    });
+
+    const messages = [{ role: 'system', content: sysParts.join('\n\n') }].concat(head, tail);
 
     /* at_depth：插进对话历史，depth=0 表示紧贴最后一条之前 */
     atDepth.forEach((item) => {
@@ -550,11 +614,19 @@
       text = text.replace(ms[0], '');
     }
 
-    /* 内心只吃到行尾：宁可少收一句，也不能把后面的正文吞进来 */
-    const mi = text.match(/[\[【]内心[\]】]\s*([^\n]*)/);
-    if (mi) {
-      inner = mi[1].trim();
-      text = text.replace(mi[0], '');
+    /* 内心两种写法都认：一种是 [内心]…[/内心] 的块（活人感契约要求的），
+       一种是老的单行 [内心]xxx。块要先试，不然 [/内心] 会漏下来粘在正文里。 */
+    const miBlock = text.match(/[\[【]内心[\]】]([\s\S]*?)[\[【]\/内心[\]】]/);
+    if (miBlock) {
+      inner = miBlock[1].trim();
+      text = text.replace(miBlock[0], '');
+    } else {
+      /* 单行版只吃到行尾：宁可少收一句，也不能把后面的正文吞进来 */
+      const mi = text.match(/[\[【]内心[\]】]\s*([^\n]*)/);
+      if (mi) {
+        inner = mi[1].trim();
+        text = text.replace(mi[0], '');
+      }
     }
 
     return {
@@ -589,6 +661,8 @@
     isActivated: isActivated,
     formatRelations: formatRelations,
     timeText: timeText,
+    stampText: stampText,
+    gapText: gapText,
     zonedParts: zonedParts,
     askClean: applyClean,
     applyClean: applyClean,

@@ -666,7 +666,7 @@
     bindMeHead();
     host.className = 'app-page oq-host';
     host.innerHTML = [
-      '<div class="oq-app">',
+      '<div class="oq-app oq-home-page">',
       headHTML(),
       '<div class="oq-search">' + searchIcon() +
         '<input type="text" data-filter placeholder="搜索" value="' + esc(filterText) + '">' +
@@ -809,28 +809,6 @@
         if (!out) { try { out = cv.toDataURL('image/jpeg', steps[i][1]); } catch (e2) { out = ''; } }
         if (out && out.length < 700000) break;
       }
-      URL.revokeObjectURL(url);
-      cb(out);
-    };
-    img.onerror = function () { URL.revokeObjectURL(url); cb(''); };
-    img.src = url;
-  }
-
-  function fileToCallImage(file, cb) {
-    const img = new Image();
-    const url = URL.createObjectURL(file);
-    img.onload = function () {
-      const max = 1024;
-      const scale = Math.min(1, max / Math.max(img.width, img.height));
-      const w = Math.max(1, Math.round(img.width * scale));
-      const h = Math.max(1, Math.round(img.height * scale));
-      const cv = document.createElement('canvas');
-      cv.width = w;
-      cv.height = h;
-      cv.getContext('2d').drawImage(img, 0, 0, w, h);
-      let out = '';
-      try { out = cv.toDataURL('image/webp', 0.8); } catch (e) { out = ''; }
-      if (!out) { try { out = cv.toDataURL('image/jpeg', 0.8); } catch (e2) { out = ''; } }
       URL.revokeObjectURL(url);
       cb(out);
     };
@@ -1517,7 +1495,6 @@
       '      <span class="oq-thd-name"><i class="oq-thd-dot' + (c.online === false ? ' is-off' : '') + '"></i>' + esc(c.note || c.name) + '</span>',
       '    </div>',
       '    <div class="oq-thd-end">',
-      '      <button class="oq-thd-btn" type="button" data-call aria-label="语音通话">' + phoneIcon() + '</button>',
       '    </div>',
       '  </header>',
       '  <div class="oq-log" data-log></div>',
@@ -1612,13 +1589,6 @@
 
     host.querySelector('[data-profile]').addEventListener('click', () => {
       location.hash = '#/app/chat/char/' + c.id + '/edit';
-    });
-
-    const callBtn = host.querySelector('[data-call]');
-    if (callBtn) callBtn.addEventListener('click', () => {
-      if (c.blocked) { Miya.toast('你已把 TA 拉黑'); return; }
-      if (window.Miya && Miya.Call) Miya.Call.pick(c.id);
-      else Miya.toast('通话模块没加载');
     });
 
     /* ============ 输入栏：五个图标都真跑 ============ */
@@ -2996,31 +2966,6 @@
       c.chatBg ? '    <button class="ci-row is-danger" type="button" data-act="clearbg"><span class="ci-label">清除背景</span></button>' : '',
       '  </div>',
 
-      '  <p class="ci-title">通话</p>',
-      '  <div class="ci-group">',
-      ciToggle('callAuto', '通话时自动搭话', c.callAuto !== false),
-      ciToggle('callMic', '通话可以使用麦克风', c.callMic !== false),
-      ciToggle('callCam', '视频通话可以使用摄像头', c.callCam !== false),
-      '  </div>',
-
-      '  <div class="ci-group">',
-      '    <label class="ci-row">',
-      '      <span class="ci-label">视频画面 · 对方</span>',
-      '      <span class="ci-value">' + (c.callVideoPeer ? '点击更换' : '选择图片') + '</span>',
-      '      <span class="ci-thumb"' + (c.callVideoPeer ? ' style="background-image:url(\'' + c.callVideoPeer + '\')"' : '') + '></span>',
-      '      <input type="file" accept="image/*" data-vpeer hidden>',
-      '    </label>',
-      '    <label class="ci-row">',
-      '      <span class="ci-label">视频画面 · 我</span>',
-      '      <span class="ci-value">' + (c.callVideoSelf ? '点击更换' : '选择图片') + '</span>',
-      '      <span class="ci-thumb"' + (c.callVideoSelf ? ' style="background-image:url(\'' + c.callVideoSelf + '\')"' : '') + '></span>',
-      '      <input type="file" accept="image/*" data-vself hidden>',
-      '    </label>',
-      '  </div>',
-      (c.callVideoPeer || c.callVideoSelf)
-        ? '  <div class="ci-group"><button class="ci-row is-danger" type="button" data-act="clearvideo"><span class="ci-label">清除视频画面</span></button></div>'
-        : '',
-
       '  <p class="ci-title">世界</p>',
       '  <div class="ci-group">',
       '    <button class="ci-row" type="button" data-act="books"><span class="ci-label">世界书</span>',
@@ -3171,9 +3116,6 @@
         if (key === 'status') Miya.toast(on ? 'TA 会带上心情和内心' : '已关掉状态与内心');
         if (key === 'thinking') Miya.toast(on ? '每轮会先想一遍再回' : '已关掉思维链');
         if (key === 'typewriter') Miya.toast(on ? '回复会一个字一个字出来' : '回复会整段出现');
-        if (key === 'callAuto') Miya.toast(on ? '电话里安静太久 TA 会自己开口' : '已关掉自动搭话');
-        if (key === 'callMic') Miya.toast(on ? '通话时第一次用麦克风会再问一次' : '通话时不会用麦克风，只能打字');
-        if (key === 'callCam') Miya.toast(on ? '视频通话时可以开摄像头' : '视频通话只显示上传的画面');
 
         if (key === 'nudgeOn') {
           if (on) {
@@ -3250,23 +3192,6 @@
       });
     }
 
-    /* 视频通话画面：对方铺满、自己挂小窗 */
-    [['[data-vpeer]', 'callVideoPeer', '对方画面'], ['[data-vself]', 'callVideoSelf', '我的画面']].forEach((pair) => {
-      const input = host.querySelector(pair[0]);
-      if (!input) return;
-      input.addEventListener('change', () => {
-        const f = input.files && input.files[0];
-        if (!f) return;
-        Miya.toast('正在处理图片…');
-        fileToCallImage(f, (url) => {
-          if (!url) { Miya.toast('这张图读不了'); return; }
-          patch((t) => { t[pair[1]] = url; });
-          Miya.toast(pair[2] + '换好了');
-          paintInfo(host);
-        });
-      });
-    });
-
     Miya.$$('[data-book]', host).forEach((el) => {
       el.addEventListener('change', () => {
         const all = Miya.$$('[data-book]', host);
@@ -3342,13 +3267,6 @@
         if (act === 'clearbg') {
           patch((t) => { t.chatBg = ''; });
           Miya.toast('背景已清掉');
-          paintInfo(host);
-          return;
-        }
-
-        if (act === 'clearvideo') {
-          patch((t) => { t.callVideoPeer = ''; t.callVideoSelf = ''; });
-          Miya.toast('视频画面已清掉');
           paintInfo(host);
           return;
         }

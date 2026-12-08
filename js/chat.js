@@ -879,10 +879,11 @@
     if (!bgDBPromise) {
       bgDBPromise = new Promise((resolve, reject) => {
         if (!window.indexedDB) { reject(new Error('no_idb')); return; }
-        const req = indexedDB.open(BG_DB, 1);
+        const req = indexedDB.open(BG_DB, 2);
         req.onupgradeneeded = () => {
           const db = req.result;
           if (!db.objectStoreNames.contains('bg')) db.createObjectStore('bg', { keyPath: 'id' });
+          if (!db.objectStoreNames.contains('media')) db.createObjectStore('media', { keyPath: 'id' });
         };
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => reject(req.error || new Error('idb_open_failed'));
@@ -925,6 +926,45 @@
       tx.oncomplete = () => resolve(true);
       tx.onerror = () => reject(tx.error || new Error('idb_delete_failed'));
     }));
+  }
+
+  /* 现实桥回来的截图也走 IndexedDB。聊天记录仍只存一个 imgId，
+     不然一张截图就能把 localStorage 顶爆，跟背景图是同一个坑。 */
+  const mediaCache = Object.create(null);
+  function mediaGet(id) {
+    if (id in mediaCache) return Promise.resolve(mediaCache[id]);
+    return bgDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction('media', 'readonly');
+      const r = tx.objectStore('media').get(id);
+      r.onsuccess = () => {
+        const v = (r.result && r.result.data) || '';
+        mediaCache[id] = v;
+        resolve(v);
+      };
+      r.onerror = () => reject(r.error || new Error('idb_read_failed'));
+    }));
+  }
+  function mediaPut(id, dataUrl) {
+    mediaCache[id] = dataUrl;
+    return bgDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction('media', 'readwrite');
+      tx.objectStore('media').put({ id: id, data: dataUrl, at: Date.now() });
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error || new Error('idb_write_failed'));
+      tx.onabort = () => reject(tx.error || new Error('idb_write_aborted'));
+    }));
+  }
+  function hydrateMedia(rootEl) {
+    if (!rootEl) return;
+    const nodes = rootEl.querySelectorAll('img[data-media]');
+    if (!nodes.length) return;
+    nodes.forEach((el) => {
+      const key = el.getAttribute('data-media');
+      if (!key) return;
+      mediaGet(key).then((url) => {
+        if (url && el.isConnected) el.src = url;
+      }).catch(() => {});
+    });
   }
 
   function fileToCallImage(file, cb) {
@@ -1685,6 +1725,7 @@
         });
       }
       log.innerHTML = parts.join('');
+      hydrateMedia(log);
       log.scrollTop = log.scrollHeight;
 
       /* 通话挂断后要刷新这一页（通话层不在路由里） */
@@ -2857,27 +2898,67 @@
         row.innerHTML = '<div class="oq-sys">正在让你 iPhone 运行「' + esc(tName) + '」…</div>';
         log.appendChild(row);
         log.scrollTop = log.scrollHeight;
-        let out = '';
+        let out = { text: '', image: '', id: '' };
         let ok = true;
         try {
-          out = await Miya.Bridge.call(tName, toolCall.args || {}, {
+          const rawOut = await Miya.Bridge.call(tName, toolCall.args || {}, {
             onStatus: function (s) {
               const box = row.querySelector('.oq-sys');
               if (box) box.textContent = s;
             }
           });
+          out = (rawOut && typeof rawOut === 'object')
+            ? { text: String(rawOut.text || ''), image: String(rawOut.image || ''), id: String(rawOut.id || '') }
+            : { text: String(rawOut || ''), image: '', id: '' };
         } catch (e) {
           ok = false;
-          out = (e && e.message) ? e.message : '没有回传';
+          out = { text: (e && e.message) ? e.message : '没有回传', image: '', id: '' };
         }
         if (row.parentNode) row.parentNode.removeChild(row);
-        messages.push({
-          role: 'user',
-          content: '（现实桥结果，不是主人发的消息）\n工具「' + tName + '」' +
-            (ok ? '返回：' : '失败：') + String(out || '').slice(0, 1500) +
-            '\n（按这个结果自然接着回复；不要再写工具标记，也不要把这段当成主人说的话。）'
-        });
+
+        /* 工具回了截图：先落一条图片气泡，存 IndexedDB，聊天记录里只留 imgId */
+        let shot = '';
+        if (ok && out.image) {
+          const mid = 'tool_' + (out.id || Date.now());
+          try {
+            await mediaPut(mid, out.image);
+            commit((tt) => tt.messages.push({
+              from: 'them', type: 'image', imgId: mid,
+              t: nowText(), ts: Date.now(), tool: tName
+            }));
+            log.scrollTop = log.scrollHeight;
+            shot = out.image;
+          } catch (e) {
+            Miya.toast('截图没存下（手机存储满了）');
+          }
+        }
+
+        const noteHead = '（现实桥结果，不是主人发的消息）\n工具「' + tName + '」';
+        const noteText = noteHead +
+          (ok ? '返回：' : '失败：') + String(out.text || '').slice(0, 1500) +
+          (shot ? '\n（这次还回了一张截图，已经显示在聊天里。先看清图里是什么，再按图里的内容自然接着回复。）' : '') +
+          '\n（按这个结果自然接着回复；不要再写工具标记，也不要把这段当成主人说的话。）';
+        let content = noteText;
+        let vision = '';
+        if (shot) {
+          vision = await shrinkImage(shot, VISION_MAX);
+          if (vision) {
+            content = [
+              { type: 'text', text: noteText },
+              { type: 'image_url', image_url: { url: vision } }
+            ];
+          }
+        }
+        messages.push({ role: 'user', content: content });
         let r2 = await askAI(messages, sampling);
+        /* 上游不吃图：退回纯文字，明确告诉它没看到图，别让它假装看过 */
+        if (shot && r2 && r2.error === 'upstream_error') {
+          messages[messages.length - 1] = {
+            role: 'user',
+            content: noteText + '\n（截图没有成功传给模型，你看不到图；不要假装看过，按文字结果回。）'
+          };
+          r2 = await askAI(messages, sampling);
+        }
         if (r2 && r2.reply) r2.reply = stripToolCall(r2.reply);
         result = r2 || { error: 'empty_reply' };
         usedStream = false;
@@ -3839,7 +3920,9 @@
         '</div>'
       ].join('');
     } else if (m.type === 'image') {
-      inner = '<div class="oq-bubble is-img"><img src="' + esc(m.img || '') + '" alt=""></div>';
+      const ph = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+      inner = '<div class="oq-bubble is-img"><img src="' + esc(m.img || ph) + '"' +
+        (m.imgId ? ' data-media="' + esc(m.imgId) + '"' : '') + ' alt=""></div>';
     } else if (m.type === 'sticker') {
       inner = '<div class="oq-bubble is-stk"><img src="' + esc(m.img || '') + '" alt=""></div>';
     } else if (m.type === 'file') {
@@ -4061,6 +4144,7 @@
       const wait = Number(t.timeout) || 60;
       return '- ' + t.name + '：' + (String(t.desc || '').trim() || '没有写用途') +
         (keys.length ? '；参数：' + keys.join('、') : '；没有参数') +
+        (t.result === 'image' ? '；会回一张截图，你能直接看到' : '') +
         '；最多等 ' + (wait >= 60 ? Math.round(wait / 60) + ' 分钟' : wait + ' 秒');
     }).join('\n');
     return [

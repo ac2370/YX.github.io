@@ -8520,7 +8520,7 @@ html.is-night html.is-night .oq-field-row input::placeholder{color:#c8ccd2;}
 html.is-night html.is-night .arc-facts input::placeholder{color:#c8ccd2;}
 html.is-night html.is-night .arc-tagline input::placeholder{color:#c8ccd2;}
 html.is-night html.is-night .arc-block textarea::placeholder,
-.arc-ta::placeholder{color:#c8ccd2;}
+html.is-night html.is-night .arc-ta::placeholder{color:#c8ccd2;}
 html.is-night html.is-night .oq-red-amt input::placeholder{color:#c8ccd2;}
 html.is-night html.is-night .dy-cdot{color:#c8ccd2;}
 html.is-night html.is-night .dy-in-title::placeholder{color:#c8ccd2;}
@@ -8594,7 +8594,7 @@ html.is-night .arc-dialog p{color:#e9e9ec;}
 html.is-night .arc-dialog span{color:#e9e9ec;}
 html.is-night .wb-mini.is-danger{color:#e9e9ec;}
 html.is-night .wb-btn.is-danger,
-.wb-btn.ghost.is-danger{color:#e9e9ec;}
+html.is-night .wb-btn.ghost.is-danger{color:#e9e9ec;}
 html.is-night .ci-hero-main b{color:#e9e9ec;}
 html.is-night .ci-hero-main span{color:#e9e9ec;}
 html.is-night .ci-value{color:#e9e9ec;}
@@ -8731,12 +8731,12 @@ html.is-night .cal-gap i{background:#2a2a2e;}
 html.is-night .dv-nav-btn:active{background:#2a2a2e;}
 html.is-night .avatar[data-photo]:focus-visible{outline:none;box-shadow:0 0 0 2px rgba(255,255,255,.08), 0 0 0 3px rgba(120,126,132,.5);}
 html.is-night .avatar-a[data-photo]::after,
-.avatar-b[data-photo]::after{color:rgba(233,233,236,0.55);}
+html.is-night .avatar-b[data-photo]::after{color:rgba(233,233,236,0.55);}
 html.is-night .wx-blank{color:rgba(233,233,236,0.55);}
 html.is-night .avatar-b,
-.avatar-b2,
-.avatar-b3,
-.avatar-b4{background:radial-gradient(circle at 36% 30%, #1c1c1e 0%, #323237 42%, #43434a 78%, #43434a 100%);}
+html.is-night .avatar-b2,
+html.is-night .avatar-b3,
+html.is-night .avatar-b4{background:radial-gradient(circle at 36% 30%, #1c1c1e 0%, #323237 42%, #43434a 78%, #43434a 100%);}
 html.is-night .icon-btn{border-radius:50%;border:1px solid var(--edge);background:linear-gradient(150deg, rgba(255,255,255,0.06), rgba(255,255,255,0.04));color:var(--ink);box-shadow:0 6px 14px -10px rgba(38,42,46,.7), inset 0 1px 0 rgba(255,255,255,.08);}
 html.is-night .th-quit{border-radius:50%;border:1px solid var(--edge);background:linear-gradient(150deg, rgba(255,255,255,0.06), rgba(255,255,255,0.04));color:var(--ink);box-shadow:0 6px 14px -10px rgba(38,42,46,.7), inset 0 1px 0 rgba(255,255,255,.08);}
 html.is-night #splash-screen{background:linear-gradient(178deg,#1f1f22,#2a2a2e 55%,#323237);}
@@ -8750,9 +8750,9 @@ html.is-night .fs-cancel:active{background:#232327;}
 html.is-night .dy-hr{background:#232327;}
 html.is-night .th-sheet-cancel:active{background:#232327;}
 html.is-night body.is-opaque .icon,
-body.is-opaque .capsule,
-body.is-opaque #dock,
-body.is-opaque .glass-card{background:#18181a;}
+html.is-night body.is-opaque .capsule,
+html.is-night body.is-opaque #dock,
+html.is-night body.is-opaque .glass-card{background:#18181a;}
 html.is-night .oq-pool-item:active{background:#18181a;}
 html.is-night .th-live:active{background:#18181a;}
 html.is-night .th-play:active{background:#18181a;}
@@ -8774,7 +8774,7 @@ html.is-night .widget-anniv:hover{box-shadow:0 20px 34px -18px rgba(38,42,46,.6)
 html.is-night .icon{border-radius:16px;color:#e9e9ec;background:linear-gradient(150deg, rgba(255,255,255,0.06), rgba(255,255,255,0.04));border:1px solid rgba(255,255,255,.08);box-shadow:0 9px 18px -12px rgba(38,42,46,.7), inset 0 1px 0 rgba(255,255,255,.08);}
 html.is-night .icon::after{border-radius:inherit;background:linear-gradient(135deg, rgba(255,255,255,0.06), rgba(255,255,255,0.04) 46%, rgba(255,255,255,0.04) 60%);}
 html.is-night .app:hover .icon,
-.dock-item:hover .icon{box-shadow:0 16px 26px -14px rgba(38,42,46,.75), inset 0 1px 0 rgba(255,255,255,.08);}
+html.is-night .dock-item:hover .icon{box-shadow:0 16px 26px -14px rgba(38,42,46,.75), inset 0 1px 0 rgba(255,255,255,.08);}
 html.is-night .capsule{border-radius:999px;background:linear-gradient(118deg, rgba(255,255,255,0.06), rgba(255,255,255,0.04));border:1px solid rgba(255,255,255,.08);box-shadow:var(--shadow-soft), inset 0 1px 0 rgba(255,255,255,.08);}
 html.is-night .capsule:hover{box-shadow:0 18px 30px -18px rgba(38,42,46,.85), inset 0 1px 0 rgba(255,255,255,.08);}
 html.is-night #dock{border-radius:32px;background:linear-gradient(150deg, rgba(255,255,255,0.06), rgba(255,255,255,0.04));border:1px solid rgba(255,255,255,.08);box-shadow:0 22px 38px -24px rgba(34,38,42,.9), inset 0 1px 0 rgba(255,255,255,.08);}
@@ -8904,8 +8904,8 @@ html.is-night .dv-icon:active .dv-ic{background:rgba(255,255,255,0.04);}
 html.is-night html.is-night .wb-btn.ghost{background:rgba(255,255,255,0.04);}
 html.is-night html.is-night .st-item:active{background:rgba(255,255,255,0.04);}
 html.is-night html.is-night #app-view-container:has(.st-menu),
-#app-view-container:has(.st-card),
-#app-view-container:has(.st-about){background:rgba(255,255,255,0.04);}
+html.is-night html.is-night #app-view-container:has(.st-card),
+html.is-night html.is-night #app-view-container:has(.st-about){background:rgba(255,255,255,0.04);}
 html.is-night html.is-night .st-model:active{background:rgba(255,255,255,0.04);}
 html.is-night html.is-night .cal-cell.is-today .cal-dots i{background:rgba(255,255,255,0.04);}
 html.is-night html.is-night .dv-app:not(.is-dark) .dv-veil{background:rgba(255,255,255,0.04);}
@@ -8921,7 +8921,7 @@ html.is-night .arc-name input::placeholder{color:#aab0b7;}
 html.is-night .arc-facts input::placeholder{color:#aab0b7;}
 html.is-night .arc-tagline input::placeholder{color:#aab0b7;}
 html.is-night .arc-block textarea::placeholder,
-.arc-ta::placeholder{color:#aab0b7;}
+html.is-night .arc-ta::placeholder{color:#aab0b7;}
 html.is-night .arc-na{color:#aab0b7;}
 html.is-night .ci-arrow{color:#aab0b7;}
 html.is-night .oq-grid-item b{color:#aab0b7;}
@@ -9148,12 +9148,12 @@ html.is-night .arc-stamp{border:2px solid #2b2b30;color:#e9e9ec;}
 html.is-night .arc-name input{border:1px dashed #2b2b30;background:#18181a;color:#e9e9ec;outline:none;}
 html.is-night .arc-tagline input{border:1px dashed #2b2b30;background:#18181a;color:#e9e9ec;outline:none;}
 html.is-night .arc-block textarea,
-.arc-ta{border:1px dashed #2b2b30;background:#18181a;color:#e9e9ec;outline:none;}
+html.is-night .arc-ta{border:1px dashed #2b2b30;background:#18181a;color:#e9e9ec;outline:none;}
 html.is-night .arc-tzsearch input{border:1px dashed #2b2b30;background:#18181a;color:#e9e9ec;outline:none;}
 html.is-night .arc-facts > div{border-right:1px dashed #2b2b30;}
 html.is-night .arc-tags{border-right:1px dashed #2b2b30;}
 html.is-night .arc-facts b,
-.arc-facts input{border:0;background:transparent;color:#e9e9ec;outline:none;}
+html.is-night .arc-facts input{border:0;background:transparent;color:#e9e9ec;outline:none;}
 html.is-night .ci-search input{border:0;background:transparent;color:#e9e9ec;outline:none;}
 html.is-night .oq-red-amt input{border:0;background:transparent;color:#e9e9ec;outline:none;}
 html.is-night .oq-msearch input{border:0;background:transparent;color:#e9e9ec;outline:none;}
@@ -9188,15 +9188,15 @@ html.is-night .wb-back{border-radius:8px;border:1px solid var(--edge);background
 html.is-night .wb-txtbtn{border-radius:7px;border:1px solid rgba(0,0,0,.1);background:rgba(255,255,255,0.06);color:var(--ink-faint);}
 html.is-night .wb-form{border-radius:var(--r-card);background:rgba(255,255,255,0.06);border:1px solid var(--edge);}
 html.is-night .wb-form input[type="text"],
-.wb-form input[type="number"],
-.wb-form textarea,
-.wb-form select{border-radius:8px;border:1px solid rgba(0,0,0,.16);box-shadow:inset 0 1px 2px rgba(0,0,0,.03);background:#1c1c1e;color:var(--ink);outline:none;}
+html.is-night .wb-form input[type="number"],
+html.is-night .wb-form textarea,
+html.is-night .wb-form select{border-radius:8px;border:1px solid rgba(0,0,0,.16);box-shadow:inset 0 1px 2px rgba(0,0,0,.03);background:#1c1c1e;color:var(--ink);outline:none;}
 html.is-night .wb-btn{border-radius:10px;border:1px solid var(--edge);background:rgba(255,255,255,0.06);color:var(--ink);}
 html.is-night .wb-btn.ghost{background:rgba(255,255,255,0.06);}
 html.is-night .st-item:active{background:rgba(255,255,255,0.06);}
 html.is-night #app-view-container:has(.st-menu),
-#app-view-container:has(.st-card),
-#app-view-container:has(.st-about){background:rgba(255,255,255,0.06);}
+html.is-night #app-view-container:has(.st-card),
+html.is-night #app-view-container:has(.st-about){background:rgba(255,255,255,0.06);}
 html.is-night .st-model:active{background:rgba(255,255,255,0.06);}
 html.is-night .cal-cell.is-today .cal-dots i{background:rgba(255,255,255,0.06);}
 html.is-night .cal-busy{background:rgba(255,255,255,0.06);}

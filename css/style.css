@@ -8066,11 +8066,23 @@ border-radius:24px 24px 0 0;background:#fff;color:#1c1c1e;
   -webkit-mask-image:linear-gradient(180deg,transparent 0%,#000 46%,#000 100%);
   mask-image:linear-gradient(180deg,transparent 0%,#000 46%,#000 100%);}
 .oq-sct-blur{position:absolute;inset:0;
-  -webkit-backdrop-filter:blur(18px) saturate(125%);backdrop-filter:blur(18px) saturate(125%);}
+  -webkit-backdrop-filter:blur(18px) saturate(125%);backdrop-filter:blur(18px) saturate(125%);
+  /* iOS 上父层的 mask 不一定裁得住 backdrop-filter，模糊层自己也裁一遍，避免出现硬边方块 */
+  -webkit-mask-image:inherit;mask-image:inherit;}
 .oq-sct-tint{position:absolute;inset:0;transition:background .25s ease;}
 .oq-sct-t .oq-sct-tint{background:linear-gradient(180deg,rgba(243,244,248,.92) 0%,rgba(243,244,248,.72) 55%,rgba(243,244,248,0) 100%);}
+.oq-thread.is-scrolled .oq-sct-t{
+  -webkit-mask-image:linear-gradient(180deg,#000 0%,#000 97%,transparent 100%);
+  mask-image:linear-gradient(180deg,#000 0%,#000 97%,transparent 100%);
+}
+.oq-thread.is-scrolled .oq-sct-t .oq-sct-tint{
+  background:linear-gradient(180deg,rgba(243,244,248,.99) 0%,rgba(243,244,248,.94) 62%,rgba(243,244,248,0) 100%);
+}
 .oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(243,244,248,0) 0%,rgba(243,244,248,.5) 50%,rgba(243,244,248,.9) 100%);}
 .oq-thread.is-wall .oq-sct-t .oq-sct-tint{background:linear-gradient(180deg,rgba(12,9,7,.6) 0%,rgba(12,9,7,.45) 55%,rgba(12,9,7,0) 100%);}
+.oq-thread.is-wall.is-scrolled .oq-sct-t .oq-sct-tint{
+  background:linear-gradient(180deg,rgba(12,9,7,.95) 0%,rgba(12,9,7,.94) 80%,rgba(12,9,7,.86) 92%,rgba(12,9,7,.5) 100%);
+}
 .oq-thread.is-wall .oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(12,9,7,0) 0%,rgba(12,9,7,.42) 45%,rgba(12,9,7,.88) 100%);}
 
 /* ---- 顶栏：左返回胶囊 · 中间头像+名字胶囊 · 右通话 ---- */
@@ -9507,8 +9519,11 @@ html.is-night .mk-mini.is-on{border-color:transparent;background:#232327;color:#
 html.is-night .mk-empty{color:#e9e9ec;border-radius:18px;border:1px dashed #2b2b30;}
 html.is-night .mk-frame{border:0;background:#1c1c1e;}
 html.is-night .mk-sheet{border-radius:24px 24px 0 0;background:#1c1c1e;color:#e9e9ec;box-shadow:0 -14px 44px -22px rgba(0,0,0,.55);}
-html.is-night .oq-sct-t .oq-sct-tint{background:linear-gradient(180deg,rgba(255,255,255,0.06) 0%,rgba(255,255,255,0.06) 55%,rgba(255,255,255,0.04) 100%);}
-html.is-night .oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(255,255,255,0.04) 0%,rgba(255,255,255,0.06) 50%,rgba(255,255,255,0.06) 100%);}
+html.is-night .oq-sct-t .oq-sct-tint{background:linear-gradient(180deg,rgba(31,31,34,.92) 0%,rgba(31,31,34,.72) 55%,rgba(31,31,34,0) 100%);}
+html.is-night .oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(31,31,34,0) 0%,rgba(31,31,34,.5) 50%,rgba(31,31,34,.9) 100%);}
+html.is-night .oq-thread.is-scrolled .oq-sct-t .oq-sct-tint{
+  background:linear-gradient(180deg,rgba(31,31,34,.99) 0%,rgba(31,31,34,.94) 62%,rgba(31,31,34,0) 100%);
+}
 html.is-night .oq-thd-ava{box-shadow:0 2px 8px rgba(0,0,0,.1),0 0 0 .5px rgba(255,255,255,.08);}
 html.is-night .oq-thd-dot{border-radius:50%;background:#43434a;box-shadow:0 0 0 2px rgba(76,208,126,.2);}
 html.is-night .oq-thd-dot.is-off{background:#43434a;box-shadow:none;}
@@ -9627,8 +9642,6 @@ html.is-night html.is-night .dv-psex{color:#aab0b7;border:1px solid #2b2b30;bord
 html.is-night html.is-night .dv-tileph{border-radius:11px;background:linear-gradient(150deg,#1f1f22,#2a2a2e);color:#c8ccd2;}
 html.is-night html.is-night .dv-clear{border:1px solid #2b2b30;border-radius:14px;background:#1c1c1e;color:#aab0b7;}
 html.is-night html.is-night .mk-mini.is-on{border-color:transparent;background:#232327;color:#aab0b7;}
-html.is-night html.is-night .oq-sct-t .oq-sct-tint{background:linear-gradient(180deg,rgba(255,255,255,0.04) 0%,rgba(255,255,255,0.04) 55%,rgba(255,255,255,0.04) 100%);}
-html.is-night html.is-night .oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(255,255,255,0.04) 0%,rgba(255,255,255,0.04) 50%,rgba(255,255,255,0.04) 100%);}
 html.is-night html.is-night .oq-day,
 html.is-night .oq-sys{background:rgba(255,255,255,0.04);color:#c8ccd2;}
 html.is-night html.is-night .st-segbtn.is-on{background:#2a2a2e;border-color:#2b2b30;color:#e9e9ec;}

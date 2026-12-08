@@ -63,6 +63,13 @@
     if (!d || typeof d !== 'object') d = blank();
     if (!Array.isArray(d.events)) d.events = [];
     if (!Array.isArray(d.actions)) d.actions = [];
+    d.actions.forEach(function (a) {
+      if (typeof a.desc !== 'string') a.desc = String(a.input || '');
+      if (typeof a.params !== 'string') a.params = '';
+      if (!a.result) a.result = 'text';
+      a.timeout = Math.max(15, Math.min(900, Number(a.timeout) || 60));
+      if (!a.trigger) a.trigger = 'notice';
+    });
     if (!d.token) d.token = genToken();
     return d;
   }
@@ -445,17 +452,17 @@
           '<div class="br-act">',
           '  <span class="br-act-ic">' + IC.bolt + '</span>',
           '  <span class="br-act-main">',
-          '    <b>' + esc(a.name || '未命名动作') + '</b>',
-          '    <em>' + esc(a.shortcut || '没填快捷指令名') + '</em>',
+          '    <b>' + esc(a.name || '未命名工具') + '</b>',
+          '    <em>' + esc(a.desc || a.shortcut || '没写用途，角色不会主动用它') + '</em>',
           '  </span>',
           '  <button class="br-mini" type="button" data-run="' + esc(a.id) + '">运行</button>',
           '  <button class="br-act-more" type="button" data-act="' + esc(a.id) + '" aria-label="设置">⋯</button>',
           '</div>'
         ].join('');
       }).join('')
-      : '<div class="br-empty is-sm"><span>还没有动作。建一个，点运行就会跳到 iPhone 的快捷指令。</span></div>';
+      : '<div class="br-empty is-sm"><span>还没有工具。建一个，角色聊天时就能让你 iPhone 去做事；点「运行」也可以自己先试。</span></div>';
 
-    return list + '<button class="br-new" type="button" data-newact>' + IC.plus + '新建一个快捷动作</button>';
+    return list + '<button class="br-new" type="button" data-newact>' + IC.plus + '新建一个工具</button>';
   }
 
   function pushDesc() {
@@ -485,7 +492,7 @@
       '</button>',
       '<div class="br-sec">信号' + (S.data.events.length ? '<i>' + S.data.events.length + '</i>' : '') + '</div>',
       eventListHTML(),
-      '<div class="br-sec">快捷动作</div>',
+      '<div class="br-sec">工具（让角色动手）</div>',
       actListHTML(),
       '<p class="br-foot">iPhone 只能推、不能读。信号由快捷指令主动上传，小手机每 20 秒来取一次。</p>',
       '</div>',
@@ -553,7 +560,7 @@
       '  <button class="br-btn" type="button" data-copy="' + esc(String(e.payload || '')) + '">复制正文</button>',
       '  <button class="br-btn is-danger" type="button" data-delev>删掉这条</button>',
       '</div>',
-      '<p class="br-foot">想让它接着做点什么，就在下面挂一个快捷动作，点运行会跳到 iPhone。</p>',
+      '<p class="br-foot">想让它接着做点什么，就在下面挂一个工具，点运行会跳到 iPhone。</p>',
       actListHTML(),
       '</div>',
       '</div>'
@@ -561,21 +568,35 @@
   }
 
   function actHTML() {
-    var a = S.draft || { name: '', shortcut: '', input: '', mode: 'text' };
+    var a = S.draft || { name: '', shortcut: '', desc: '', params: '', timeout: 60, result: 'text', trigger: 'notice' };
+    var tos = [30, 60, 120, 300, 600];
     return [
       '<div class="br-app">',
-      sheetHead(a.id ? '改快捷动作' : '新建快捷动作'),
+      sheetHead(a.id ? '改工具' : '新建工具'),
       '<div class="br-scroll">',
-      '<label class="br-field"><span>名字</span>',
-      '  <input type="text" data-f="name" maxlength="24" value="' + esc(a.name) + '" placeholder="比如：记一笔">',
+      '<label class="br-field"><span>工具名（角色看到的名字）</span>',
+      '  <input type="text" data-f="name" maxlength="24" value="' + esc(a.name) + '" placeholder="比如：读剪贴板">',
       '</label>',
-      '<label class="br-field"><span>快捷指令名</span>',
-      '  <input type="text" data-f="shortcut" maxlength="40" value="' + esc(a.shortcut) + '" placeholder="要和 iPhone 上的一字不差">',
+      '<label class="br-field"><span>快捷指令名（要一字不差）</span>',
+      '  <input type="text" data-f="shortcut" maxlength="40" value="' + esc(a.shortcut) + '" placeholder="iPhone 上那条快捷指令的名字">',
       '</label>',
-      '<label class="br-field"><span>带过去的文字</span>',
-      '  <input type="text" data-f="input" maxlength="200" value="' + esc(a.input) + '" placeholder="可留空，支持 {event} 代正文">',
+      '<label class="br-field"><span>用途说明（角色判断的唯一依据）</span>',
+      '  <input type="text" data-f="desc" maxlength="160" value="' + esc(a.desc) + '" placeholder="比如：读取当前剪贴板里的文字。主人让你看复制了什么时用。">',
       '</label>',
-      '<div class="br-hint">短信数组会以文本形式交给快捷指令的「输入」，那边用「获取快捷指令的输入」就能拿到。</div>',
+      '<label class="br-field"><span>参数名（可留空，多个用逗号隔开）</span>',
+      '  <input type="text" data-f="params" maxlength="80" value="' + esc(a.params) + '" placeholder="比如 text，或 text,title">',
+      '</label>',
+      '<label class="br-field"><span>等回传</span>',
+      '  <select data-f="timeout">',
+      tos.map(function (t) {
+        return '<option value="' + t + '"' + (Number(a.timeout) === t ? ' selected' : '') + '>' +
+          (t < 60 ? t + ' 秒' : t / 60 + ' 分钟') + '</option>';
+      }).join(''),
+      '  </select>',
+      '</label>',
+      '<div class="br-hint">结果类型：文本（这一版只做文本）。触发方式：系统通知 —— 角色调用后推一条通知，你点一下才运行。</div>',
+      '<div class="br-hint">角色会这样调用：第一行输出 [[tool:工具名]] {"参数":"值"}；跑完把文字 POST 回小手机，再接着聊天。</div>',
+      '<div class="br-hint">捷径里取输入里的 resultUrl / token / cmd，最后用「获取 URL 内容」POST 到 resultUrl，JSON 体四个字段：action=result、id=cmd、token=token、text=结果。</div>',
       '<div class="br-btns">',
       '  <button class="br-btn is-main" type="button" data-saveact>保存</button>',
       a.id ? '  <button class="br-btn is-danger" type="button" data-delact>删掉</button>' : '',
@@ -648,12 +669,112 @@
   }
 
   function runAct(a) {
-    if (!a || !a.shortcut) { Miya.toast('这个动作还没填快捷指令名'); return; }
-    var text = String(a.input || '').replace(/\{event\}/g, S.cur ? String(S.cur.payload || '') : '');
-    var url = 'shortcuts://run-shortcut?name=' + encodeURIComponent(a.shortcut);
-    if (text) url += '&input=text&text=' + encodeURIComponent(text);
-    try { location.href = url; } catch (e) {}
-    Miya.toast('跳去快捷指令了');
+    if (!a || !a.shortcut) { Miya.toast('这个工具还没填快捷指令名'); return; }
+    /* 自己试跑也走一次命令：这样 resultUrl / token / cmd 都在输入里，
+       快捷指令末尾的回传 POST 能直接落库，不会 404 */
+    post('cmd', {
+      tool: a.name, shortcut: a.shortcut, args: {}, nopush: true,
+      timeout: Number(a.timeout) || 60
+    }).then(function (d) {
+      if (!d || !d.ok) throw new Error((d && d.message) || '命令没建上');
+      return runCmd(d.id);
+    }).catch(function (e) {
+      Miya.toast(e && e.message ? e.message : '运行失败');
+    });
+  }
+
+  /* ======================= 现实桥工具：命令 / 运行 / 等回传 ======================= */
+  function post(action, extra) {
+    var base = fnUrl();
+    if (!base) return Promise.reject(new Error('本地文件读不到接口'));
+    var body = Object.assign({ action: action, token: load().token }, extra || {});
+    return fetch(base, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    }).then(function (r) { return r.json().catch(function () { return null; }); });
+  }
+
+  function tools() {
+    return load().actions.filter(function (a) { return a && a.name && a.shortcut; });
+  }
+
+  function toolByName(name) {
+    var list = tools();
+    for (var i = 0; i < list.length; i++) if (list[i].name === name) return list[i];
+    return null;
+  }
+
+  function paramKeys(t) {
+    return String(t.params || '').split(/[,，\s]+/).map(function (x) { return x.trim(); }).filter(Boolean);
+  }
+
+  /* 点通知后：先问服务端这条命令该怎么跑（App 重启过也认） */
+  function runCmd(id) {
+    if (!id) return Promise.resolve();
+    return post('cmdpoll', { id: id }).then(function (d) {
+      if (!d || !d.ok) throw new Error('查不到这条命令');
+      if (d.status !== 'pending') return d;
+      var sc = String(d.shortcut || '');
+      if (!sc) throw new Error('这条命令没带快捷指令名');
+      var input = {
+        cmd: id,
+        tool: String(d.tool || ''),
+        args: d.args || {},
+        token: load().token,
+        resultUrl: fnUrl() + '?action=result'
+      };
+      var url = 'shortcuts://run-shortcut?name=' + encodeURIComponent(sc) +
+        '&input=text&text=' + encodeURIComponent(JSON.stringify(input));
+      try { location.href = url; } catch (e) { }
+      Miya.toast('去 iPhone 跑「' + (d.tool || sc) + '」');
+      return d;
+    }).catch(function (e) {
+      Miya.toast(e && e.message ? e.message : '运行失败');
+      throw e;
+    });
+  }
+
+  /* 角色调用：建命令 → 等通知被点 → 轮询回传 */
+  function call(name, args, opt) {
+    opt = opt || {};
+    var t = toolByName(name);
+    if (!t) return Promise.reject(new Error('没有这个工具：' + name));
+    var waitMs = Math.max(15000, Math.min(900000, (Number(t.timeout) || 60) * 1000));
+    var started = Date.now();
+    return post('cmd', {
+      tool: t.name,
+      shortcut: t.shortcut,
+      args: args && typeof args === 'object' ? args : {},
+      timeout: Number(t.timeout) || 60
+    }).then(function (d) {
+      if (!d || !d.ok) throw new Error((d && d.message) || '命令没存上');
+      if (!d.push) {
+        throw new Error(d.why === 'no_vapid' ? '服务端还没配推送密钥（VAPID）'
+          : d.why === 'no_subscription' ? '通知没开或没订上，先在现实桥里开通知'
+            : '通知没推出去，检查通知设置');
+      }
+      if (opt.onStatus) opt.onStatus('已发通知，点它运行「' + t.name + '」');
+      return new Promise(function (resolve, reject) {
+        var timer = setInterval(function () {
+          if (Date.now() - started > waitMs) {
+            clearInterval(timer);
+            reject(new Error('等了 ' + Math.round(waitMs / 1000) + ' 秒，iPhone 没有回传'));
+            return;
+          }
+          post('cmdpoll', { id: d.id }).then(function (r) {
+            if (!r || !r.ok) return;
+            if (r.status === 'done') {
+              clearInterval(timer);
+              resolve(String(r.text || '（工具回来了，但没有文字）'));
+            } else if (r.status === 'expired') {
+              clearInterval(timer);
+              reject(new Error('这条命令过期了'));
+            }
+          }).catch(function () { });
+        }, 2000);
+      });
+    });
   }
 
   /* ======================= 事件 ======================= */
@@ -687,7 +808,7 @@
       }
 
       if (el.matches('[data-newact]')) {
-        S.draft = { id: '', name: '', shortcut: '', input: '', mode: 'text' };
+        S.draft = { id: '', name: '', shortcut: '', input: '', mode: 'text', desc: '', params: '', timeout: 60, result: 'text', trigger: 'notice' };
         openOv('act');
         return;
       }
@@ -695,7 +816,11 @@
       if (el.matches('[data-act]')) {
         var a0 = findAct(el.dataset.act);
         if (!a0) return;
-        S.draft = { id: a0.id, name: a0.name || '', shortcut: a0.shortcut || '', input: a0.input || '', mode: a0.mode || 'text' };
+        S.draft = {
+          id: a0.id, name: a0.name || '', shortcut: a0.shortcut || '', input: a0.input || '',
+          mode: a0.mode || 'text', desc: a0.desc || '', params: a0.params || '',
+          timeout: Number(a0.timeout) || 60, result: 'text', trigger: 'notice'
+        };
         openOv('act');
         return;
       }
@@ -725,14 +850,18 @@
         var name = String(S.draft.name || '').trim();
         var sc = String(S.draft.shortcut || '').trim();
         if (!name || !sc) { Miya.toast('名字和快捷指令名都要填'); return; }
+        var patch = {
+          name: name, shortcut: sc,
+          desc: String(S.draft.desc || '').trim(),
+          params: String(S.draft.params || '').trim(),
+          timeout: Math.max(15, Math.min(900, Number(S.draft.timeout) || 60)),
+          result: 'text', trigger: 'notice'
+        };
         if (S.draft.id) {
           var t = findAct(S.draft.id);
-          if (t) { t.name = name; t.shortcut = sc; t.input = S.draft.input || ''; }
+          if (t) { for (var k in patch) t[k] = patch[k]; }
         } else {
-          S.data.actions.push({
-            id: 'act_' + Date.now().toString(36),
-            name: name, shortcut: sc, input: S.draft.input || '', mode: 'text'
-          });
+          S.data.actions.push(Object.assign({ id: 'act_' + Date.now().toString(36), input: '', mode: 'text' }, patch));
         }
         save();
         closeOv();
@@ -749,6 +878,12 @@
         Miya.toast('删掉了');
         return;
       }
+    };
+
+    root.onchange = function (e) {
+      var el = e.target;
+      if (!el.matches('[data-f]') || !S.draft) return;
+      S.draft[el.dataset.f] = el.value;
     };
 
     root.oninput = function (e) {
@@ -787,6 +922,25 @@
   Miya.Bridge = {
     token: function () { return load().token; },
     count: function () { return load().events.length; },
-    pull: function () { pull(false); }
+    pull: function () { pull(false); },
+    tools: tools,
+    toolByName: toolByName,
+    paramKeys: paramKeys,
+    run: runCmd,
+    call: call
   };
+
+  /* 通知点开：Service Worker 把命令 id 递进来，当前页面直接跑，聊天现场不重开 */
+  if (navigator.serviceWorker && navigator.serviceWorker.addEventListener) {
+    navigator.serviceWorker.addEventListener('message', function (e) {
+      var d = e.data || {};
+      if (d.type === 'bridge-run' && d.cmd) runCmd(d.cmd);
+    });
+  }
+
+  /* 冷启动兜底：通知把页面重新打开时，URL 上带着 bridge_cmd */
+  try {
+    var qm = location.search.match(/[?&]bridge_cmd=([^&]+)/);
+    if (qm) setTimeout(function () { runCmd(decodeURIComponent(qm[1])); }, 800);
+  } catch (e) { }
 })();

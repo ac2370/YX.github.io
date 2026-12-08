@@ -2018,7 +2018,7 @@
           ['doc', '文档文件', fileIcon()],
           ['red', '红包', redIcon()],
           ['mphone', 'TA的手机', mobileIcon()],
-          ['loc', '位置', locIcon()],
+          ['mcp', 'MCP 工具', mcpIcon()],
           ['info', '聊天信息', menuIcon()],
           ['persona', '人设', contactIcon()]
         ].map((it) => '<button type="button" class="oq-grid-item" data-g="' + it[0] + '">' +
@@ -2070,8 +2070,8 @@
         openRed();
       } else if (k === 'mphone') {
         openPhone();
-      } else if (k === 'loc') {
-        openLoc();
+      } else if (k === 'mcp') {
+        openMcp();
       } else if (k === 'info') {
         location.hash = '#/app/chat/info/' + id;
       } else if (k === 'persona') {
@@ -2275,6 +2275,145 @@
         sh.close();
         commit((t) => t.messages.push({ from: 'me', type: 'location', place: place, addr: coords, t: nowText(), ts: Date.now() }));
       });
+    }
+
+    /* ---------- MCP 工具 ---------- */
+    function openMcp() {
+      if (!window.Miya || !Miya.MCP) { Miya.toast('MCP 模块没加载'); return; }
+      const sh = openSheet('', 'is-mcp');
+      let page = 'list';
+      let cur = null;
+      let busy = false;
+
+      function listHTML() {
+        const servers = Miya.MCP.list();
+        const rows = servers.map((s) => {
+          const on = s.enabled !== false;
+          return [
+            '<div class="mcp-card' + (on ? '' : ' is-off') + '" data-mcp-open="' + esc(s.id) + '">',
+            '  <div class="mcp-card-main">',
+            '    <b>' + esc(s.name || '未命名 MCP') + '</b>',
+            '    <em>' + esc(s.url || '还没填地址') + '</em>',
+            '    <small>' + (s.tools && s.tools.length ? s.tools.length + ' 个工具' : (s.error ? '连接失败' : '还没连接')) +
+            (s.error ? ' · ' + esc(s.error) : '') + '</small>',
+            '  </div>',
+            '  <label class="mcp-sw" data-mcp-sw="' + esc(s.id) + '">',
+            '    <input type="checkbox"' + (on ? ' checked' : '') + '>',
+            '    <i></i>',
+            '  </label>',
+            '</div>'
+          ].join('');
+        }).join('');
+        return [
+          '<h3 class="oq-sheet-t">MCP 工具</h3>',
+          '<p class="oq-sheet-tip">连上以后，TA 会在聊天里自己判断什么时候调用。只支持 Streamable HTTP。</p>',
+          servers.length ? '<div class="mcp-list">' + rows + '</div>' : '<p class="mcp-empty">还没有 MCP 服务器</p>',
+          '<button class="oq-sheet-btn" type="button" data-mcp-add>添加 MCP 服务器</button>',
+          '<button class="oq-sheet-cancel" type="button" data-close>关闭</button>'
+        ].join('');
+      }
+
+      function editHTML() {
+        const s = cur || {};
+        const status = s.error
+          ? '<p class="mcp-status is-bad">' + esc(s.error) + '</p>'
+          : (s.tools && s.tools.length
+            ? '<p class="mcp-status is-ok">已连接，' + s.tools.length + ' 个工具</p>'
+            : '<p class="mcp-status">还没连接</p>');
+        const tools = (s.tools && s.tools.length)
+          ? '<div class="mcp-tools">' + s.tools.map((t) => '<span>' + esc(t.name) + '</span>').join('') + '</div>'
+          : '';
+        return [
+          '<h3 class="oq-sheet-t">' + (s.id && Miya.MCP.get(s.id) ? '编辑 MCP' : '添加 MCP') + '</h3>',
+          '<label class="mcp-field"><span>名称</span>',
+          '  <input class="oq-sheet-in" type="text" maxlength="24" data-mcp-name value="' + esc(s.name || '') + '" placeholder="比如：我的笔记">',
+          '</label>',
+          '<label class="mcp-field"><span>地址</span>',
+          '  <input class="oq-sheet-in" type="text" data-mcp-url value="' + esc(s.url || '') + '" placeholder="https://example.com/mcp">',
+          '</label>',
+          '<label class="mcp-field"><span>请求头（可留空）</span>',
+          '  <textarea class="mcp-headers" data-mcp-head placeholder="Authorization: Bearer xxx">' + esc(s.headers || '') + '</textarea>',
+          '</label>',
+          '<p class="mcp-hint">一行一个请求头。地址要能直接 POST，通常是 https://…/mcp；老的 /sse 双端点不支持。</p>',
+          status, tools,
+          '<button class="oq-sheet-btn" type="button" data-mcp-connect' + (busy ? ' disabled' : '') + '>' + (busy ? '连接中…' : '保存并连接') + '</button>',
+          '<button class="oq-sheet-cancel" type="button" data-mcp-back>返回</button>',
+          s.id ? '<button class="mcp-del" type="button" data-mcp-del>删除这个服务器</button>' : ''
+        ].join('');
+      }
+
+      function paint() {
+        sh.box.innerHTML = page === 'edit' ? editHTML() : listHTML();
+      }
+
+      function readForm() {
+        const name = sh.box.querySelector('[data-mcp-name]');
+        const url = sh.box.querySelector('[data-mcp-url]');
+        const head = sh.box.querySelector('[data-mcp-head]');
+        cur = Object.assign({}, cur || {}, {
+          name: name ? name.value.trim() : '',
+          url: url ? url.value.trim() : '',
+          headers: head ? head.value : ''
+        });
+      }
+
+      sh.box.addEventListener('click', (e) => {
+        const add = e.target.closest('[data-mcp-add]');
+        if (add) { cur = { name: '', url: '', headers: '', enabled: true, tools: [] }; page = 'edit'; paint(); return; }
+
+        const back = e.target.closest('[data-mcp-back]');
+        if (back) { readForm(); page = 'list'; paint(); return; }
+
+        const sw = e.target.closest('[data-mcp-sw]');
+        if (sw) {
+          const box = sw.querySelector('input');
+          Miya.MCP.toggle(sw.dataset.mcpSw, !!(box && box.checked));
+          return;
+        }
+
+        const open = e.target.closest('[data-mcp-open]');
+        if (open) {
+          const s = Miya.MCP.get(open.dataset.mcpOpen);
+          if (s) { cur = Object.assign({}, s); page = 'edit'; paint(); }
+          return;
+        }
+
+        const conn = e.target.closest('[data-mcp-connect]');
+        if (conn) {
+          readForm();
+          if (!cur.url) { Miya.toast('先填 MCP 地址'); return; }
+          busy = true;
+          cur.error = '';
+          paint();
+          Miya.MCP.test(cur).then((s) => {
+            busy = false;
+            cur = Object.assign({}, s);
+            Miya.toast(s.tools.length ? ('连上了，' + s.tools.length + ' 个工具') : '连上了，但没列出工具');
+            paint();
+          }).catch((err) => {
+            busy = false;
+            cur.error = String((err && err.message) || err).slice(0, 200);
+            paint();
+          });
+          return;
+        }
+
+        const del = e.target.closest('[data-mcp-del]');
+        if (del && cur && cur.id) {
+          if (!window.confirm('删掉「' + (cur.name || '这个 MCP') + '」？')) return;
+          Miya.MCP.remove(cur.id);
+          cur = null;
+          page = 'list';
+          paint();
+          Miya.toast('删掉了');
+        }
+      });
+
+      sh.box.addEventListener('input', (e) => {
+        if (e.target.closest('[data-mcp-name],[data-mcp-url],[data-mcp-head]')) readForm();
+      });
+
+      paint();
     }
 
     /* ---------- TA 的手机（只读） ---------- */
@@ -2813,6 +2952,7 @@
       let usedStream = false;
       let draftNode = null;
       let toolCall = null;   /* 模型这一轮想用现实桥的哪个工具 */
+      let mcpCall = null;    /* 模型这一轮想用哪个 MCP 工具 */
       let toolHold = false;  /* 已经在等工具，后面的流式文字先别显示 */
 
       /* 半成品气泡：还在生成的那一行，边收边变长 */
@@ -2866,6 +3006,8 @@
             if (preview) {
               if (/^[ \t]*\[\[(tool)?/.test(String(text || ''))) { dropDraft(); toolHold = true; return; }
             } else {
+              const mc = parseMcpCall(text);
+              if (mc) { mcpCall = mc; toolHold = true; dropDraft(); return; }
               const tc = parseToolCall(text);
               if (tc) { toolCall = tc; toolHold = true; dropDraft(); return; }
             }
@@ -2959,13 +3101,85 @@
       }
 
       /* 非流式回包：正文里带工具标记也要认 */
-      if (!toolCall && !streamed && result && result.reply) {
-        const tc2 = parseToolCall(result.reply);
-        if (tc2) { toolCall = tc2; result.reply = stripToolCall(result.reply); }
+      if (!toolCall && !mcpCall && !streamed && result && result.reply) {
+        const mc2 = parseMcpCall(result.reply);
+        if (mc2) {
+          mcpCall = mc2;
+          result.reply = stripToolCall(result.reply);
+        } else {
+          const tc2 = parseToolCall(result.reply);
+          if (tc2) { toolCall = tc2; result.reply = stripToolCall(result.reply); }
+        }
       }
 
-      /* 真去跑一次工具，再把结果交回模型，同一轮继续说完 */
-      if (toolCall) {
+      /* MCP：模型自己决定调用，服务端由 Worker 代理，结果也回到同一轮 */
+      if (mcpCall) {
+        const srv = (window.Miya && Miya.MCP) ? Miya.MCP.get(mcpCall.server) : null;
+        const mLabel = (srv ? srv.name + ' / ' : '') + mcpCall.name;
+        const row = document.createElement('div');
+        row.className = 'oq-row';
+        row.innerHTML = '<div class="oq-sys">正在调用 MCP「' + esc(mLabel) + '」…</div>';
+        log.appendChild(row);
+        log.scrollTop = log.scrollHeight;
+        let out = { text: '', images: [], isError: false };
+        let ok = true;
+        try {
+          if (!srv) throw new Error('这个 MCP 服务器已经不在了');
+          out = await Miya.MCP.call(mcpCall.server, mcpCall.name, mcpCall.args || {});
+          ok = !out.isError;
+        } catch (e) {
+          ok = false;
+          out = { text: String((e && e.message) || e || 'MCP 没有返回'), images: [], isError: true };
+        }
+        if (row.parentNode) row.parentNode.removeChild(row);
+
+        /* MCP 也可能回图：和现实桥截图走同一套存储，聊天记录只留 imgId */
+        const shots = [];
+        const imgs = ok && Array.isArray(out.images) ? out.images.slice(0, 4) : [];
+        for (let ii = 0; ii < imgs.length; ii++) {
+          const mid = 'mcp_' + (mcpCall.server || 's') + '_' + Date.now().toString(36) + '_' + ii;
+          try {
+            await mediaPut(mid, imgs[ii]);
+            commit((tt) => tt.messages.push({
+              from: 'them', type: 'image', imgId: mid,
+              t: nowText(), ts: Date.now(), tool: mcpCall.name
+            }));
+            shots.push(imgs[ii]);
+          } catch (e) { /* 存不下就只给模型看，不挡回复 */ }
+        }
+        if (shots.length) { log.scrollTop = log.scrollHeight; renderLog(); }
+
+        const head = '（MCP 结果，不是主人发的消息）\n' + (srv ? '服务器「' + srv.name + '」' : '') +
+          '工具「' + mcpCall.name + '」' + (ok ? '返回：' : '失败：');
+        const noteText = head + String(out.text || '').slice(0, 2500) +
+          (shots.length ? '\n（这次还回了 ' + shots.length + ' 张图，已经显示在聊天里；先看清图里的内容再接着回复。）' : '') +
+          '\n（按这个结果自然接着回复；不要再写工具标记，也不要把这段当成主人说的话。）';
+        let content = noteText;
+        const vision = [];
+        for (let vi = 0; vi < shots.length; vi++) {
+          const small = await shrinkImage(shots[vi], VISION_MAX);
+          if (small) vision.push(small);
+        }
+        if (vision.length) {
+          content = [{ type: 'text', text: noteText }];
+          vision.forEach((u) => content.push({ type: 'image_url', image_url: { url: u } }));
+        }
+        messages.push({ role: 'user', content: content });
+        let r2 = await askAI(messages, sampling);
+        if (vision.length && r2 && r2.error === 'upstream_error') {
+          messages[messages.length - 1] = {
+            role: 'user',
+            content: noteText + '\n（图片没有成功传给模型，你看不到图；不要假装看过，按文字结果回。）'
+          };
+          r2 = await askAI(messages, sampling);
+        }
+        if (r2 && r2.reply) r2.reply = stripToolCall(r2.reply);
+        result = r2 || { error: 'empty_reply' };
+        usedStream = false;
+        streamed = 0;
+        mcpCall = null;
+        toolHold = false;
+      } else if (toolCall) {
         const tName = toolCall.name;
         const row = document.createElement('div');
         row.className = 'oq-row';
@@ -4133,6 +4347,7 @@
   const redIcon = () => S('<rect x="5" y="4" width="14" height="16" rx="2.4"/><path d="M5 9.4h14"/><circle cx="12" cy="14.4" r="2.2"/>');
   const locIcon = () => S('<path d="M12 21s6.6-6.1 6.6-10.4A6.6 6.6 0 0 0 5.4 10.6C5.4 14.9 12 21 12 21z"/><circle cx="12" cy="10.4" r="2.4"/>');
   const mobileIcon = () => S('<rect x="6.6" y="2.8" width="10.8" height="18.4" rx="2.4"/><path d="M10.6 5.2h2.8"/>');
+  const mcpIcon = () => S('<path d="M9 3v5M15 3v5"/><path d="M6.5 8h11v3.2a5.5 5.5 0 0 1-11 0z"/><path d="M12 16.7V21"/>');
   const sendIcon = () => S('<path d="M5 12h13M12.5 6.5 18.5 12l-6 5.5"/>');
   const replyIcon = () => S('<path d="M20 11.6c0 3.4-3.6 6.1-8 6.1-.9 0-1.8-.1-2.6-.4L5 19.6l1.1-3C4.6 15.3 4 13.5 4 11.6 4 8.2 7.6 5.5 12 5.5s8 2.7 8 6.1z"/><path d="M9.4 11.6h5.2M12.9 9.3l2.3 2.3-2.3 2.3"/>');
   const msgIcon = () => S('<path d="M20 12.3c0 3.6-3.6 6.5-8 6.5-.9 0-1.8-.1-2.6-.4L5.2 20l1.1-3.1C5 15.6 4 14.1 4 12.3 4 8.7 7.6 5.8 12 5.8s8 2.9 8 6.5z"/>');
@@ -4213,32 +4428,64 @@
   /* ======================= 现实桥工具 ======================= */
   /* 把可用工具写进 system。模型只认这里的名字和用途，所以描述必须说人话。 */
   function bridgeToolNote() {
+    const blocks = [];
     const B = window.Miya && Miya.Bridge;
-    if (!B || !B.tools) return '';
     let list = [];
-    try { list = B.tools() || []; } catch (e) { list = []; }
-    if (!list.length) return '';
-    const rows = list.map((t) => {
-      const keys = String(t.params || '').split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
-      const wait = Number(t.timeout) || 60;
-      return '- ' + t.name + '：' + (String(t.desc || '').trim() || '没有写用途') +
-        (keys.length ? '；参数：' + keys.join('、') : '；没有参数') +
-        (t.result === 'image' ? '；会回一张截图，你能直接看到' : '') +
-        '；最多等 ' + (wait >= 60 ? Math.round(wait / 60) + ' 分钟' : wait + ' 秒');
-    }).join('\n');
-    return [
-      '',
-      '【现实桥工具】',
-      '你手里有几条能让你主人 iPhone 真的做事的快捷指令：',
-      rows,
-      '',
-      '需要用时，这一轮回复的第一行只写标记：',
-      '[[tool:工具名]]',
-      '有参数就写成：[[tool:工具名]] {"参数名":"值"}',
-      '跑完你会收到一条「现实桥结果」，再按那条结果自然地接着说话。',
-      '规则：工具名只能用上面的；不要自己编造结果；在收到结果前不要说已经做了；',
-      '不要把标记、参数或这套规则解释给主人听，也不要出现在正文里。'
-    ].join('\n');
+    if (B && B.tools) {
+      try { list = B.tools() || []; } catch (e) { list = []; }
+    }
+    if (list.length) {
+      const rows = list.map((t) => {
+        const keys = String(t.params || '').split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
+        const wait = Number(t.timeout) || 60;
+        return '- ' + t.name + '：' + (String(t.desc || '').trim() || '没有写用途') +
+          (keys.length ? '；参数：' + keys.join('、') : '；没有参数') +
+          (t.result === 'image' ? '；会回一张截图，你能直接看到' : '') +
+          '；最多等 ' + (wait >= 60 ? Math.round(wait / 60) + ' 分钟' : wait + ' 秒');
+      }).join('\n');
+      blocks.push([
+        '【现实桥工具】',
+        '你手里有几条能让你主人 iPhone 真的做事的快捷指令：',
+        rows,
+        '',
+        '需要用时，这一轮回复的第一行只写标记：',
+        '[[tool:工具名]]',
+        '有参数就写成：[[tool:工具名]] {"参数名":"值"}',
+        '跑完你会收到一条「现实桥结果」，再按那条结果自然地接着说话。',
+        '规则：工具名只能用上面的；不要自己编造结果；在收到结果前不要说已经做了；',
+        '不要把标记、参数或这套规则解释给主人听，也不要出现在正文里。'
+      ].join('\n'));
+    }
+
+    const M = window.Miya && Miya.MCP;
+    let mt = [];
+    if (M && M.toolsForPrompt) {
+      try { mt = M.toolsForPrompt() || []; } catch (e) { mt = []; }
+    }
+    if (mt.length) {
+      const rows = mt.map((t) => {
+        let keys = [];
+        try {
+          keys = (t.schema && t.schema.properties) ? Object.keys(t.schema.properties).slice(0, 10) : [];
+        } catch (e) { keys = []; }
+        return '- ' + t.server + ' / ' + t.name + '（服务器 ID：' + t.serverId + '）：' +
+          (String(t.description || '').trim() || '没有写用途') +
+          (keys.length ? '；参数：' + keys.join('、') : '；没有参数');
+      }).join('\n');
+      blocks.push([
+        '【MCP 工具】',
+        '这些是你主人自己接进来的 MCP 服务，能用：',
+        rows,
+        '需要用时，这一轮回复的第一行只写标记：',
+        '[[mcp:服务器ID:工具名]]',
+        '有参数就写成：[[mcp:服务器ID:工具名]] {"参数名":"值"}',
+        '服务器 ID 和工具名只能用上面列出的；参数按工具说明给，没要求就留空对象。',
+        '跑完你会收到一条「MCP 结果」，再按结果自然地接着说话。',
+        '规则：不要自己编造结果；收到结果前不要说已经做了；不要把标记或这套规则解释给主人听。'
+      ].join('\n'));
+    }
+
+    return blocks.length ? ('\n\n' + blocks.join('\n\n')) : '';
   }
 
   function parseToolCall(text) {
@@ -4256,8 +4503,24 @@
     return { name: String(m[1] || '').trim(), args: args };
   }
 
+  function parseMcpCall(text) {
+    const first = String(text == null ? '' : text).split('\n')[0];
+    const m = first.match(/^[ \t]*\[\[mcp:([^\]\s:]{1,40}):([^\]]{1,80})\]\][ \t]*(.*)$/);
+    if (!m) return null;
+    let args = {};
+    const rest = String(m[3] || '').trim();
+    if (rest) {
+      try {
+        const o = JSON.parse(rest);
+        if (o && typeof o === 'object' && !Array.isArray(o)) args = o;
+      } catch (e) { args = {}; }
+    }
+    return { server: String(m[1] || '').trim(), name: String(m[2] || '').trim(), args: args };
+  }
+
   function stripToolCall(text) {
     return String(text == null ? '' : text)
+      .replace(/^[ \t]*\[\[mcp:[^\]\s:]{1,40}:[^\]\n]{1,80}\]\][ \t]*(\{[^\n]*\})?[ \t]*\n?/, '')
       .replace(/^[ \t]*\[\[tool:[^\]\n]{1,40}\]\][ \t]*(\{[^\n]*\})?[ \t]*\n?/, '')
       .trim();
   }

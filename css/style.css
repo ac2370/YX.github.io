@@ -10166,3 +10166,9 @@ html.is-night .oq-thread:not(.is-wall) .oq-day{background:rgba(255,255,255,.10);
 
 /* 聊天信息 / 记忆：去掉右上角关闭按钮，只留返回（右侧留同样宽的空格，标题仍居中） */
 .oq-info .oq-nav-btn.is-end{display:none;}
+
+/* 设置 · 生图模型：锁脸对象四格 */
+.st-chips.is-4{grid-template-columns:repeat(4,1fr);gap:6px;}
+.st-chips.is-4 .st-chip{padding:10px 3px;}
+.st-chips.is-4 .st-chip b{font-size:11.5px;}
+.st-chips.is-4 .st-chip span{font-size:8.5px;letter-spacing:0;}

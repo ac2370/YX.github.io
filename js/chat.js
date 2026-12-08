@@ -869,6 +869,64 @@
     img.src = url;
   }
 
+  /* 聊天背景单独放 IndexedDB：localStorage 只有 5MB，背景 base64 塞进联系人里
+     很容易把整个 chat.contacts.v5 顶爆，表现就是「提示换好了，刷新又没了」。 */
+  const BG_DB = 'miya.chat.bg.v1';
+  const bgCache = Object.create(null);
+  let bgDBPromise = null;
+
+  function bgDB() {
+    if (!bgDBPromise) {
+      bgDBPromise = new Promise((resolve, reject) => {
+        if (!window.indexedDB) { reject(new Error('no_idb')); return; }
+        const req = indexedDB.open(BG_DB, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('bg')) db.createObjectStore('bg', { keyPath: 'id' });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('idb_open_failed'));
+        req.onblocked = () => reject(new Error('idb_blocked'));
+      });
+    }
+    return bgDBPromise;
+  }
+
+  function bgGet(id) {
+    if (id in bgCache) return Promise.resolve(bgCache[id]);
+    return bgDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction('bg', 'readonly');
+      const r = tx.objectStore('bg').get(id);
+      r.onsuccess = () => {
+        const v = (r.result && r.result.data) || '';
+        bgCache[id] = v;
+        resolve(v);
+      };
+      r.onerror = () => reject(r.error || new Error('idb_read_failed'));
+    }));
+  }
+
+  function bgPut(id, dataUrl) {
+    bgCache[id] = dataUrl;
+    return bgDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction('bg', 'readwrite');
+      tx.objectStore('bg').put({ id: id, data: dataUrl, at: Date.now() });
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error || new Error('idb_write_failed'));
+      tx.onabort = () => reject(tx.error || new Error('idb_write_aborted'));
+    }));
+  }
+
+  function bgDel(id) {
+    delete bgCache[id];
+    return bgDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction('bg', 'readwrite');
+      tx.objectStore('bg').delete(id);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error || new Error('idb_delete_failed'));
+    }));
+  }
+
   function fileToCallImage(file, cb) {
     const img = new Image();
     const url = URL.createObjectURL(file);
@@ -3046,9 +3104,30 @@
     }
 
     const th = host.querySelector('.oq-thread');
-    if (th && c.chatBg) {
+    const applyBg = (url) => {
+      if (!url || !th || !document.body.contains(th)) return;
       th.classList.add('is-wall');
-      th.style.backgroundImage = 'url("' + c.chatBg + '")';
+      th.style.backgroundImage = 'url("' + url + '")';
+    };
+    if (th) {
+      if (c.chatBg) {
+        /* 老数据：先照常显示，再悄悄搬到 IndexedDB，搬完从联系人里删掉，给 localStorage 腾地方 */
+        applyBg(c.chatBg);
+        bgGet(id).then((has) => {
+          if (has) return;
+          return bgPut(id, c.chatBg).then(() => {
+            const arr = load();
+            const t = findContact(arr, id);
+            if (t && t.chatBg === c.chatBg) {
+              delete t.chatBg;
+              t.chatBgId = id;
+              save(arr);
+            }
+          });
+        }).catch(() => {});
+      } else {
+        bgGet(id).then(applyBg).catch(() => {});
+      }
     }
 
     renderLog();
@@ -3189,11 +3268,11 @@
       '  <p class="ci-title">外观</p>',
       '  <div class="ci-group">',
       '    <label class="ci-row"><span class="ci-label">聊天背景</span>',
-      '      <span class="ci-value">' + (c.chatBg ? '点击更换' : '选择图片') + '</span>',
-      '      <span class="ci-thumb"' + (c.chatBg ? ' style="background-image:url(\'' + c.chatBg + '\')"' : '') + '></span>',
+      '      <span class="ci-value" data-bg-value>' + (c.chatBg || c.chatBgId ? '点击更换' : '选择图片') + '</span>',
+      '      <span class="ci-thumb" data-bgthumb' + (c.chatBg ? ' style="background-image:url(\'' + c.chatBg + '\')"' : '') + '></span>',
       '      <input type="file" accept="image/*" data-bg hidden>',
       '    </label>',
-      c.chatBg ? '    <button class="ci-row is-danger" type="button" data-act="clearbg"><span class="ci-label">清除背景</span></button>' : '',
+      (c.chatBg || c.chatBgId) ? '    <button class="ci-row is-danger" type="button" data-act="clearbg"><span class="ci-label">清除背景</span></button>' : '',
       '  </div>',
 
       '  <p class="ci-title">视频通话</p>',
@@ -3535,6 +3614,17 @@
       noteInput.select();
     }
 
+    /* 背景图存在 IndexedDB 时，信息页也要把缩略图补上 */
+    const bgThumb = host.querySelector('[data-bgthumb]');
+    const bgValue = host.querySelector('[data-bg-value]');
+    if (bgThumb && bgValue && !c.chatBg) {
+      bgGet(c.id).then((url) => {
+        if (!url) return;
+        bgValue.textContent = '点击更换';
+        bgThumb.style.backgroundImage = 'url("' + url + '")';
+      }).catch(() => {});
+    }
+
     const bg = host.querySelector('[data-bg]');
     if (bg) {
       bg.addEventListener('change', () => {
@@ -3542,9 +3632,14 @@
         if (!f) return;
         fileToDataUrl(f, (url) => {
           if (!url) { Miya.toast('这张图读不了'); return; }
-          patch((t) => { t.chatBg = url; });
-          Miya.toast('背景换好了');
-          paintInfo(host);
+          bgPut(c.id, url).then(() => {
+            /* 联系人里只留一个小标记，图本身不再进 localStorage */
+            patch((t) => { delete t.chatBg; t.chatBgId = c.id; });
+            Miya.toast('背景换好了');
+            paintInfo(host);
+          }).catch(() => {
+            Miya.toast('背景没存下，浏览器本地空间可能满了');
+          });
         });
       });
     }
@@ -3682,7 +3777,8 @@
         if (act === 'search') { ci.sub = 'search'; ci.kw = ''; paintInfo(host); return; }
 
         if (act === 'clearbg') {
-          patch((t) => { t.chatBg = ''; });
+          bgDel(c.id).catch(() => {});
+          patch((t) => { t.chatBg = ''; delete t.chatBgId; });
           Miya.toast('背景已清掉');
           paintInfo(host);
           return;

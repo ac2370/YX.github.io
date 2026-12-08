@@ -329,13 +329,27 @@
         ts: typeof m.ts === 'number' ? m.ts : 0
       }));
 
+    /* 连发的几个气泡是「一句话被拆成几条」，不是几个回合。
+       不合并的话，模型只当最后一条是这轮的用户发言，前面几条直接被忽略；
+       合并之后 role 也自然交替，部分要求严格交替的接口不会再挑刺。 */
+    const turns = [];
+    flat.forEach((m) => {
+      const prev = turns[turns.length - 1];
+      if (prev && prev.role === m.role) {
+        prev.content = (prev.content ? prev.content + '\n' : '') + m.content;
+        if (m.ts) prev.ts = m.ts;
+      } else {
+        turns.push({ role: m.role, content: m.content, ts: m.ts });
+      }
+    });
+
     const kept = [];
     let total = 0;
-    for (let i = flat.length - 1; i >= 0; i--) {
-      const len = flat[i].content.length;
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const len = turns[i].content.length;
       if (kept.length >= 2 && total + len > budget) break;
       total += len;
-      kept.unshift(flat[i]);
+      kept.unshift(turns[i]);
     }
     while (kept.length && kept[0].role === 'assistant') kept.shift();
     return kept;
@@ -3589,10 +3603,21 @@
   const bankIcon = () => S('<rect x="3" y="6" width="18" height="12" rx="2.4"/><path d="M3 10.4h18M6.6 14.6h3.2"/>');
 
   /* ---------- 长期记忆：把一大段对话压成一段自述，防止聊久了 OOC ---------- */
-  function memoHistory(c, budget) {
+  /* 总结到哪就从哪往后取，但最近 KEEP 条永远原样带上。
+     不然一总结完游标就顶到最后一条，下一轮历史是空的 ——
+     TA 看不到自己刚说过什么，只好把上一条的意思再说一遍。 */
+  const KEEP_RECENT = 8;
+
+  function recentHistory(c, budget) {
     const memo = memoOf(c);
+    const list = c.messages || [];
     const from = memoCursor(c, memo);
-    return trimHistory((c.messages || []).slice(from), budget);
+    const start = Math.max(0, Math.min(from, list.length - KEEP_RECENT));
+    return trimHistory(list.slice(start), budget);
+  }
+
+  function memoHistory(c, budget) {
+    return recentHistory(c, budget);
   }
 
   function buildFor(c, history) {
@@ -3831,8 +3856,7 @@
     const baseAt = ((readMap(NUDGE_KEY)[id] || {}).base) || 0;
     const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
     const memo = memoOf(c);
-    const upto = memoCursor(c, memo);
-    const history = trimHistory((c.messages || []).slice(upto), budget);
+    const history = recentHistory(c, budget);
     const hasWorld = !!(window.Miya && Miya.World);
     const messages = hasWorld
       ? Miya.World.buildMessages(c, history, ME.name)

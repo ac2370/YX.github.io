@@ -477,6 +477,11 @@
       fm.name ? '<button class="st-btn is-ghost" type="button" data-fontclear>恢复默认</button>' : '',
       '</div>',
       '<p class="st-note">ttf / otf / woff / woff2 都行，建议 8MB 以内。字体文件存在本机浏览器的 IndexedDB 里，不进 localStorage（那边只有 5MB，会被聊天记录挤掉），也不会上传服务器。</p>',
+      '<div class="st-card" style="margin-top:10px">',
+      rangeHTML('fontScale', '字体大小', '整台手机的字一起放大或缩小，100% 是原样；按钮和间距不跟着变，调太大时少数地方会换行',
+        Math.min(130, Math.max(80, Number(s.fontScale) || 100)), 80, 130, 5, '%', 'fontScale'),
+      '</div>',
+      '<p class="st-note">立即生效，也会记在本机。80% 偏小，130% 偏大；想回到原样拖到 100%。</p>',
 
       '<p class="st-group">壁纸</p>',
       '<div class="st-wallwrap">',
@@ -1663,6 +1668,10 @@
         } else {
           Miya.settings[raw] = v;
           Miya.saveSettings();
+          if (raw === 'fontScale') {
+            const fs = Math.min(130, Math.max(80, v));
+            document.documentElement.style.setProperty('--font-scale', String(fs / 100));
+          }
           const out = host.querySelector('[data-out="' + raw + '"]');
           if (out) out.textContent = String(v) + suffix;
         }

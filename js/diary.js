@@ -22,13 +22,13 @@
   }
   var IC = {
     back: svg('<path d="M15 5 8 12l7 7"/>', 2),
-more: svg('<circle cx="5.6" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="18.4" cy="12" r="1.35" fill="currentColor" stroke="none"/>'),
+    more: svg('<circle cx="5.6" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.35" fill="currentColor" stroke="none"/><circle cx="18.4" cy="12" r="1.35" fill="currentColor" stroke="none"/>'),
     pen: svg('<path d="M4.8 19.2h3.4l9.3-9.3-3.4-3.4-9.3 9.3z"/><path d="M13.9 6.9l3.4 3.4"/><path d="M16.1 4.7l1.5-1.5a1.9 1.9 0 0 1 2.7 0l.6.6a1.9 1.9 0 0 1 0 2.7l-1.5 1.5"/>'),
     heart: svg('<path d="M12 20.1c-1.6-.95-7.3-4.8-7.3-9.2A4.15 4.15 0 0 1 12 8.4a4.15 4.15 0 0 1 7.3 2.5c0 4.4-5.7 8.25-7.3 9.2z"/>'),
     heartFill: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 20.1c-1.6-.95-7.3-4.8-7.3-9.2A4.15 4.15 0 0 1 12 8.4a4.15 4.15 0 0 1 7.3 2.5c0 4.4-5.7 8.25-7.3 9.2z"/></svg>',
     trash: svg('<path d="M4.6 6.8h14.8"/><path d="M9.4 6.8V4.9a1.2 1.2 0 0 1 1.2-1.2h2.8a1.2 1.2 0 0 1 1.2 1.2v1.9"/><path d="M6.6 6.8 7.5 19a1.6 1.6 0 0 0 1.6 1.5h5.8a1.6 1.6 0 0 0 1.6-1.5l.9-12.2"/>'),
     share: svg('<path d="M12 15.4V3.9"/><path d="M8.2 7.4 12 3.6l3.8 3.8"/><path d="M5.4 12.6v6a2.2 2.2 0 0 0 2.2 2.2h8.8a2.2 2.2 0 0 0 2.2-2.2v-6"/>'),
-sparkle: svg('<path d="M12 3.6l1.9 5.3 5.3 1.9-5.3 1.9L12 18l-1.9-5.3-5.3-1.9 5.3-1.9z"/>'),
+    sparkle: svg('<path d="M12 3.6l1.9 5.3 5.3 1.9-5.3 1.9L12 18l-1.9-5.3-5.3-1.9 5.3-1.9z"/>'),
     user: svg('<circle cx="12" cy="8.4" r="3.6"/><path d="M4.9 20.2a7.1 7.1 0 0 1 14.2 0"/>'),
     close: svg('<path d="M6 6l12 12M18 6 6 18"/>', 1.9)
   };
@@ -45,7 +45,8 @@ sparkle: svg('<path d="M12 3.6l1.9 5.3 5.3 1.9-5.3 1.9L12 18l-1.9-5.3-5.3-1.9 5.
   var DB_NAME = 'miya_diary_v1';
   var STORE = 'entries';
   var dbP = null;
-function openDB() {
+
+  function openDB() {
     if (dbP) return dbP;
     dbP = new Promise(function (res, rej) {
       if (!window.indexedDB) { rej(new Error('浏览器不支持本地日记')); return; }
@@ -74,7 +75,7 @@ function openDB() {
   }
   function putRec(rec) {
     return openDB().then(function (d) {
-return new Promise(function (res, rej) {
+      return new Promise(function (res, rej) {
         var t = d.transaction(STORE, 'readwrite');
         var req = t.objectStore(STORE).put(rec);
         req.onsuccess = function () { res(rec); };
@@ -105,7 +106,7 @@ return new Promise(function (res, rej) {
         id: c.id,
         name: c.name || '未命名',
         avatar: c.avatar || c.photo || '',
-persona: c.briefPersona || c.persona || '',
+        persona: c.briefPersona || c.persona || '',
         messages: c.messages || []
       };
     });
@@ -132,7 +133,7 @@ persona: c.briefPersona || c.persona || '',
       if (mq) { flush(); blocks.push({ type: 'quote', text: mq[1] }); continue; }
       var mt = t.match(/^[-*]\s*\[( |x|X)\]\s*(.*)$/);
       if (mt) { flush(); blocks.push({ type: 'todo', done: mt[1].toLowerCase() === 'x', text: mt[2] }); continue; }
-buf.push(ln);
+      buf.push(ln);
     }
     flush();
     return blocks;
@@ -160,7 +161,8 @@ buf.push(ln);
 
   /* ======================= 状态 ======================= */
   var DAILY_KEY = 'diary.daily.v1';   // { charId: 'YYYY-MM-DD' } 今天已经写过记忆的人
-function todayKey() {
+
+  function todayKey() {
     var d = new Date();
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
   }
@@ -195,7 +197,7 @@ function todayKey() {
     draft: null,       // 编辑中的草稿
     fresh: false,      // 草稿是否是新写的（保存后要新建）
     entries: [],
-chars: [],
+    chars: [],
     ov: '',            // '' / new / menu / rmenu / ask
     ask: null,         // { text, ok, onOk }
     busy: '',
@@ -223,7 +225,7 @@ chars: [],
       if (blocks[i].type === 'quote') { text = blocks[i].text; break; }
       if (blocks[i].type === 'todo') { text = blocks[i].text; break; }
     }
-var bits = [];
+    var bits = [];
     if (e.mood) bits.push(e.mood);
     if (e.weather) bits.push(e.weather);
     if (e.charName) bits.push(e.charName);
@@ -248,7 +250,7 @@ var bits = [];
   function listHTML() {
     var list = listData();
     var chips = ['<button class="dy-chip' + (S.filter === 'all' ? ' is-on' : '') + '" type="button" data-dy-filter="all">全部</button>',
-'<button class="dy-chip' + (S.filter === 'fav' ? ' is-on' : '') + '" type="button" data-dy-filter="fav">珍藏</button>'];
+      '<button class="dy-chip' + (S.filter === 'fav' ? ' is-on' : '') + '" type="button" data-dy-filter="fav">珍藏</button>'];
     S.chars.forEach(function (c) {
       chips.push('<button class="dy-chip' + (S.filter === c.id ? ' is-on' : '') + '" type="button" data-dy-filter="' +
         esc(c.id) + '">' + esc(c.name) + '</button>');
@@ -272,7 +274,7 @@ var bits = [];
     return [
       '<div class="dy-head">',
       '  <div class="dy-htext"><h1>日记</h1><span class="dy-sub">' +
-(S.entries.length ? '共 ' + S.entries.length + ' 篇' : '空白的开始') + '</span></div>',
+        (S.entries.length ? '共 ' + S.entries.length + ' 篇' : '空白的开始') + '</span></div>',
       '  <div class="dy-hbtns">',
       '    <button class="dy-icon" type="button" data-dy="new" aria-label="写一篇">' + IC.pen + '</button>',
       '    <button class="dy-icon" type="button" data-dy="menu" aria-label="更多">' + IC.more + '</button>',
@@ -296,7 +298,7 @@ var bits = [];
     return [
       '<div class="dy-rhead">',
       '  <button class="dy-icon" type="button" data-dy="back" aria-label="返回">' + IC.back + '</button>',
-'  <div class="dy-rtitle"><b>' + esc(shortDate(e.t)) + '</b><i>' + esc(hm(e.t)) + '</i></div>',
+      '  <div class="dy-rtitle"><b>' + esc(shortDate(e.t)) + '</b><i>' + esc(hm(e.t)) + '</i></div>',
       '  <button class="dy-icon" type="button" data-dy="rmenu" aria-label="更多">' + IC.more + '</button>',
       '</div>',
       '<div class="dy-rscroll">',
@@ -319,7 +321,7 @@ var bits = [];
 
     return [
       '<div class="dy-rhead">',
-'  <button class="dy-icon" type="button" data-dy="cancel" aria-label="返回">' + IC.back + '</button>',
+      '  <button class="dy-icon" type="button" data-dy="cancel" aria-label="返回">' + IC.back + '</button>',
       '  <div class="dy-rtitle"><b>' + (S.fresh ? '新的一篇' : '编辑') + '</b></div>',
       '  <button class="dy-save" type="button" data-dy="save">保存</button>',
       '</div>',
@@ -333,7 +335,8 @@ var bits = [];
       '</div>'
     ].join('');
   }
-/* ======================= 覆盖层 ======================= */
+
+  /* ======================= 覆盖层 ======================= */
   function ovHTML() {
     if (!S.ov) return '';
     if (S.ov === 'new') {
@@ -356,7 +359,7 @@ var bits = [];
         '<div class="fs-sheet">',
         '  <div class="fs-grab"></div>',
         '  <p class="fs-head">写一篇</p>',
-rows.join(''),
+        rows.join(''),
         '  <button class="fs-cancel" type="button" data-dy-close>取消</button>',
         '</div>'
       ].join('');
@@ -374,7 +377,7 @@ rows.join(''),
         '  <button class="fs-row" type="button" data-dy-act="export"><span class="fs-ic">' + IC.share + '</span>' +
         '    <span class="fs-tt">导出全部<em>存成一份 txt</em></span></button>',
         '  <button class="fs-row" type="button" data-dy-act="about"><span class="fs-ic">' + IC.heart + '</span>' +
-'    <span class="fs-tt">关于<em>本地存储 · 清空全部</em></span></button>',
+        '    <span class="fs-tt">关于<em>本地存储 · 清空全部</em></span></button>',
         '  <button class="fs-cancel" type="button" data-dy-close>取消</button>',
         '</div>'
       ].join('');
@@ -393,7 +396,7 @@ rows.join(''),
         '    <span class="fs-tt">' + (e.fav ? '取消珍藏' : '珍藏') + '<em>' + (e.fav ? '从珍藏里拿出去' : '收进珍藏') + '</em></span></button>',
         '  <button class="fs-row" type="button" data-dy-act="txt"><span class="fs-ic">' + IC.share + '</span>' +
         '    <span class="fs-tt">导出这一篇<em>txt 文件</em></span></button>',
-'  <button class="fs-row is-danger" type="button" data-dy-act="del"><span class="fs-ic">' + IC.trash + '</span>' +
+        '  <button class="fs-row is-danger" type="button" data-dy-act="del"><span class="fs-ic">' + IC.trash + '</span>' +
         '    <span class="fs-tt">删除<em>不能恢复</em></span></button>',
         '  <button class="fs-cancel" type="button" data-dy-close>取消</button>',
         '</div>'
@@ -424,7 +427,7 @@ rows.join(''),
     if (!hostEl) return;
     /* 列表页和备忘录一样留外壳（返回箭头 + 标题）；阅读/编辑页才铺满 */
     var full = S.page !== 'list';
-hostEl.classList.toggle('is-full', full);
+    hostEl.classList.toggle('is-full', full);
 
     var page = S.page === 'read' ? readHTML() : (S.page === 'edit' ? editHTML() : listHTML());
     hostEl.innerHTML = '<div class="dy-app">' + page +
@@ -452,7 +455,7 @@ hostEl.classList.toggle('is-full', full);
         if (e.charId && !seen[e.charId]) { seen[e.charId] = 1; S.chars.push({ id: e.charId, name: e.charName || 'TA' }); }
       });
     });
-}
+  }
 
   function saveDraft() {
     var d = S.draft || {};
@@ -487,7 +490,7 @@ hostEl.classList.toggle('is-full', full);
       Miya.toast('存好了');
     }).catch(function (err) {
       Miya.toast('保存失败：' + (err && err.message ? err.message : '未知错误'));
-});
+    });
   }
 
   function download(name, text) {
@@ -520,7 +523,7 @@ hostEl.classList.toggle('is-full', full);
     var c = chatCfg();
     if (!String(c.baseUrl || '').trim() || !String(c.apiKey || '').trim()) {
       return Promise.reject(new Error('NO_API'));
-}
+    }
     var base = String(c.baseUrl).replace(/\/+$/, '');
     var url = /\/chat\/completions$/.test(base) ? base : base + '/chat/completions';
 
@@ -546,7 +549,7 @@ hostEl.classList.toggle('is-full', full);
       return r.json().then(function (d) { clearTimeout(tm); return d; });
     }).then(function (d) {
       var msg = d && d.choices && d.choices[0] && d.choices[0].message;
-var text = msg ? (msg.content || '') : '';
+      var text = msg ? (msg.content || '') : '';
       if (typeof text !== 'string' || !text.trim()) throw new Error('模型没有返回内容');
       return text;
     });
@@ -574,7 +577,7 @@ var text = msg ? (msg.content || '') : '';
     var lines = raw.split('\n');
     return {
       title: (lines[0] || '今天').replace(/^#+\s*/, '').slice(0, 40),
-mood: '', weather: '', tags: [],
+      mood: '', weather: '', tags: [],
       body: raw
     };
   }
@@ -605,7 +608,7 @@ mood: '', weather: '', tags: [],
       '5. 不要写标题党，不要出现「作为 AI」之类',
       '只输出一个 JSON 对象，不要任何解释、不要代码块：',
       '{"title":"8字以内的标题","mood":"平静/开心/想念/难过/疲惫/期待/烦躁 里选一个","weather":"晴或阴或小雨这类两个字的天气","tags":["两个短标签"],"body":"正文，用\\n\\n分段"}'
-].filter(function (x) { return !!x; }).join('\n');
+    ].filter(function (x) { return !!x; }).join('\n');
 
     var parts = [];
     if (mem.length) {
@@ -633,7 +636,7 @@ mood: '', weather: '', tags: [],
         if (auto) {
           var rec = {
             id: newId(),
-t: Date.now(),
+            t: Date.now(),
             u: Date.now(),
             title: d.title || (monthLabel(Date.now()) + '的记忆'),
             mood: mood,
@@ -674,7 +677,7 @@ t: Date.now(),
           S.busy = '';
           paint();
         }
-var m = err && err.message ? err.message : '';
+        var m = err && err.message ? err.message : '';
         if (m === 'NO_API') { if (!auto) Miya.toast('还没配对话接口，先去设置里填'); return false; }
         if (!auto) {
           if (m.indexOf('abort') >= 0 || m.indexOf('Abort') >= 0) Miya.toast('等太久了，先自己写吧');
@@ -706,7 +709,7 @@ var m = err && err.message ? err.message : '';
 
     /* 有 ts 的消息按真正的零点切，没有的退回"时间差累计"估 */
     var midnight = new Date();
-midnight.setHours(0, 0, 0, 0);
+    midnight.setHours(0, 0, 0, 0);
     var dayStart = midnight.getTime();
 
     for (var i = all.length - 1; i >= 0; i--) {
@@ -735,7 +738,7 @@ midnight.setHours(0, 0, 0, 0);
         return (m.from === 'me' ? '我' : (c.name || 'TA')) + '：' +
           String(m.text).replace(/\s+/g, ' ').slice(0, 300);
       }).join('\n'),
-count: picked.length,
+      count: picked.length,
       total: all.length,
       omitted: Math.max(0, cut)
     };
@@ -773,7 +776,7 @@ count: picked.length,
 
   var schedOn = false;
   function scheduleDaily() {
-if (schedOn) return;
+    if (schedOn) return;
     schedOn = true;
     setTimeout(ensureDaily, 6000);
     setInterval(ensureDaily, 10 * 60 * 1000);
@@ -811,7 +814,7 @@ if (schedOn) return;
       if (filter) {
         S.filter = filter.getAttribute('data-dy-filter');
         paint();
-return;
+        return;
       }
 
       var make = t.closest('[data-dy-make]');
@@ -844,7 +847,7 @@ return;
       if (act) {
         var a = act.getAttribute('data-dy-act');
         if (a === 'all') { S.ov = ''; S.filter = 'all'; S.page = 'list'; paint(); return; }
-if (a === 'daily') {
+        if (a === 'daily') {
           S.ov = '';
           paint();
           var pend = pendingChars();
@@ -869,7 +872,7 @@ if (a === 'daily') {
           S.ov = '';
           var bytes = 0;
           S.entries.forEach(function (x) { bytes += (String(x.title || '').length + String(x.body || '').length) * 2; });
-ask('日记存在本机索引库里，共 ' + S.entries.length + ' 篇、约 ' +
+          ask('日记存在本机索引库里，共 ' + S.entries.length + ' 篇、约 ' +
             (bytes > 1048576 ? (bytes / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(bytes / 1024)) + ' KB') +
             '。清空后不可恢复，确定清空全部吗？', function () {
             var ids = S.entries.map(function (x) { return x.id; });
@@ -891,7 +894,7 @@ ask('日记存在本机索引库里，共 ' + S.entries.length + ' 篇、约 ' +
           S.fresh = false;
           S.page = 'edit';
           S.ov = '';
-paint();
+          paint();
           return;
         }
         if (a === 'fav') {
@@ -927,7 +930,7 @@ paint();
 
       var cmd = t.closest('[data-dy]');
       if (cmd) {
-var c = cmd.getAttribute('data-dy');
+        var c = cmd.getAttribute('data-dy');
         if (c === 'new') { openOv('new'); return; }
         if (c === 'close') { Miya.closeApp(); return; }
         if (c === 'menu') { openOv('menu'); return; }
@@ -954,7 +957,7 @@ var c = cmd.getAttribute('data-dy');
   /* ======================= 外壳接管 ======================= */
   function syncShell() {
     var shell = document.getElementById('app-view-container');
-if (!shell) return;
+    if (!shell) return;
     /* 三个全屏 App 共用一套外壳：谁的页面自己标了 is-full，外壳才铺满。
        这里统一查三种页面，是为了让三个模块不管谁最后跑，结论都一样。 */
     var app = shell.querySelector('.dy-app, .mm-app, .th-app');
@@ -983,7 +986,7 @@ if (!shell) return;
     render: function (host) {
       hostEl = host;
       host.classList.add('dy-host');
-S.page = 'list';
+      S.page = 'list';
       S.id = null;
       S.ov = '';
       S.draft = null;
@@ -1013,12 +1016,18 @@ S.page = 'list';
     /* 某个角色已经写下的记忆，按时间倒序，返回 [{t,title,body}] */
     memories: function (charId, n) {
       return memories(charId, n || 6).map(function (e) {
-        return { t: e.t, title: e.title || '', body: e.body || '' };
+        /* kind / tags 一起带出去：聊天侧要据此把「剧场收场」那类挡掉 */
+        return {
+          t: e.t, title: e.title || '', body: e.body || '',
+          kind: e.kind || '', tags: (e.tags || []).slice(),
+          charId: e.charId || '', mood: e.mood || ''
+        };
       });
     },
     /* 今天还没写记忆的角色 */
     pending: function () { return pendingChars().map(function (c) { return { id: c.id, name: c.name }; }); },
-/* 别的模块往日记里落一篇（剧场收场时用） */
+
+    /* 别的模块往日记里落一篇（剧场收场时用） */
     add: function (opt) {
       opt = opt || {};
       var now = Date.now();

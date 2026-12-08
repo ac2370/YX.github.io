@@ -175,6 +175,7 @@ window.APP_CONFIG = {
     chatStream: true,      // 流式输出：边生成边发气泡
     multiSendGap: 800,     // 连发多条之间的间隔（毫秒）
     anxietyThreshold: 50,  // 焦虑值到这个数，没回就提前追
+    fontScale: 100,        // 全局字体缩放（百分比，80~130）
     wall: ''               // 桌面壁纸 dataURL
   };
   const settings = Object.assign({}, SETTINGS_DEFAULT, store.get('settings', {}));
@@ -182,6 +183,10 @@ window.APP_CONFIG = {
 
   function applySettings() {
     document.body.classList.toggle('is-opaque', !!settings.opaque);
+
+    /* 全局字体缩放：只改字号，按钮和间距保持原样 */
+    const fs = Math.min(130, Math.max(80, Number(settings.fontScale) || 100));
+    document.documentElement.style.setProperty('--font-scale', String(fs / 100));
 
     /* 壁纸：有就铺到外壳上，没有就还原成原来的磨砂渐变 */
     const wall = settings.wall || '';
@@ -1135,13 +1140,13 @@ window.APP_CONFIG = {
       for (let i = 0; i < first; i++) cells += '<span style="height:26px"></span>';
       for (let d = 1; d <= days; d++) {
         const today = d === 2;
-        cells += '<span style="height:26px;display:grid;place-items:center;font-size:10px;border-radius:9px;' +
+        cells += '<span style="height:26px;display:grid;place-items:center;font-size:calc(var(--font-scale) * 10px);border-radius:9px;' +
           (today ? 'background:#26282b;color:#fff;font-weight:500;' : 'color:#5e636a;') + '">' + d + '</span>';
       }
       host.innerHTML = html([
         '<div class="glass-card" style="padding:14px 12px">',
         '  <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:2px;margin-bottom:6px">',
-        week.map((w) => '<span style="text-align:center;font-size:8.5px;letter-spacing:.5px;color:#a8adb2">' + w + '</span>').join(''),
+        week.map((w) => '<span style="text-align:center;font-size:calc(var(--font-scale) * 8.5px);letter-spacing:.5px;color:#a8adb2">' + w + '</span>').join(''),
         '  </div>',
         '  <div style="display:grid;grid-template-columns:repeat(7,1fr);gap:2px">' + cells + '</div>',
         '</div>',

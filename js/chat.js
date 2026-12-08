@@ -899,7 +899,17 @@
       const tx = db.transaction('bg', 'readonly');
       const r = tx.objectStore('bg').get(id);
       r.onsuccess = () => {
-        const v = (r.result && r.result.data) || '';
+        const rec = r.result || null;
+        if (!rec) { bgCache[id] = ''; resolve(''); return; }
+        /* 新记录存原始 Blob，不经过 canvas，尺寸和画质都不动；
+           老记录还是 dataURL，照常兼容。 */
+        if (rec.blob instanceof Blob) {
+          const u = URL.createObjectURL(rec.blob);
+          bgCache[id] = u;
+          resolve(u);
+          return;
+        }
+        const v = String(rec.data || '');
         bgCache[id] = v;
         resolve(v);
       };
@@ -907,18 +917,36 @@
     }));
   }
 
-  function bgPut(id, dataUrl) {
-    bgCache[id] = dataUrl;
+  function bgCacheSet(id, rec) {
+    const old = bgCache[id];
+    if (old && old.indexOf('blob:') === 0) {
+      try { URL.revokeObjectURL(old); } catch (e) { }
+    }
+    if (rec && rec.blob instanceof Blob) {
+      bgCache[id] = URL.createObjectURL(rec.blob);
+    } else {
+      bgCache[id] = String((rec && rec.data) || '');
+    }
+  }
+
+  function bgPut(id, data) {
+    const rec = (data instanceof Blob)
+      ? { id: id, blob: data, type: data.type || '', at: Date.now() }
+      : { id: id, data: String(data || ''), at: Date.now() };
     return bgDB().then((db) => new Promise((resolve, reject) => {
       const tx = db.transaction('bg', 'readwrite');
-      tx.objectStore('bg').put({ id: id, data: dataUrl, at: Date.now() });
-      tx.oncomplete = () => resolve(true);
+      tx.objectStore('bg').put(rec);
+      tx.oncomplete = () => { bgCacheSet(id, rec); resolve(true); };
       tx.onerror = () => reject(tx.error || new Error('idb_write_failed'));
       tx.onabort = () => reject(tx.error || new Error('idb_write_aborted'));
     }));
   }
 
   function bgDel(id) {
+    const old = bgCache[id];
+    if (old && old.indexOf('blob:') === 0) {
+      try { URL.revokeObjectURL(old); } catch (e) { }
+    }
     delete bgCache[id];
     return bgDB().then((db) => new Promise((resolve, reject) => {
       const tx = db.transaction('bg', 'readwrite');
@@ -3711,16 +3739,15 @@
       bg.addEventListener('change', () => {
         const f = bg.files && bg.files[0];
         if (!f) return;
-        fileToDataUrl(f, (url) => {
-          if (!url) { Miya.toast('这张图读不了'); return; }
-          bgPut(c.id, url).then(() => {
-            /* 联系人里只留一个小标记，图本身不再进 localStorage */
-            patch((t) => { delete t.chatBg; t.chatBgId = c.id; });
-            Miya.toast('背景换好了');
-            paintInfo(host);
-          }).catch(() => {
-            Miya.toast('背景没存下，浏览器本地空间可能满了');
-          });
+        /* 背景不缩、不转 WebP：直接把原文件存进 IndexedDB，
+           显示时用 Blob URL，尺寸、清晰度和文件本身一致。 */
+        bgPut(c.id, f).then(() => {
+          /* 联系人里只留一个小标记，图本身不再进 localStorage */
+          patch((t) => { delete t.chatBg; t.chatBgId = c.id; });
+          Miya.toast('背景换好了');
+          paintInfo(host);
+        }).catch(() => {
+          Miya.toast('背景没存下，浏览器本地空间可能满了');
         });
       });
     }

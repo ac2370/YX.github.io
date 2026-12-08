@@ -30,7 +30,7 @@
     chat: { title: '聊天', sub: '显示与上下文' },
     look: { title: '外观', sub: '主题 · 字体 · 壁纸' },
     chatApi: { title: '对话模型', sub: '地址 · 密钥 · 模型' },
-    imageApi: { title: '生图模型', sub: '画幅 · 画像 · 提示词' },
+    imageApi: { title: '生图模型', sub: '锁脸 · 画幅 · 画像' },
     voiceApi: { title: '语音模型', sub: '地址 · 音色 · 试听' },
     data: { title: '数据', sub: '导出与清理' },
     about: { title: '关于', sub: 'MIYA' }
@@ -198,7 +198,7 @@
       '<p class="st-group">接口</p>',
       '<div class="st-menu">',
       item('chatApi', 'bridge', '对话模型', '地址 · 密钥 · 拉取模型', chatVal),
-      item('imageApi', 'beautify', '生图模型', '画幅 · 画像 · 提示词', imgVal),
+      item('imageApi', 'beautify', '生图模型', '锁脸 · 画幅 · 画像', imgVal),
       item('voiceApi', 'music', '语音模型', '地址 · 音色 · 试听', voiceVal),
       '</div>',
 
@@ -634,7 +634,7 @@
   ];
 
   /* ---------------- 画像：锁脸用的参考照片 ---------------- */
-  const FACE_TIP = '「我」和每个角色各传一张正脸清楚的照片。聊天里让 TA 发照片、查手机相册，都按这个形象出图。带图的通道（GPT 这类）会把照片一起发过去保脸型，像不像看模型；NAI 这类只吃文字的，就靠下面那句长相描述。';
+  const FACE_TIP = '「我」和每个角色各传一张正脸清楚的照片。带参考图的通道会把照片一起发过去保脸型；服务商不吃参考图时（比如只支持纯文字生图的中转），就只剩下面那句长相描述。传完点「测试锁脸」，它会告诉你这次到底有没有把照片发出去。';
 
   function faceRowHTML(k, name, rec) {
     const img = (rec && rec.img) ? String(rec.img) : '';
@@ -656,6 +656,43 @@
       '  </div>',
       '</div>'
     ].join('');
+  }
+
+  /* 锁脸对象：自动 / 我 / 对方 / 两人 */
+  function faceTarget() {
+    const F = Miya.Face;
+    if (!F) return null;
+    const list = F.contacts() || [];
+    const has = function (c) { return c && c.id && F.has(c.id); };
+    return list.filter(has)[0] || list[0] || null;
+  }
+
+  function faceChipsHTML() {
+    const c = Miya.api.get('image');
+    const mode = String(c.faceMode || 'auto');
+    const t = faceTarget();
+    const tn = t ? String(t.note || t.name || '对方').slice(0, 5) : '对方';
+    const opt = [
+      ['auto', '自动', '跟场景'],
+      ['me', '我', '只锁我'],
+      ['other', tn, '只锁 TA'],
+      ['both', '两人', '我 + TA']
+    ];
+    return '<div class="st-chips is-4" data-facechips>' + opt.map(function (o) {
+      return '<button class="st-chip' + (mode === o[0] ? ' on' : '') + '" type="button" data-facemode="' + o[0] + '">' +
+        '<b>' + esc(o[1]) + '</b><span>' + esc(o[2]) + '</span></button>';
+    }).join('') + '</div>';
+  }
+
+  function faceModeNote() {
+    const c = Miya.api.get('image');
+    const mode = String(c.faceMode || 'auto');
+    const t = faceTarget();
+    const tn = t ? (t.note || t.name || '对方') : '对方';
+    if (mode === 'me') return '只发「我」的参考图，对方只用文字描述。';
+    if (mode === 'other') return '只发「' + tn + '」的参考图，你不用画像。';
+    if (mode === 'both') return '「我」和「' + tn + '」两张一起发；只收一张图的服务商会把两张脸拼成左右一格。';
+    return '自动：按聊天场景决定。TA 自拍只发 TA，拍我只发我，合照才发两张。';
   }
 
   function faceRowsHTML() {
@@ -730,6 +767,10 @@
       ).join(''),
       '</div>',
 
+      '<p class="st-group">锁脸对象</p>',
+      faceChipsHTML(),
+      '<p class="st-note" data-facewho>' + esc(faceModeNote()) + '</p>',
+
       '<p class="st-group">画像</p>',
       '<p class="st-note">' + esc(FACE_TIP) + '</p>',
       '<div class="st-card st-faces" data-faces>' + faceRowsHTML() + '</div>',
@@ -761,6 +802,7 @@
 
       '<div class="st-actions">',
       '<button class="st-btn" type="button" data-testimg>测试生图</button>',
+      '<button class="st-btn" type="button" data-testface>测试锁脸</button>',
       '</div>',
       '<div class="st-result" data-result="image"></div>',
       '<p class="st-note">生图由浏览器直接请求你填的地址，不走 Netlify Function，所以没有 10 秒超时。如果提示跨域失败，说明服务商不允许浏览器直连。</p>'
@@ -1220,6 +1262,54 @@
       });
   }
 
+  /* 画像锁脸自检：拿一张已传的参考图真跑一次，告诉你走了哪条通道 */
+  function runFace(host) {
+    const out = host.querySelector('[data-result="image"]');
+    const F = Miya.Face;
+    if (!out) return;
+    if (!F) { Miya.toast('画像模块还没加载'); return; }
+
+    const keys = Object.keys(F.all()).filter(function (k) { return F.has(k); });
+    if (!keys.length) { Miya.toast('先在「画像」里传一张正脸照片'); return; }
+
+    const cfg = Miya.api.get('image');
+    const mode = String(cfg.faceMode || 'auto');
+    const t = faceTarget();
+    let key = F.has('me') ? 'me' : keys[0];
+    if (mode === 'other' && t && F.has(t.id)) key = t.id;
+    if (mode === 'both' && F.has('me') && t && F.has(t.id)) key = t.id;
+    const c = key === 'me' ? null : F.findContact(key);
+    const name = key === 'me' ? F.myName() : ((c && (c.note || c.name)) || 'TA');
+
+    out.innerHTML = '<div class="st-res is-wait">正在用「' + esc(name) + '」的参考图试一张…</div>';
+
+    F.makeDetailed({
+      refs: [key],
+      meKey: key === 'me',
+      otherKey: key === 'me' ? false : key,
+      meName: F.myName(),
+      otherName: name,
+      scene: '一张普通的室内自拍，正脸对着镜头，自然光，手机前置镜头',
+      size: '1024x1024',
+      warn: false
+    }).then(function (r) {
+      const label = r.path === 'edits'
+        ? '带参考图：/images/edits（multipart）'
+        : (r.path === 'image-ref'
+          ? '带参考图：/images/generations + image 字段'
+          : '纯文字：服务商没有接受参考图，这张锁不了脸');
+      out.innerHTML = '<img class="st-res-img" src="' + r.src + '" alt="锁脸测试">' +
+        '<div class="st-note">' + esc(label) + '</div>' +
+        '<button class="st-btn" type="button" data-saveimg>存入相册</button>';
+      out._src = r.src;
+    }).catch(function (err) {
+      const msg = String((err && err.message) || err);
+      out.innerHTML = '<div class="st-res is-err">' +
+        esc(/failed to fetch|networkerror|load failed/i.test(msg) ? CORS_TIP : msg) +
+        '<br>参考图没发出去，锁脸不会生效。</div>';
+    });
+  }
+
   /* 语音：浏览器直连 /audio/speech，合成完直接播放 */
   function runTTS(host) {
     const c = Miya.api.get('voice');
@@ -1494,6 +1584,25 @@
         return;
       }
 
+      /* ---- 锁脸对象 ---- */
+      const fmode = e.target.closest('[data-facemode]');
+      if (fmode) {
+        const val = fmode.dataset.facemode;
+        const c = Miya.api.get('image');
+        c.faceMode = val;
+        const t = faceTarget();
+        if (t && (val === 'other' || val === 'both')) c.faceContact = t.id;
+        Miya.api.set('image', c);
+        Miya.$$('[data-facemode]', host).forEach((b) => {
+          b.classList.toggle('on', b.dataset.facemode === val);
+        });
+        const who = host.querySelector('[data-facewho]');
+        if (who) who.textContent = faceModeNote();
+        const label = val === 'me' ? '只锁我的脸' : val === 'other' ? '只锁 TA 的脸' : val === 'both' ? '锁两张脸' : '按场景自动选';
+        Miya.toast('出图锁脸：' + label);
+        return;
+      }
+
       /* ---- 清 seed ---- */
       if (e.target.closest('[data-seedclear]')) {
         const c = Miya.api.get('image');
@@ -1514,6 +1623,7 @@
       /* ---- 三个测试按钮 ---- */
       if (e.target.closest('[data-testchat]')) { runPing(host); return; }
       if (e.target.closest('[data-testimg]')) { runImage(host); return; }
+      if (e.target.closest('[data-testface]')) { runFace(host); return; }
       if (e.target.closest('[data-testtts]')) { runTTS(host); return; }
 
       /* ---- 生成的图存进相册 ---- */

@@ -2539,9 +2539,10 @@
 
       const cName = t.note || t.name || 'TA';
       Miya.Face.make({
-        refs: ask.kind === 'self' ? [id] : ['me', id],
+        /* 「拍我」只需要我的脸；「合照」才把两张都发过去 */
+        refs: ask.kind === 'self' ? [id] : (ask.kind === 'you' ? ['me'] : ['me', id]),
         meKey: ask.kind !== 'self',
-        otherKey: id,
+        otherKey: ask.kind === 'you' ? false : id,
         meName: ME.name,
         otherName: cName,
         scene: Miya.Face.shut(ask.kind, { cName: cName, meName: ME.name }),

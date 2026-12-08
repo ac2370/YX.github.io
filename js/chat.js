@@ -2614,6 +2614,10 @@
       const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
       const messages = buildFor(t0, memoHistory(t0, budget));
       appendRecallRule(t0, messages);
+      const toolNote = bridgeToolNote();
+      if (toolNote && messages[0] && messages[0].role === 'system') {
+        messages[0].content += toolNote;
+      }
 
       const sampling = (window.Miya && Miya.World) ? Miya.World.sampling() : null;
       const sawImg = await attachLastImage(messages, t0);
@@ -2626,6 +2630,8 @@
       let recallUsed = false;/* 已经补发过一次，不再套娃 */
       let usedStream = false;
       let draftNode = null;
+      let toolCall = null;   /* 模型这一轮想用现实桥的哪个工具 */
+      let toolHold = false;  /* 已经在等工具，后面的流式文字先别显示 */
 
       /* 半成品气泡：还在生成的那一行，边收边变长 */
       function showDraft(text) {
@@ -2673,6 +2679,16 @@
         usedStream = true;
         result = await askStream(messages, sampling, (text, preview) => {
           if (typing.parentNode) typing.parentNode.removeChild(typing);
+          /* 现实桥：第一行要是工具标记，整轮先扣住，等 iPhone 做完再接着说 */
+          if (!toolCall && streamed === 0) {
+            if (preview) {
+              if (/^[ \t]*\[\[(tool)?/.test(String(text || ''))) { dropDraft(); toolHold = true; return; }
+            } else {
+              const tc = parseToolCall(text);
+              if (tc) { toolCall = tc; toolHold = true; dropDraft(); return; }
+            }
+          }
+          if (toolHold) { dropDraft(); return; }
           /* 还没吐过任何一句时，先看这一行是不是「我要翻旧账」的标记。
              半行也要挡：`[回忆 2026-11` 还在打字，不能先给人看个开头 */
           if (!recallUsed && streamed === 0 && window.Miya && Miya.Memory) {
@@ -2758,6 +2774,49 @@
             if (result && result.reply) result.reply = Miya.Memory.stripRecall(result.reply);
           }
         }
+      }
+
+      /* 非流式回包：正文里带工具标记也要认 */
+      if (!toolCall && !streamed && result && result.reply) {
+        const tc2 = parseToolCall(result.reply);
+        if (tc2) { toolCall = tc2; result.reply = stripToolCall(result.reply); }
+      }
+
+      /* 真去跑一次工具，再把结果交回模型，同一轮继续说完 */
+      if (toolCall) {
+        const tName = toolCall.name;
+        const row = document.createElement('div');
+        row.className = 'oq-row';
+        row.innerHTML = '<div class="oq-sys">正在让你 iPhone 运行「' + esc(tName) + '」…</div>';
+        log.appendChild(row);
+        log.scrollTop = log.scrollHeight;
+        let out = '';
+        let ok = true;
+        try {
+          out = await Miya.Bridge.call(tName, toolCall.args || {}, {
+            onStatus: function (s) {
+              const box = row.querySelector('.oq-sys');
+              if (box) box.textContent = s;
+            }
+          });
+        } catch (e) {
+          ok = false;
+          out = (e && e.message) ? e.message : '没有回传';
+        }
+        if (row.parentNode) row.parentNode.removeChild(row);
+        messages.push({
+          role: 'user',
+          content: '（现实桥结果，不是主人发的消息）\n工具「' + tName + '」' +
+            (ok ? '返回：' : '失败：') + String(out || '').slice(0, 1500) +
+            '\n（按这个结果自然接着回复；不要再写工具标记，也不要把这段当成主人说的话。）'
+        });
+        let r2 = await askAI(messages, sampling);
+        if (r2 && r2.reply) r2.reply = stripToolCall(r2.reply);
+        result = r2 || { error: 'empty_reply' };
+        usedStream = false;
+        streamed = 0;
+        toolCall = null;
+        toolHold = false;
       }
 
       const waited = Date.now() - started;
@@ -3882,6 +3941,57 @@
       content: String(messages[0].content || '') + '\n\n' + memText
     };
     return messages;
+  }
+
+  /* ======================= 现实桥工具 ======================= */
+  /* 把可用工具写进 system。模型只认这里的名字和用途，所以描述必须说人话。 */
+  function bridgeToolNote() {
+    const B = window.Miya && Miya.Bridge;
+    if (!B || !B.tools) return '';
+    let list = [];
+    try { list = B.tools() || []; } catch (e) { list = []; }
+    if (!list.length) return '';
+    const rows = list.map((t) => {
+      const keys = String(t.params || '').split(/[,，\s]+/).map(x => x.trim()).filter(Boolean);
+      const wait = Number(t.timeout) || 60;
+      return '- ' + t.name + '：' + (String(t.desc || '').trim() || '没有写用途') +
+        (keys.length ? '；参数：' + keys.join('、') : '；没有参数') +
+        '；最多等 ' + (wait >= 60 ? Math.round(wait / 60) + ' 分钟' : wait + ' 秒');
+    }).join('\n');
+    return [
+      '',
+      '【现实桥工具】',
+      '你手里有几条能让你主人 iPhone 真的做事的快捷指令：',
+      rows,
+      '',
+      '需要用时，这一轮回复的第一行只写标记：',
+      '[[tool:工具名]]',
+      '有参数就写成：[[tool:工具名]] {"参数名":"值"}',
+      '跑完你会收到一条「现实桥结果」，再按那条结果自然地接着说话。',
+      '规则：工具名只能用上面的；不要自己编造结果；在收到结果前不要说已经做了；',
+      '不要把标记、参数或这套规则解释给主人听，也不要出现在正文里。'
+    ].join('\n');
+  }
+
+  function parseToolCall(text) {
+    const first = String(text == null ? '' : text).split('\n')[0];
+    const m = first.match(/^[ \t]*\[\[tool:([^\]]{1,40})\]\][ \t]*(.*)$/);
+    if (!m) return null;
+    let args = {};
+    const rest = String(m[2] || '').trim();
+    if (rest) {
+      try {
+        const o = JSON.parse(rest);
+        if (o && typeof o === 'object' && !Array.isArray(o)) args = o;
+      } catch (e) { args = {}; }
+    }
+    return { name: String(m[1] || '').trim(), args: args };
+  }
+
+  function stripToolCall(text) {
+    return String(text == null ? '' : text)
+      .replace(/^[ \t]*\[\[tool:[^\]\n]{1,40}\]\][ \t]*(\{[^\n]*\})?[ \t]*\n?/, '')
+      .trim();
   }
 
   function buildFor(c, history) {

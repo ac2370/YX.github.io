@@ -1599,6 +1599,15 @@
     ].join('');
 
     const log = host.querySelector('[data-log]');
+    /* 滚动了才把顶栏下面那层渐隐收紧，没滚动时保持轻透 */
+    const threadEl = host.querySelector('.oq-thread');
+    if (threadEl && log) {
+      const syncScrolled = () => {
+        threadEl.classList.toggle('is-scrolled', log.scrollTop > 4);
+      };
+      log.addEventListener('scroll', syncScrolled, { passive: true });
+      syncScrolled();
+    }
     let twOnce = null;
 
     function renderLog() {

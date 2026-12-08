@@ -2940,7 +2940,7 @@
   /* ================= 聊天信息（会话设置面板） ================= */
   /* 只留这套单机架构里真能改行为的项。float 的状态栏、双语、流式、
      思维链、线下模式、群聊、通话音背景，都依赖我们没有的模块，不做。 */
-  const ci = { id: '', sub: '', kw: '', note: false };
+  const ci = { id: '', sub: '', kw: '', note: false, memEdit: '', memDraft: '' };
   let ciJump = null;
 
   function ciToggle(attr, label, on) {
@@ -3029,8 +3029,12 @@
 
       '  <p class="ci-title">记忆</p>',
       '  <div class="ci-group">',
-      '    <button class="ci-row" type="button" data-act="memory"><span class="ci-label">长期记忆</span>',
-      '      <span class="ci-value">' + ((c.memo && c.memo.text) ? (c.memo.text.length + ' 字') : '还没有') + '</span>' +
+      '    <button class="ci-row" type="button" data-act="memory"><span class="ci-label">记忆中枢</span>',
+      '      <span class="ci-value">' + (function () {
+             var n = Miya.Memory ? Miya.Memory.facts.list(c.id).length : 0;
+             var d = (c.memo && c.memo.text) ? c.memo.text.length : 0;
+             return n ? (n + ' 条事实') : d ? (d + ' 字旧摘要') : '还没有';
+           })() + '</span>' +
            '<span class="ci-arrow">›</span></button>',
       '  </div>',
 
@@ -3129,34 +3133,110 @@
     ].join('');
   }
 
-  /* 长期记忆：看一下现在记住了什么、多少回合整理一次 */
+  /* 记忆页：印象 / 不该忘的 / 每日记忆 / 月归档 / 预览 / 自动整理 */
+  function mmdd(t) {
+    const d = new Date(t);
+    return ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+  }
+
   function memoryPane(c) {
+    const M = window.Miya && Miya.Memory;
+    if (!M) {
+      return '<div class="ci-wrap"><p class="ci-hint">记忆中枢没加载（js/memory.js 没进来）。</p></div>';
+    }
+    const mem = M.get(c.id) || { impression: '', facts: [], archive: {} };
+    const out = ['<div class="ci-wrap">'];
+
+    /* 角色对你的印象 */
+    out.push('<p class="ci-title">它眼里的你</p>');
+    if (ci.memEdit === 'impression') {
+      out.push('<div class="ci-memo"><textarea class="ci-ta" data-mem-imp rows="4" placeholder="它相处下来对你的判断，一两句就够">' +
+        esc(ci.memDraft || '') + '</textarea>' +
+        '<div class="ci-ta-bar"><button class="ci-mini is-grey" type="button" data-act="mem-imp-cancel">取消</button>' +
+        '<button class="ci-mini" type="button" data-act="mem-imp-save">保存</button></div></div>');
+    } else if (String(mem.impression || '').trim()) {
+      out.push('<button class="ci-memo is-tap" type="button" data-act="mem-imp-edit">' + esc(mem.impression) + '</button>');
+    } else {
+      out.push('<div class="ci-group"><button class="ci-row" type="button" data-act="mem-imp-edit">' +
+        '<span class="ci-label">还没有印象</span><span class="ci-value">点这里写一段</span></button></div>');
+    }
+
+    /* 不该忘的事 */
+    out.push('<p class="ci-title">不该忘的事</p>');
+    const facts = (mem.facts || []);
+    if (facts.length) {
+      out.push('<div class="ci-group">');
+      facts.forEach((f) => {
+        out.push('<div class="ci-row"><span class="ci-label">' + esc(f.k) + '</span>' +
+          '<span class="ci-value">' + esc(f.v) + '</span>' +
+          '<button class="ci-x" type="button" data-act="mem-fact-del" data-k="' + esc(f.k) + '" aria-label="删除">×</button></div>');
+      });
+      out.push('</div>');
+    }
+    if (ci.memEdit === 'fact') {
+      out.push('<div class="ci-group"><div class="ci-row">' +
+        '<input class="ci-in" data-mem-k placeholder="生日 / 雷区 / 约定">' +
+        '<input class="ci-in" data-mem-v placeholder="内容"></div>' +
+        '<div class="ci-row ci-bar"><button class="ci-mini is-grey" type="button" data-act="mem-fact-cancel">取消</button>' +
+        '<button class="ci-mini" type="button" data-act="mem-fact-save">保存</button></div></div>');
+    } else {
+      out.push('<div class="ci-group"><button class="ci-row" type="button" data-act="mem-fact-add">' +
+        '<span class="ci-label">添加一条</span><span class="ci-value">生日、雷区、约定</span></button></div>');
+    }
+    out.push('<p class="ci-hint">只有「不该过期」的才放这里。今天吃了什么、临时情绪，交给每日记忆。</p>');
+
+    /* 每日记忆：每天 0 点写一篇，扑掉剧场那类 */
+    out.push('<p class="ci-title">每日记忆</p>');
+    const raw = (window.Miya && Miya.Diary && Miya.Diary.memories) ? Miya.Diary.memories(c.id, 60) : [];
+    const days = raw.filter((e) => e && e.kind !== 'theater' &&
+      !(Array.isArray(e.tags) && e.tags.indexOf('剧场') >= 0)).slice(0, 7);
+    if (days.length) {
+      out.push('<div class="ci-group">');
+      days.forEach((e) => {
+        out.push('<button class="ci-row" type="button" data-act="mem-diary">' +
+          '<span class="ci-label">' + mmdd(e.t) + '</span>' +
+          '<span class="ci-value">' + esc(String(e.title || '无题').slice(0, 10)) + '</span></button>');
+      });
+      out.push('</div>');
+      out.push('<p class="ci-hint">每天 0 点，TA 会把刚过完的那一天写成一篇。第二天聊天时，它就知道自己那天在想什么。</p>');
+    } else {
+      out.push('<p class="ci-hint">还没有每日记忆。今晚 0 点后写第一篇（那天聊过、或在 App 里动过，才写）。</p>');
+    }
+
+    /* 月归档 */
+    const archKeys = Object.keys(mem.archive || {}).sort().reverse().slice(0, 6);
+    if (archKeys.length) {
+      out.push('<p class="ci-title">月度归档</p><div class="ci-group">');
+      archKeys.forEach((k) => {
+        out.push('<div class="ci-row"><span class="ci-label">' + esc(k.replace('-', ' 年 ')) + ' 月</span>' +
+          '<span class="ci-value">' + esc(String(mem.archive[k] || '').slice(0, 28)) + '</span></div>');
+      });
+      out.push('</div>');
+    }
+
+    /* 预览：聊天里真正吃到的那一段 */
+    const blk = String(M.block(c.id) || '').trim();
+    out.push('<p class="ci-title">聊天时它现在记得的</p>');
+    out.push(blk ? '<div class="ci-memo ci-memo-ta">' + esc(blk) + '</div>'
+      : '<p class="ci-hint">这一段现在是空的。写过日记、加过事实之后就会有内容。</p>');
+
+    /* 旧的长期记忆（散文摘要）：整理与清空 */
     const memo = memoOf(c);
     const limit = Math.max(MEMO_TURNS_MIN, Number(c.memoTurns) || MEMO_TURNS_DEFAULT);
-    const when = memo.ts ? Miya.hhmm(new Date(memo.ts)) : '';
-    return [
-      '<div class="ci-wrap">',
-      memo.text
-        ? '  <div class="ci-memo">' + esc(memo.text) + '</div>'
-        : '  <div class="ci-group"><div class="ci-row"><span class="ci-label">还没有整理过</span>' +
-          '<span class="ci-value">' + (memo.turns || 0) + ' / ' + limit + ' 回合</span></div></div>',
-      '  <p class="ci-hint">' + (memo.text
-        ? '记到 ' + (memoMark(c, memo)) + ' 那一条' + (when ? '，上次整理于 ' + esc(when) : '') +
-          '。之后只把这段话加上最近的原始对话一起发出去，聊得再久也不会丢掉前面的设定。'
-        : '前面的对话会被压成一段话，代替原记录进上下文，防止聊久了跑偏。') + '</p>',
-
-      '  <p class="ci-title">自动整理</p>',
-      '  <div class="ci-group">',
-      '    <label class="ci-row"><span class="ci-label">每聊多少回合</span>' +
-        '<input class="ci-num" type="number" data-memo-turns min="' + MEMO_TURNS_MIN + '" max="200" step="1" value="' +
-        limit + '"><span class="ci-unit">回合</span></label>',
-      '    <button class="ci-row" type="button" data-act="memo-now"><span class="ci-label">现在整理一次</span>' +
-        '<span class="ci-value">' + (memo.turns || 0) + ' / ' + limit + '</span></button>',
-      memo.text ? '    <button class="ci-row is-danger" type="button" data-act="memo-clear"><span class="ci-label">清空记忆</span></button>' : '',
-      '  </div>',
-      '  <p class="ci-hint">回合 = TA 回你一次。到数后会在后台悄悄整理一次，不打断你聊天。</p>',
-      '</div>'
-    ].join('');
+    out.push('<p class="ci-title">自动整理</p>');
+    out.push('<div class="ci-group">');
+    out.push('<label class="ci-row"><span class="ci-label">每聊多少回合</span>' +
+      '<input class="ci-num" type="number" data-memo-turns min="' + MEMO_TURNS_MIN + '" max="200" step="1" value="' +
+      limit + '"><span class="ci-unit">回合</span></label>');
+    out.push('<button class="ci-row" type="button" data-act="memo-now"><span class="ci-label">现在整理一次</span>' +
+      '<span class="ci-value">' + (memo.turns || 0) + ' / ' + limit + '</span></button>');
+    if (memo.text) {
+      out.push('<button class="ci-row is-danger" type="button" data-act="memo-clear"><span class="ci-label">清空旧摘要</span></button>');
+    }
+    out.push('</div>');
+    out.push('<p class="ci-hint">回合 = TA 回你一次。到数后会在后台悄悄把这一段的「事实」抽出来，写进上面的「不该忘的事」。</p>');
+    out.push('</div>');
+    return out.join('');
   }
 
   function markHit(text, kw) {
@@ -3365,15 +3445,64 @@
 
         if (act === 'memory') { ci.sub = 'memory'; paintInfo(host); return; }
 
+        if (act === 'mem-imp-edit') {
+          ci.memEdit = 'impression';
+          ci.memDraft = String((Miya.Memory && Miya.Memory.impression.get(c.id)) || '');
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'mem-imp-cancel') { ci.memEdit = ''; ci.memDraft = ''; paintInfo(host); return; }
+
+        if (act === 'mem-imp-save') {
+          const ta = host.querySelector('[data-mem-imp]');
+          const text = ta ? ta.value : '';
+          if (Miya.Memory) Miya.Memory.impression.set(c.id, text);
+          ci.memEdit = ''; ci.memDraft = '';
+          Miya.toast(text.trim() ? '记下了' : '印象清空了');
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'mem-fact-add') { ci.memEdit = 'fact'; paintInfo(host); return; }
+
+        if (act === 'mem-fact-cancel') { ci.memEdit = ''; paintInfo(host); return; }
+
+        if (act === 'mem-fact-save') {
+          const ki = host.querySelector('[data-mem-k]');
+          const vi = host.querySelector('[data-mem-v]');
+          const K = ki ? ki.value.trim() : '';
+          const V = vi ? vi.value.trim() : '';
+          if (!K || !V) { Miya.toast('两项都填一下'); return; }
+          if (Miya.Memory) Miya.Memory.facts.add(c.id, K, V, true);
+          ci.memEdit = '';
+          Miya.toast('记下了');
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'mem-fact-del') {
+          if (Miya.Memory) Miya.Memory.facts.del(c.id, btn.dataset.k);
+          Miya.toast('删掉了');
+          paintInfo(host);
+          return;
+        }
+
+        if (act === 'mem-diary') { Miya.openApp('diary'); return; }
+
         if (act === 'memo-now') {
           if (btn.dataset.busy === '1') return;
           btn.dataset.busy = '1';
           const val = btn.querySelector('.ci-value');
           if (val) val.textContent = '整理中…';
           summarize(c.id, { force: true }).then((r) => {
-            if (r && r.text) { Miya.toast('记好了'); paintInfo(host); return; }
-            if (r && r.error === 'short') Miya.toast('内容太少，先聊两句再来');
-            else Miya.toast('没整理成，接口没通？');
+            if (r && r.error === 'short') { Miya.toast('内容太少，先聊两句再来'); paintInfo(host); return; }
+            if (r && !r.error) {
+              Miya.toast(r.facts ? ('记下 ' + r.facts + ' 条') : '这段没什么该记的');
+              paintInfo(host);
+              return;
+            }
+            Miya.toast('没整理成，接口没通？');
             btn.dataset.busy = '';
             paintInfo(host);
           });
@@ -3620,6 +3749,25 @@
     return recentHistory(c, budget);
   }
 
+  /* 记忆中枢：目录 + 近三天日记 + 不该忘的事 + 刚刚做过什么。
+     接在 system 最后面 —— 离对话最近，权重最高。
+     剧场不读：剧场走自己的 messages，不经过这里。 */
+  function appendMemory(c, messages) {
+    if (!messages || !messages.length) return messages;
+    if (!window.Miya || !Miya.Memory || typeof Miya.Memory.block !== 'function') return messages;
+    if (!messages[0] || messages[0].role !== 'system') {
+      messages.unshift({ role: 'system', content: '' });
+    }
+    let memText = '';
+    try { memText = String(Miya.Memory.block(c.id) || '').trim(); } catch (e) { memText = ''; }
+    if (!memText) return messages;
+    messages[0] = {
+      role: 'system',
+      content: String(messages[0].content || '') + '\n\n' + memText
+    };
+    return messages;
+  }
+
   function buildFor(c, history) {
     const hasWorld = !!(window.Miya && Miya.World);
     const messages = hasWorld
@@ -3653,7 +3801,8 @@
         content: messages[0].content + '\n\n' + wxText
       };
     }
-    return packAllFromSettings(c, messages);
+    packAllFromSettings(c, messages);
+    return appendMemory(c, messages);
   }
 
   /* 把设置里存的世界书和人设，全量压进第一条 system。
@@ -3751,16 +3900,22 @@
       .join('\n');
 
     const sys = [
-      '你是一个对话记忆整理器，只输出整理结果，不要任何解释和前缀。',
-      '把给你的聊天记录压缩成一份「长期记忆」，供这个角色之后继续扮演时参考。',
-      '必须保留：人物关系与称呼的变化、约定和承诺、发生过的具体事件与地点、对方明确说过的喜好和雷区、情绪的转折。',
-      '可以丢掉：寒暄、重复、没有信息量的附和。',
-      '用第三人称陈述句，条目之间用分号隔开，不要换行，总长不超过 500 字。',
-      '不许编造记录里没有的内容。'
+      '你是一个对话记忆整理器，只抽事实，不写散文、不写总结、不评价。',
+      '从聊天记录里挑出「以后还可能用得上的硬信息」，写成一条条短事实。',
+      '只收这五类：身份与关系（称呼、亲属、职业）、日期与数字（生日、纪念日、日程）、',
+      '明确的喜好与雷区（爱吃什么、受不了什么）、约定与承诺（答应过的事、时间地点）、',
+      '发生过且还会被提起的具体事件（一句话说清结果）。',
+      '不要收：当下的情绪、寒暄、重复的话、没有信息量的附和、你对对方的评价。',
+      '每一类都必须是聊天里明说过的，不许推测、不许编造。',
+      '最多 6 条，没有值得记的就返回空数组。',
+      '只输出一个 JSON 对象，不要解释、不要代码块：',
+      '{"facts":[{"k":"生日","v":"3月14日"}]}',
+      'k 是 2~4 个字的名目（生日 / 雷区 / 约定 / 称呼 / 工作），v 是 20 字以内的事实本身。'
     ].join('\n');
 
-    const oldMemo = String(memo.text || '').trim();
-    const user = (oldMemo ? '【已有记忆，请把新内容合并进来，旧信息不要丢】\n' + oldMemo + '\n\n' : '') +
+    const oldFacts = (Miya.Memory ? Miya.Memory.facts.list(id) : [])
+      .map((f) => f.k + '：' + f.v).join('；');
+    const user = (oldFacts ? '【已经记下的事实，别重复，有新信息就合并或替换】\n' + oldFacts + '\n\n' : '') +
       '【新的聊天记录】\n' + lines;
 
     const r = await askAI([
@@ -3770,19 +3925,38 @@
 
     if (!r.reply) return r;
 
-    const text = String(r.reply).replace(/\s*\n+\s*/g, ' ').replace(/\s{2,}/g, ' ').trim().slice(0, 900);
+    /* 只抽事实：写进「不该忘的事」，旧的散文摘要一并退场 */
+    let facts = [];
+    try {
+      const raw = String(r.reply);
+      const i = raw.indexOf('{');
+      const j = raw.lastIndexOf('}');
+      if (i >= 0 && j > i) {
+        const d = JSON.parse(raw.slice(i, j + 1));
+        facts = (d.facts || []).filter((f) => f && String(f.k || '').trim() && String(f.v || '').trim());
+      }
+    } catch (e) { facts = []; }
+
+    let added = 0;
+    if (Miya.Memory && facts.length) {
+      facts.slice(0, 6).forEach((f) => {
+        Miya.Memory.facts.add(id, String(f.k).trim().slice(0, 6), String(f.v).trim().slice(0, 40), true);
+        added++;
+      });
+    }
+
     const arr2 = load();
     const c2 = findContact(arr2, id);
     if (!c2) return { error: 'no_contact' };
     const m2 = memoOf(c2);
-    m2.text = text;
+    m2.text = '';
     const done = c2.messages || [];
     m2.upto = done.length;
     m2.uptoAt = done.length ? (done[done.length - 1].ts || 0) : 0;
     m2.turns = 0;
     m2.ts = Date.now();
     save(arr2);
-    return { text: text };
+    return { text: '', facts: added };
   }
 
   /* 每回复一次就记一轮，到阈值后在后台悄悄总结一次 */
@@ -3869,6 +4043,7 @@
       messages[0] = { role: 'system', content: messages[0].content + '\n\n' + wxNudge };
     }
     packAllFromSettings(c, messages);
+    appendMemory(c, messages);
     messages.push({
       role: 'user',
       content: '（只有你能看到的提示：上一句发出去已经 ' + gapMin + ' 分钟了，对方一直没说话。' +

@@ -2612,6 +2612,7 @@
 
       const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
       const messages = buildFor(t0, memoHistory(t0, budget));
+      appendRecallRule(t0, messages);
 
       const sampling = (window.Miya && Miya.World) ? Miya.World.sampling() : null;
       const sawImg = await attachLastImage(messages, t0);
@@ -2620,6 +2621,8 @@
       let result = null;
       let streamed = 0;      /* 流式下已经真正发出去的泡泡数 */
       let metaHit = false;   /* 这条回包崩人设了，整条作废 */
+      let recallKey = null;  /* 模型要求翻某一天/某个月 */
+      let recallUsed = false;/* 已经补发过一次，不再套娃 */
       let usedStream = false;
       let draftNode = null;
 
@@ -2669,6 +2672,18 @@
         usedStream = true;
         result = await askStream(messages, sampling, (text, preview) => {
           if (typing.parentNode) typing.parentNode.removeChild(typing);
+          /* 还没吐过任何一句时，先看这一行是不是「我要翻旧账」的标记。
+             半行也要挡：`[回忆 2026-11` 还在打字，不能先给人看个开头 */
+          if (!recallUsed && streamed === 0 && window.Miya && Miya.Memory) {
+            if (recallKey) { dropDraft(); return; }
+            const markish = /^[ \t]*[\[【（(]\s*回忆/.test(String(text || ''));
+            if (preview) {
+              if (markish) { dropDraft(); return; }
+            } else {
+              const rc = Miya.Memory.parseRecall(text);
+              if (rc) { recallKey = rc; dropDraft(); return; }
+            }
+          }
           if (Miya.Alive) {
             const ck = Miya.Alive.lineCheck(text);
             if (ck.kind !== 'text') { dropDraft(); return; }
@@ -2689,6 +2704,61 @@
       if (sawImg && !streamed && result.error === 'upstream_error') {
         result = await askAI(buildFor(t0, memoHistory(t0, budget)), sampling);
       }
+      /* 补发这一次跟着原来的模式走：上游是流式就继续流，别在第二段突然整段砸下来 */
+      const recallAsk = async () => {
+        if (usedStream) {
+          let r2 = await askStream(messages, sampling, (text, preview) => {
+            if (typing.parentNode) typing.parentNode.removeChild(typing);
+            if (window.Miya && Miya.Memory) {
+              const markish = /^[ \t]*[\[【（(]\s*回忆/.test(String(text || ''));
+              if (markish) { dropDraft(); return; }
+            }
+            if (Miya.Alive) {
+              const ck = Miya.Alive.lineCheck(text);
+              if (ck.kind !== 'text') { dropDraft(); return; }
+              if (Miya.Alive.isMeta(ck.text)) { dropDraft(); metaHit = true; return; }
+              text = ck.text;
+            }
+            if (preview) showDraft(text); else commitLine(text);
+          });
+          if (r2 && r2.error) r2 = await askAI(messages, sampling);
+          return (r2 && r2.reply) ? { reply: r2.reply, finish: r2.finish || '', streamed: r2.streamed } : r2;
+        }
+        return await askAI(messages, sampling);
+      };
+
+      /* ---- 主动回忆：这一轮被标记作废，翻出那天的记录再问一次 ---- */
+      if (!recallUsed && window.Miya && Miya.Memory) {
+        if (!recallKey && streamed === 0 && result && result.reply) {
+          const rc = Miya.Memory.parseRecall(result.reply);
+          if (rc) { recallKey = rc; result = { reply: '' }; }
+        }
+        if (recallKey && streamed === 0) {
+          recallUsed = true;
+          let pack = '';
+          try { pack = String(Miya.Memory.diaryFor(id, recallKey) || ''); } catch (e) { pack = ''; }
+          dropDraft();
+          if (pack) {
+            messages.push({
+              role: 'user',
+              content: pack +
+                '\n\n（这是你自己翻出来的记录。别承认自己翻了日记，按你记得的样子接着说；' +
+                '别复述原文，也不要再写 [回忆 …] 这种标记。）'
+            });
+            result = await recallAsk();
+            if (result && result.reply) result.reply = Miya.Memory.stripRecall(result.reply);
+          } else {
+            /* 那天什么都翻不着：让它按「记不清」答，不要空等 */
+            messages.push({
+              role: 'user',
+              content: '（你翻了，但那天没有写下任何东西。就按你确实想不起来的样子回答，不要编。）'
+            });
+            result = await recallAsk();
+            if (result && result.reply) result.reply = Miya.Memory.stripRecall(result.reply);
+          }
+        }
+      }
+
       const waited = Date.now() - started;
       if (!streamed && waited < 700) await new Promise((r) => setTimeout(r, 700 - waited));
 
@@ -3202,6 +3272,12 @@
     } else {
       out.push('<p class="ci-hint">还没有每日记忆。今晚 0 点后写第一篇（那天聊过、或在 App 里动过，才写）。</p>');
     }
+    const pend = (window.Miya && Miya.Diary && Miya.Diary.pending) ? Miya.Diary.pending() : [];
+    if (pend.some((x) => x.id === c.id)) {
+      out.push('<div class="ci-group"><button class="ci-row" type="button" data-act="mem-daily-now">' +
+        '<span class="ci-label">补写还没写的那天</span><span class="ci-value">现在写</span></button></div>');
+      out.push('<p class="ci-hint">不用等到 0 点，点一下就把最近一篇该写的补上（一天一篇，按顺序来）。</p>');
+    }
 
     /* 月归档 */
     const archKeys = Object.keys(mem.archive || {}).sort().reverse().slice(0, 6);
@@ -3490,6 +3566,17 @@
 
         if (act === 'mem-diary') { Miya.openApp('diary'); return; }
 
+        if (act === 'mem-daily-now') {
+          if (!(window.Miya && Miya.api && Miya.api.ready('chat'))) {
+            Miya.toast('先去设置里把聊天接口填上');
+            return;
+          }
+          Miya.toast('正在补写…');
+          Miya.Diary.refreshDaily();
+          setTimeout(() => paintInfo(host), 3000);
+          return;
+        }
+
         if (act === 'memo-now') {
           if (btn.dataset.busy === '1') return;
           btn.dataset.busy = '1';
@@ -3747,6 +3834,34 @@
 
   function memoHistory(c, budget) {
     return recentHistory(c, budget);
+  }
+
+  /* 主动回忆：手上只有最近三天，更早的得让 TA 自己开口「翻」一下 */
+  const RECALL_RULE = [
+    '【你可以翻旧账】你手上只有最近三天的日记，再往前只剩一份目录（日期 + 标题）。',
+    '如果这一句非要想起更早的某一天或某个月（对方说「上次」「那天」「上个月」，而你必须确认细节），',
+    '第一行只写一行标记，然后立刻停笔，一个字都不要多写：',
+    '[回忆 2026-11-03]   或   [回忆 2026-11]',
+    '系统会把那一天的记录补给你，再让你重新答一次。',
+    '不需要翻的时候绝对不要写这一行；日子拿不准也别写，宁可说记不清，不许编。'
+  ].join('\n');
+
+  /* 只有「三天以外还有日记」才提这件事，否则纯属教它作弊 */
+  function appendRecallRule(c, messages) {
+    if (!messages || !messages.length) return messages;
+    if (!messages[0] || messages[0].role !== 'system') return messages;
+    if (!window.Miya || !Miya.Memory || !Miya.Diary || !Miya.Memory.parseRecall) return messages;
+    let list = [];
+    try { list = Miya.Diary.memories(c.id, 60) || []; } catch (e) { list = []; }
+    const older = list.filter((e) => e && e.kind !== 'theater' &&
+      !(Array.isArray(e.tags) && e.tags.indexOf('剧场') >= 0) &&
+      Number(e.t || 0) < Date.now() - 3 * 86400000);
+    if (!older.length) return messages;
+    messages[0] = {
+      role: 'system',
+      content: String(messages[0].content || '') + '\n\n' + RECALL_RULE
+    };
+    return messages;
   }
 
   /* 记忆中枢：目录 + 近三天日记 + 不该忘的事 + 刚刚做过什么。

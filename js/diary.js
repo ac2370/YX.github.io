@@ -160,7 +160,8 @@
   }
 
   /* ======================= 状态 ======================= */
-  var DAILY_KEY = 'diary.daily.v1';   // { charId: 'YYYY-MM-DD' } 今天已经写过记忆的人
+  var DAILY_KEY = 'diary.daily.v1';   // 老标记：{ charId: 'YYYY-MM-DD' } 今天已经写过记忆的人（留着兼容）
+  var LAST_KEY = 'diary.lastday.v1';  // { charId: 'YYYY-MM-DD' } 已经总结到哪一天
 
   function todayKey() {
     var d = new Date();
@@ -176,18 +177,59 @@
     Miya.store.set(DAILY_KEY, m);
   }
 
+  function keyOf(t) {
+    var d = new Date(t);
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+  function dayRange(key) {
+    var p = String(key || '').split('-');
+    var s = new Date(Number(p[0]), Number(p[1]) - 1, Number(p[2]), 0, 0, 0, 0).getTime();
+    return { start: s, end: s + 24 * 3600 * 1000 };
+  }
+  /* 那一天角色在各 App 里做过的事（来自记忆中枢的行为日志） */
+  function dayEvents(key) {
+    if (!window.Miya || !Miya.Memory || !Miya.Memory.events) return [];
+    var r = dayRange(key);
+    return Miya.Memory.events.recent().filter(function (x) {
+      return x && x.text && x.t >= r.start && x.t < r.end;
+    });
+  }
+  function lastDone(charId) {
+    var m = Miya.store.get(LAST_KEY, {});
+    return (m && m[charId]) || '';
+  }
+  function markLastDay(charId, key) {
+    var m = Miya.store.get(LAST_KEY, {});
+    if (!m || typeof m !== 'object') m = {};
+    m[charId] = key;
+    Miya.store.set(LAST_KEY, m);
+  }
+
   function textCount(c) {
     return (c.messages || []).filter(function (m) { return m.type === 'text' && m.text && !m.retracted; }).length;
   }
 
-  /* 该在今晚补写记忆的人：今天还没写、而且今天确实聊过几句 */
+  /* 还有哪一天没总结：从昨天往回找 8 天，取最近一个有内容的日子。
+     零点后跑，总结的是「刚过完的那一天」；关掉 App 好几天再回来，一天一篇补，
+     不会只补最后一篇。 */
+  function pendingDay(c) {
+    var done = lastDone(c.id);
+    /* 从最早的一天往回补，保证断掉的那几天按顺序补齐；已经总结过的（<=done）跳过 */
+    for (var back = 8; back >= 1; back--) {
+      var key = keyOf(Date.now() - back * 24 * 3600 * 1000);
+      if (done && key <= done) continue;
+      var r = dayRange(key);
+      var msgs = (c.messages || []).filter(function (m) {
+        return m && m.ts && m.type === 'text' && m.text && m.ts >= r.start && m.ts < r.end;
+      }).length;
+      var evs = dayEvents(key).length;
+      if (msgs + evs >= 2) return key;
+    }
+    return '';
+  }
+
   function pendingChars() {
-    var marks = dailyMarks();
-    var tk = todayKey();
-    return contacts().filter(function (c) {
-      if (marks[c.id] === tk) return false;
-      return threadOf(c, { maxChars: 600 }).count >= 4;
-    });
+    return contacts().filter(function (c) { return !!pendingDay(c); });
   }
 
   var S = {
@@ -585,6 +627,8 @@
   function generate(charId, opts) {
     opts = opts || {};
     var auto = !!opts.auto;
+    /* 自动日结总结的是「刚过完的那一天」，不是新一天 */
+    var day = String(opts.day || '') || keyOf(Date.now() - 24 * 3600 * 1000);
 
     var chars = contacts();
     var ch = null;
@@ -592,7 +636,10 @@
     if (!ch) { if (!auto) Miya.toast('找不到这个人'); return Promise.resolve(false); }
 
     var now = new Date();
-    var th = threadOf(ch);
+    var dr = dayRange(day);
+    var dayDate = new Date(dr.start + 12 * 3600 * 1000);
+    var th = threadOf(ch, { dayKey: auto ? day : '' });
+    var evs = auto ? dayEvents(day) : [];
     var mem = memories(charId, 5);
 
     var sys = [
@@ -617,13 +664,17 @@
       }).join('\n'));
     }
     if (th.text) {
-      parts.push('今天和对方的全部对话，共 ' + th.count + ' 条' +
-        (th.omitted ? '（再往前的 ' + th.omitted + ' 条是更早的日子，没放进来）' : '') + '：\n' + th.text);
+      parts.push('这一天和对方的全部对话，共 ' + th.count + ' 条' +
+        (th.omitted ? '（更早的日子没放进来）' : '') + '：\n' + th.text);
     } else {
-      parts.push('今天没怎么说话，就写写你在做什么、想到什么。');
+      parts.push('这一天没怎么说话，就写写你在做什么、想到什么。');
     }
-    parts.push('今天是 ' + ymd(now.getTime()) + ' ' + WD[now.getDay()] + '，现在是 ' + hm(now.getTime()) + '。');
-    parts.push('现在写今天这一篇。');
+    if (evs.length) {
+      parts.push('这一天你自己还做过这些事（你的记忆，不是对方告诉你的）：\n' +
+        evs.slice(-8).map(function (x) { return '· ' + String(x.text).slice(0, 40); }).join('\n'));
+    }
+    parts.push('这一天是 ' + ymd(dayDate.getTime()) + ' ' + WD[dayDate.getDay()] + '。');
+    parts.push('把这一天真正记住的东西写成一篇，情绪和判断都可以有，别写成流水账。');
 
     if (!auto) { S.busy = '正在落笔…'; paint(); }
 
@@ -636,7 +687,8 @@
         if (auto) {
           var rec = {
             id: newId(),
-            t: Date.now(),
+            /* 记在「那一天」的晚上，不是记在第二天凌晨：日记列表、记忆页的日期才对得上 */
+            t: dr.end - 3600 * 1000,
             u: Date.now(),
             title: d.title || (monthLabel(Date.now()) + '的记忆'),
             mood: mood,
@@ -648,9 +700,9 @@
             fav: false,
             rev: [],
             auto: true,
-            day: todayKey()
+            day: day
           };
-          markDay(ch.id);
+          markLastDay(ch.id, day);
           return putRec(rec).then(loadAll).then(function () {
             if (hostEl) paint();
             return true;
@@ -707,13 +759,17 @@
 
     var picked = [], chars = 0, span = 0, prevMin = null, cut = 0;
 
-    /* 有 ts 的消息按真正的零点切，没有的退回"时间差累计"估 */
+    /* 有 ts 的消息按真正的零点切，没有的退回"时间差累计"估。
+       指定 dayKey 时只看那一天：比它晚的跳过，比它早的切开。 */
     var midnight = new Date();
     midnight.setHours(0, 0, 0, 0);
-    var dayStart = midnight.getTime();
+    var range = opts.dayKey ? dayRange(opts.dayKey) : null;
+    var dayStart = range ? range.start : midnight.getTime();
+    var dayEnd = range ? range.end : 0;
 
     for (var i = all.length - 1; i >= 0; i--) {
       var m = all[i];
+      if (m.ts && dayEnd && Number(m.ts) >= dayEnd) continue;
       if (m.ts && picked.length >= 1 && Number(m.ts) < dayStart) { cut = i + 1; break; }
 
       var txt = String(m.text).replace(/\s+/g, ' ').slice(0, 300);
@@ -761,14 +817,21 @@
     if (!String(chatCfg().baseUrl || '').trim() || !String(chatCfg().apiKey || '').trim()) return;
 
     dailyRunning = true;
-    var i = 0;
+    /* 一次最多补 6 天：关掉 App 好几天再回来，一天一篇按顺序补完，不用等下一次定时 */
+    var budget = 6;
     function next() {
-      if (i >= list.length) { dailyRunning = false; return; }
-      var c = list[i++];
-      Promise.resolve(generate(c.id, { auto: true })).then(function () {
+      if (budget <= 0) { dailyRunning = false; return; }
+      var list2 = pendingChars();
+      if (!list2.length) { dailyRunning = false; return; }
+      var c = list2[0];
+      var day = pendingDay(c);
+      if (!day) { dailyRunning = false; return; }
+      budget--;
+      Promise.resolve(generate(c.id, { auto: true, day: day })).then(function (ok) {
+        if (ok === false) { dailyRunning = false; return; }
         setTimeout(next, 1200);
       }).catch(function () {
-        setTimeout(next, 600);
+        dailyRunning = false;
       });
     }
     next();

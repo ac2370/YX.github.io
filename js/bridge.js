@@ -587,6 +587,12 @@
       '<label class="br-field"><span>参数名（可留空，多个用逗号隔开）</span>',
       '  <input type="text" data-f="params" maxlength="80" value="' + esc(a.params) + '" placeholder="比如 text，或 text,title">',
       '</label>',
+      '<label class="br-field"><span>会回什么</span>',
+      '  <select data-f="result">',
+      '    <option value="text"' + (a.result !== 'image' ? ' selected' : '') + '>文字</option>',
+      '    <option value="image"' + (a.result === 'image' ? ' selected' : '') + '>图片（截图）</option>',
+      '  </select>',
+      '</label>',
       '<label class="br-field"><span>等回传</span>',
       '  <select data-f="timeout">',
       tos.map(function (t) {
@@ -595,9 +601,10 @@
       }).join(''),
       '  </select>',
       '</label>',
-      '<div class="br-hint">结果类型：文本（这一版只做文本）。触发方式：系统通知 —— 角色调用后推一条通知，你点一下才运行。</div>',
-      '<div class="br-hint">角色会这样调用：第一行输出 [[tool:工具名]] {"参数":"值"}；跑完把文字 POST 回小手机，再接着聊天。</div>',
-      '<div class="br-hint">捷径里取输入里的 resultUrl / token / cmd，最后用「获取 URL 内容」POST 到 resultUrl，JSON 体四个字段：action=result、id=cmd、token=token、text=结果。</div>',
+      '<div class="br-hint">触发方式：系统通知 —— 角色调用后推一条通知，你点一下才运行。</div>',
+      '<div class="br-hint">角色会这样调用：第一行输出 [[tool:工具名]] {"参数":"值"}；跑完把结果 POST 回小手机，再接着聊天。</div>',
+      '<div class="br-hint">文字结果：POST 到 resultUrl，JSON 体 {action:"result", id:cmd, token:token, text:结果}。</div>',
+      '<div class="br-hint">截图结果：在捷径里「截屏 → 调整图像大小（宽 900）→ 转换为 JPEG → Base64 编码」，把编码文本放进 image 字段；text 写一句「截好了」。图片会直接出现在聊天里，角色也能看到。</div>',
       '<div class="br-btns">',
       '  <button class="br-btn is-main" type="button" data-saveact>保存</button>',
       a.id ? '  <button class="br-btn is-danger" type="button" data-delact>删掉</button>' : '',
@@ -805,7 +812,11 @@
             if (r.status === 'done') {
               clearInterval(timer);
               pendDel(d.id);
-              resolve(String(r.text || '（工具回来了，但没有文字）'));
+              resolve({
+                text: String(r.text || ''),
+                image: String(r.image || ''),
+                id: d.id
+              });
             } else if (r.status === 'expired') {
               clearInterval(timer);
               pendDel(d.id);
@@ -859,7 +870,7 @@
         S.draft = {
           id: a0.id, name: a0.name || '', shortcut: a0.shortcut || '', input: a0.input || '',
           mode: a0.mode || 'text', desc: a0.desc || '', params: a0.params || '',
-          timeout: Number(a0.timeout) || 60, result: 'text', trigger: 'notice'
+          timeout: Number(a0.timeout) || 60, result: a0.result || 'text', trigger: 'notice'
         };
         openOv('act');
         return;
@@ -895,7 +906,7 @@
           desc: String(S.draft.desc || '').trim(),
           params: String(S.draft.params || '').trim(),
           timeout: Math.max(15, Math.min(900, Number(S.draft.timeout) || 60)),
-          result: 'text', trigger: 'notice'
+          result: S.draft.result === 'image' ? 'image' : 'text', trigger: 'notice'
         };
         if (S.draft.id) {
           var t = findAct(S.draft.id);

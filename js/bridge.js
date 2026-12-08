@@ -55,7 +55,7 @@
   var timer = null;
 
   function blank() {
-    return { token: '', events: [], actions: [], lastPull: 0, seen: 0 };
+    return { token: '', events: [], actions: [], cmds: {}, lastPull: 0, seen: 0 };
   }
 
   function load() {
@@ -63,6 +63,7 @@
     if (!d || typeof d !== 'object') d = blank();
     if (!Array.isArray(d.events)) d.events = [];
     if (!Array.isArray(d.actions)) d.actions = [];
+    if (!d.cmds || typeof d.cmds !== 'object') d.cmds = {};
     d.actions.forEach(function (a) {
       if (typeof a.desc !== 'string') a.desc = String(a.input || '');
       if (typeof a.params !== 'string') a.params = '';
@@ -677,6 +678,7 @@
       timeout: Number(a.timeout) || 60
     }).then(function (d) {
       if (!d || !d.ok) throw new Error((d && d.message) || '命令没建上');
+      pendPut(d.id, { tool: a.name, shortcut: a.shortcut, args: {} });
       return runCmd(d.id);
     }).catch(function (e) {
       Miya.toast(e && e.message ? e.message : '运行失败');
@@ -709,25 +711,59 @@
     return String(t.params || '').split(/[,，\s]+/).map(function (x) { return x.trim(); }).filter(Boolean);
   }
 
+  function pendGet(id) {
+    var d = load();
+    var r = d.cmds && d.cmds[id];
+    if (!r) return null;
+    if (Date.now() - Number(r.at || 0) > 900000) return null;
+    return r;
+  }
+
+  function pendPut(id, rec) {
+    var d = load();
+    if (!d.cmds || typeof d.cmds !== 'object') d.cmds = {};
+    var now = Date.now();
+    Object.keys(d.cmds).forEach(function (k) {
+      if (now - Number(d.cmds[k] && d.cmds[k].at || 0) > 900000) delete d.cmds[k];
+    });
+    d.cmds[id] = Object.assign({ at: now }, rec || {});
+    Miya.store.set(KEY, d);
+  }
+
+  function pendDel(id) {
+    var d = load();
+    if (d.cmds && d.cmds[id]) { delete d.cmds[id]; Miya.store.set(KEY, d); }
+  }
+
   /* 点通知后：先问服务端这条命令该怎么跑（App 重启过也认） */
+  function fireShortcut(id, rec) {
+    var input = {
+      cmd: id,
+      tool: String(rec.tool || ''),
+      args: rec.args || {},
+      token: load().token,
+      resultUrl: fnUrl() + '?action=result'
+    };
+    var url = 'shortcuts://run-shortcut?name=' + encodeURIComponent(rec.shortcut) +
+      '&input=text&text=' + encodeURIComponent(JSON.stringify(input));
+    try { location.href = url; } catch (e) { }
+    Miya.toast('去 iPhone 跑「' + (rec.tool || rec.shortcut) + '」');
+  }
+
   function runCmd(id) {
     if (!id) return Promise.resolve();
+    var rec = pendGet(id);
+    if (rec && rec.shortcut) {
+      fireShortcut(id, rec);
+      return Promise.resolve(rec);
+    }
     return post('cmdpoll', { id: id }).then(function (d) {
       if (!d || !d.ok) throw new Error('查不到这条命令');
       if (d.status !== 'pending') return d;
-      var sc = String(d.shortcut || '');
-      if (!sc) throw new Error('这条命令没带快捷指令名');
-      var input = {
-        cmd: id,
-        tool: String(d.tool || ''),
-        args: d.args || {},
-        token: load().token,
-        resultUrl: fnUrl() + '?action=result'
-      };
-      var url = 'shortcuts://run-shortcut?name=' + encodeURIComponent(sc) +
-        '&input=text&text=' + encodeURIComponent(JSON.stringify(input));
-      try { location.href = url; } catch (e) { }
-      Miya.toast('去 iPhone 跑「' + (d.tool || sc) + '」');
+      if (!d.shortcut) throw new Error('命令还在同步，稍等两秒再点一次');
+      var rec2 = { tool: d.tool || '', shortcut: d.shortcut, args: d.args || {} };
+      pendPut(id, rec2);
+      fireShortcut(id, rec2);
       return d;
     }).catch(function (e) {
       Miya.toast(e && e.message ? e.message : '运行失败');
@@ -754,11 +790,13 @@
           : d.why === 'no_subscription' ? '通知没开或没订上，先在现实桥里开通知'
             : '通知没推出去，检查通知设置');
       }
+      pendPut(d.id, { tool: t.name, shortcut: t.shortcut, args: args || {} });
       if (opt.onStatus) opt.onStatus('已发通知，点它运行「' + t.name + '」');
       return new Promise(function (resolve, reject) {
         var timer = setInterval(function () {
           if (Date.now() - started > waitMs) {
             clearInterval(timer);
+            pendDel(d.id);
             reject(new Error('等了 ' + Math.round(waitMs / 1000) + ' 秒，iPhone 没有回传'));
             return;
           }
@@ -766,9 +804,11 @@
             if (!r || !r.ok) return;
             if (r.status === 'done') {
               clearInterval(timer);
+              pendDel(d.id);
               resolve(String(r.text || '（工具回来了，但没有文字）'));
             } else if (r.status === 'expired') {
               clearInterval(timer);
+              pendDel(d.id);
               reject(new Error('这条命令过期了'));
             }
           }).catch(function () { });

@@ -296,7 +296,10 @@
       size: c.size || '1024x1024',
       style: String(c.prompt || '').trim(),
       negative: String(c.negative || '').trim(),
-      seed: Number(c.seed) || 0
+      seed: Number(c.seed) || 0,
+      /* 锁脸对象：auto 跟场景 / me 只锁我 / other 只锁对方 / both 两个人 */
+      faceMode: String(c.faceMode || 'auto'),
+      faceContact: String(c.faceContact || '')
     };
   }
 
@@ -355,14 +358,57 @@
     return fetch(dataUrl).then(function (r) { return r.blob(); });
   }
 
+  /* 统一转成 PNG：有的服务商只认 png/jpg，webp 会直接 400 */
+  function toPngBlob(dataUrl) {
+    return new Promise(function (res, rej) {
+      var img = new Image();
+      img.onload = function () {
+        var cv = document.createElement('canvas');
+        cv.width = img.naturalWidth || img.width;
+        cv.height = img.naturalHeight || img.height;
+        cv.getContext('2d').drawImage(img, 0, 0);
+        cv.toBlob(function (b) {
+          if (b) res(b); else rej(new Error('参考图转 PNG 失败'));
+        }, 'image/png');
+      };
+      img.onerror = function () { rej(new Error('参考图打不开')); };
+      img.src = dataUrl;
+    });
+  }
+
+  /* 只收一张参考图的服务商：把两张脸拼成左右一格，至少都带上 */
+  function composeTwo(refs) {
+    return new Promise(function (res) {
+      var W = 512, H = 640, done = 0, total = Math.min(2, refs.length);
+      var cv = document.createElement('canvas');
+      cv.width = W * total; cv.height = H;
+      var g = cv.getContext('2d');
+      g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+      function finish() {
+        if (++done === total) res(cv.toDataURL('image/jpeg', 0.9));
+      }
+      refs.slice(0, 2).forEach(function (r, i) {
+        var img = new Image();
+        img.onload = function () {
+          var sc = Math.min(W / img.width, H / img.height);
+          var w = img.width * sc, h = img.height * sc;
+          g.drawImage(img, i * W + (W - w) / 2, (H - h) / 2, w, h);
+          finish();
+        };
+        img.onerror = finish;
+        img.src = r.img;
+      });
+    });
+  }
+
   /* ---------- /images/edits（带参考图） ---------- */
   function callEdits(cfg, prompt, refs, log) {
     const url = cfg.base + '/images/edits';
     log('正在把参考图一起发过去…');
 
     return Promise.all(refs.map(function (it, i) {
-      return toBlob(it.img).then(function (b) {
-        return new File([b], 'ref' + (i + 1) + '.png', { type: b.type || 'image/png' });
+      return toPngBlob(it.img).then(function (b) {
+        return new File([b], 'ref' + (i + 1) + '.png', { type: 'image/png' });
       });
     })).then(function (files) {
       const fd = new FormData();
@@ -420,11 +466,75 @@
     });
   }
 
+  /* ---------- /images/generations 带参考图（Seedream / 部分网关走这条） ---------- */
+  function callGenRefs(cfg, prompt, refs, log, mode) {
+    const url = cfg.base + '/images/generations';
+    log('正在带着参考图重试…');
+
+    const payload = { prompt: prompt, n: 1, size: cfg.size };
+    if (cfg.model) payload.model = cfg.model;
+    if (cfg.seed > 0) payload.seed = cfg.seed;
+    if (cfg.negative) payload.negative_prompt = cfg.negative;
+    payload.image = mode === 'array' ? refs.map(function (r) { return r.img; }) : refs[0].img;
+
+    return fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + cfg.key
+      },
+      body: JSON.stringify(payload)
+    }).then(function (r) {
+      return r.json().catch(function () { return null; }).then(function (d) {
+        if (!r.ok) throw upstream(r.status, d);
+        const src = pickSrc(d);
+        if (!src) throw new Error('返回里没有图片');
+        return src;
+      });
+    });
+  }
+
+  function softFail(e) {
+    const msg = String((e && e.message) || e);
+    const st = (e && e.status) || 0;
+    /* 网关不认 edits、地址不对、CORS、参数不认 —— 这些换别的通道还有救 */
+    return /failed to fetch|networkerror|load failed/i.test(msg) ||
+      st === 400 || st === 404 || st === 405 || st === 415 || st === 422 || st === 501;
+  }
+
   /* ========================= 出图主入口 =========================
-     o = { refs:['me', cid], meKey, otherKey, meName, otherName, scene, size, log }
-     返回 Promise<dataURL>
+     o = { refs:['me', cid], meKey, otherKey, meName, otherName, scene, size, log, warn }
+     返回 Promise<{src, path}>；path = edits | image-ref | text
+     - edits：OpenAI /images/edits（multipart，带图）
+     - image-ref：/images/generations + image 字段（Seedream 这类）
+     - text：纯文字（没锁脸）
      ============================================================ */
-  function make(o) {
+  /* 按「锁脸对象」设置挑参考图 key；auto 就用调用方给的 */
+  function keysForMode(list, mode, contactId) {
+    if (!mode || mode === 'auto') return null;
+    const withImg = function (k) { const f = S.map[k]; return !!(f && f.img); };
+    const others = contacts().filter(function (c) { return c && c.id && withImg(c.id); });
+    const pickOther = function () {
+      if (contactId && withImg(contactId)) return contactId;
+      return (others[0] && others[0].id) || '';
+    };
+    if (mode === 'me') {
+      return withImg('me') ? ['me'] : (list || []).slice();
+    }
+    if (mode === 'other') {
+      const k = pickOther();
+      return k ? [k] : (list || []).slice();
+    }
+    if (mode === 'both') {
+      const k = pickOther();
+      if (withImg('me') && k) return ['me', k];
+      if (withImg('me')) return ['me'];
+      return k ? [k] : (list || []).slice();
+    }
+    return null;
+  }
+
+  function run(o) {
     o = o || {};
     const cfg = imageCfg();
     const log = typeof o.log === 'function' ? o.log : function () { };
@@ -433,39 +543,78 @@
       return Promise.reject(new Error('还没填生图接口，去设置 → 生图模型里填'));
     }
 
-    const refs = [];
-    (o.refs || []).forEach(function (k) {
-      const f = S.map[k];
-      if (f && f.img) refs.push({ k: k, img: f.img, name: labelOf(k) });
-    });
-
-    const prompt = buildPrompt(o, refsLine(refs));
-    const size = o.size || cfg.size;
-
-    const plain = function () {
-      return callGen(Object.assign({}, cfg, { size: size }), prompt, log)
-        .then(normalize)
-        .catch(function (e) { throw new Error(netTip(String((e && e.message) || e))); });
-    };
-
-    if (!refs.length || isTextOnly(cfg)) {
-      return plain();
-    }
-
-    return callEdits(Object.assign({}, cfg, { size: size }), prompt, refs, log)
-      .then(normalize)
-      .catch(function (e) {
-        const msg = String((e && e.message) || e);
-        const st = (e && e.status) || 0;
-        /* 网关不认 edits、地址不对、CORS —— 这些换纯文字还有救 */
-        const soft = /failed to fetch|networkerror|load failed/i.test(msg) ||
-          st === 400 || st === 404 || st === 405 || st === 415 || st === 422 || st === 501;
-        if (soft) {
-          log('带图失败，改用文字描述重试…');
-          return plain();
-        }
-        throw e;
+    /* 冷启动时 IndexedDB 还没读完，先等画像就位，否则会误判“没有参考图” */
+    return (S.ready ? Promise.resolve() : loadAll()).then(function () {
+      const forced = keysForMode(o.refs || [], cfg.faceMode, cfg.faceContact);
+      const wanted = forced || o.refs || [];
+      const refs = [];
+      wanted.forEach(function (k) {
+        const f = S.map[k];
+        if (f && f.img) refs.push({ k: k, img: f.img, name: labelOf(k) });
       });
+
+      const prompt = buildPrompt(o, refsLine(refs));
+      const size = o.size || cfg.size;
+
+      let warned = false;
+      function warnFlat() {
+        if (o.warn === false || warned) return;
+        warned = true;
+        try { Miya.toast('参考图没被服务商接受，这张是纯文字画的，脸可能不像', 2800); } catch (e) { }
+      }
+
+      function plain() {
+        return callGen(Object.assign({}, cfg, { size: size }), prompt, log)
+          .then(normalize)
+          .then(function (src) { return { src: src, path: 'text' }; })
+          .catch(function (e) { throw new Error(netTip(String((e && e.message) || e))); });
+      }
+
+      if (!refs.length || isTextOnly(cfg)) {
+        return plain();
+      }
+
+      return callEdits(Object.assign({}, cfg, { size: size }), prompt, refs, log)
+        .then(normalize)
+        .then(function (src) { return { src: src, path: 'edits' }; })
+        .catch(function (e) {
+          if (!softFail(e)) throw e;
+          log('edits 没走通（' + String((e && e.message) || e).slice(0, 40) + '），换 generations 带图重试…');
+
+          return callGenRefs(Object.assign({}, cfg, { size: size }), prompt, refs, log, 'array')
+            .then(normalize)
+            .then(function (src) { return { src: src, path: 'image-ref' }; })
+            .catch(function (e2) {
+              if (!softFail(e2)) throw e2;
+
+              if (refs.length === 1) {
+                return callGenRefs(Object.assign({}, cfg, { size: size }), prompt, refs, log, 'string')
+                  .then(normalize)
+                  .then(function (src) { return { src: src, path: 'image-ref' }; });
+              }
+
+              /* 只收一张图的服务商：把两张脸拼成左右一格再发 */
+              return composeTwo(refs).then(function (cmp) {
+                const p2 = prompt + '。参考图是一张左右并排的对照图：左格是「' +
+                  refs[0].name + '」，右格是「' + refs[1].name + '」，请分别沿用这两张脸，不要混在一起';
+                return callGenRefs(Object.assign({}, cfg, { size: size }), p2,
+                  [{ img: cmp, name: '对照图' }], log, 'string')
+                  .then(normalize)
+                  .then(function (src) { return { src: src, path: 'image-ref' }; });
+              });
+            })
+            .catch(function (e3) {
+              if (!softFail(e3)) throw e3;
+              log('参考图没被接受，这次退回纯文字');
+              warnFlat();
+              return plain();
+            });
+        });
+    });
+  }
+
+  function make(o) {
+    return run(o).then(function (r) { return r.src; });
   }
 
   /* ========================= 对外 ========================= */
@@ -482,6 +631,7 @@
     del: delFace,
     pick: pickFile,
     make: make,
+    makeDetailed: run,
     shut: shut,
     label: labelOf,
     myName: myName,

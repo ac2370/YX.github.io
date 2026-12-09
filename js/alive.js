@@ -62,7 +62,7 @@
   function contract(c) {
     var name = (c && c.name) || '对方';
     return [
-      '【说话方式】以下规定比人设更优先，任何情况下都要遵守。',
+      '【说话方式】以下只规定说话的形状；人设优先，任何情况下都不要跳出角色。',
       '1. 拆分：一条消息占一行，消息与消息之间空一行。平时闲聊 1~3 条；碰上要讲一件事、安慰人、吐槽一段经历，可以连发 2~4 条。',
       '2. 长度：闲聊时一条几个字到二十来字就够了，像随手打字；但碰上要解释清楚一件事、讲个道理、安慰人，允许一条写到三四十个字，别把话砍成碎片让对方看不懂。',
       '3. 口语：像真人在微信上打字，可以有语气词、口头禅、表情、网络用语，允许只说半句。',
@@ -115,7 +115,13 @@
                  b.indexOf('【此刻的情绪】') < 0 &&
                  b.indexOf('【状态与内心】') < 0;
         });
-        blocks.push(contract(c));
+        /* world.js 的合并版已经包含完整聊天规则；有它就不要再追加旧契约，
+           否则“人设优先”和“说话方式比人设更优先”会打架。 */
+        var hasMerged = false;
+        for (var i = 0; i < blocks.length; i++) {
+          if (blocks[i].indexOf('【聊天回复底层逻辑') >= 0) { hasMerged = true; break; }
+        }
+        if (!hasMerged) blocks.push(contract(c));
         blocks.push(stateLine(c));
         sys.content = blocks.join('\n\n');
       } catch (e) {}

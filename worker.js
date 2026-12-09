@@ -25,7 +25,7 @@
  *
  * 可选（想让「关着 App 也能收到通知」时必须配）：
  *   VAPID_PUBLIC / VAPID_PRIVATE / VAPID_SUBJECT
-*   注意：前端 js/bridge.js 里硬编码了一个 VAPID 公钥，只有私钥与之配对时推送才生效。
+ *   注意：前端 js/bridge.js 里硬编码了一个 VAPID 公钥，只有私钥与之配对时推送才生效。
  */
 
 /* ======================= 公共 ======================= */
@@ -102,21 +102,29 @@ async function kvDel(env, key) {
 
 const MAX_TURNS = 40;
 const MAX_CHARS = 6000;
+const MAX_SYSTEM_CHARS = 16000;
 const CHAT_TIMEOUT_MS = 55000;
 
-/* 入参清洗：裁轮数、裁单条长度、裁总长度，防止把上下文撑爆 */
+/* 入参清洗：裁轮数、裁单条长度、裁总长度，防止把上下文撑爆。
+   system 提示词单独放宽，并且永远保留：它被 2000 字截断后，住户说明书和
+   聊天规则会一起消失，模型就只剩角色卡和历史，容易顺着旧话继续编。 */
 function cleanMessages(list) {
+  const systems = list.filter((m) => m && m.role === 'system');
+  const rest = list.filter((m) => m && m.role !== 'system').slice(-MAX_TURNS);
+  const input = systems.concat(rest);
   const out = [];
-  list.slice(-MAX_TURNS).forEach((m) => {
+  input.forEach((m) => {
     if (!m || typeof m !== 'object') return;
     const role = m.role === 'assistant' || m.role === 'system' ? m.role : 'user';
-/* 多模态：content 可以是 [{type:'text'},{type:'image_url'}]，图片原样带给上游 */
+    const maxLen = role === 'system' ? MAX_SYSTEM_CHARS : 2000;
+
+    /* 多模态：content 可以是 [{type:'text'},{type:'image_url'}]，图片原样带给上游 */
     if (Array.isArray(m.content)) {
       const parts = [];
       m.content.forEach((p) => {
         if (!p || typeof p !== 'object') return;
         if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
-          parts.push({ type: 'text', text: p.text.slice(0, 2000) });
+          parts.push({ type: 'text', text: p.text.slice(0, maxLen) });
         } else if (p.type === 'image_url' && p.image_url && typeof p.image_url.url === 'string' && p.image_url.url) {
           parts.push({ type: 'image_url', image_url: { url: p.image_url.url } });
         }
@@ -125,21 +133,24 @@ function cleanMessages(list) {
       return;
     }
 
-    const content = (typeof m.content === 'string' ? m.content : '').slice(0, 2000).trim();
+    const content = (typeof m.content === 'string' ? m.content : '').slice(0, maxLen).trim();
     if (!content) return;
     out.push({ role: role, content: content });
   });
 
-  /* 字符预算：一张图按 1200 字算，免得看到图那一轮把上下文挤空 */
+  /* 字符预算只裁历史，system 永远保留；一张图按 1200 字算 */
+  const systemItems = out.filter((m) => m.role === 'system');
+  const historyItems = out.filter((m) => m.role !== 'system');
   let total = 0;
-  const kept = [];
-  for (let i = out.length - 1; i >= 0; i--) {
-    const c = out[i].content;
-    total += Array.isArray(c) ? 1200 : c.length;
-if (total > MAX_CHARS) break;
-    kept.unshift(out[i]);
+  const keptHistory = [];
+  for (let i = historyItems.length - 1; i >= 0; i--) {
+    const c = historyItems[i].content;
+    const cost = Array.isArray(c) ? 1200 : c.length;
+    if (total + cost > MAX_CHARS) break;
+    total += cost;
+    keptHistory.unshift(historyItems[i]);
   }
-  return kept;
+  return systemItems.concat(keptHistory);
 }
 
 /* 前端传来的接口配置：只有非空字段才覆盖环境变量 */
@@ -172,7 +183,7 @@ async function listModels(base, key) {
       signal: ctrl.signal
     });
     data = await res.json().catch(() => null);
-} catch (err) {
+  } catch (err) {
     clearTimeout(timer);
     const aborted = err && err.name === 'AbortError';
     return json(504, {
@@ -207,7 +218,7 @@ async function handleChat(request, env) {
   if (request.method === 'OPTIONS') return preflight();
   if (request.method !== 'POST') {
     return json(405, { error: 'method_not_allowed', message: '只接受 POST' });
-}
+  }
 
   let body = {};
   try {
@@ -247,7 +258,7 @@ async function handleChat(request, env) {
 
   /* ---- 对话 ---- */
   const messages = cleanMessages(Array.isArray(body.messages) ? body.messages : []);
-if (!messages.length) {
+  if (!messages.length) {
     return json(400, { error: 'no_messages', message: 'messages 不能为空' });
   }
 
@@ -279,7 +290,8 @@ if (!messages.length) {
     max_tokens: maxTokens
   };
   if (wantStream) payload.stream = true;
-/* 超时由前端「设置 → 聊天 → 接口超时」传过来（毫秒），夹在 5~90 秒；
+
+  /* 超时由前端「设置 → 聊天 → 接口超时」传过来（毫秒），夹在 5~90 秒；
      不传就退回默认。Cloudflare 到 100 秒会直接断开，所以上限卡 90。 */
   const chatTimeout = Math.round(clamp(
     typeof body.timeoutMs === 'number' ? body.timeoutMs : body.timeout_ms,
@@ -291,6 +303,7 @@ if (!messages.length) {
 
   let res;
   let data = null;
+  let rawText = '';
   try {
     res = await fetch(url, {
       method: 'POST',
@@ -301,8 +314,13 @@ if (!messages.length) {
       body: JSON.stringify(payload),
       signal: ctrl.signal
     });
-    /* 流式时响应体是 SSE，不能预读成 JSON，否则流就被吃掉了 */
-    if (!wantStream || !res.ok) data = await res.json().catch(() => null);
+    /* 流式时响应体是 SSE，不能预读，否则流就被吃掉了；
+       非流式先读成文本再解析 —— 上游报错时经常回 HTML，直接 json() 会
+       把 body 吃掉，最后只剩一句「未知」。 */
+    if (!wantStream) {
+      rawText = await res.text().catch(() => '');
+      try { data = rawText ? JSON.parse(rawText) : null; } catch (e) { data = null; }
+    }
   } catch (err) {
     clearTimeout(timer);
     const aborted = err && err.name === 'AbortError';
@@ -310,7 +328,7 @@ if (!messages.length) {
       error: aborted ? 'timeout' : 'upstream_unreachable',
       message: (aborted
         ? ('等了 ' + Math.round(chatTimeout / 1000) + ' 秒，接口没给回应')
-: String((err && err.message) || err)).slice(0, 200)
+        : String((err && err.message) || err)).slice(0, 200)
     });
   }
   clearTimeout(timer);
@@ -330,13 +348,32 @@ if (!messages.length) {
   }
 
   if (!res.ok) {
-    const detail = data && data.error
-      ? (data.error.message || JSON.stringify(data.error))
-      : (typeof data === 'string' ? data : '');
+    /* 没读到过正文（流式分支或 json 解析失败）就把原文补读一遍，
+       错误信息里带上 HTTP 状态和上游原话，别再只给一句「未知」 */
+    if (!rawText) { try { rawText = await res.text(); } catch (e) { rawText = ''; } }
+    let detail = '';
+    const body = String(rawText || '').trim();
+    if (body) {
+      try {
+        const j = JSON.parse(body);
+        detail = j && j.error ? (j.error.message || JSON.stringify(j.error)) : (j && (j.message || j.msg)) || '';
+      } catch (e) {
+        detail = /^</.test(body) ? '上游返回了 HTML（多半是网关或中转站出错）' : body;
+      }
+    }
+    detail = String(detail || '上游没给原因').replace(/\s+/g, ' ').slice(0, 240);
     return json(502, {
       error: 'upstream_error',
       status: res.status,
-      message: String(detail).slice(0, 300)
+      message: 'HTTP ' + res.status + ' · ' + detail
+    });
+  }
+
+  /* 说是流式，却没有响应体：明确报出来，别让它走到下面当成空回复 */
+  if (wantStream && !res.body) {
+    return json(502, {
+      error: 'no_body',
+      message: '上游答应了流式但没给响应体（中转站可能不支持 stream）'
     });
   }
 
@@ -344,7 +381,7 @@ if (!messages.length) {
   const rawReply = choice && choice.message ? choice.message.content : '';
   const reply = Array.isArray(rawReply)
     ? rawReply.map((p) => (p && typeof p === 'object' ? (p.text || '') : String(p || ''))).join('')
-: String(rawReply || '');
+    : String(rawReply || '');
   if (!reply.trim()) {
     return json(502, { error: 'empty_reply', message: '模型返回了空内容' });
   }
@@ -381,7 +418,7 @@ async function getJSON(url) {
     if (!r.ok) throw new Error(String(r.status));
     return await r.json();
   } finally {
-clearTimeout(t);
+    clearTimeout(t);
   }
 }
 
@@ -409,7 +446,7 @@ async function handleWeather(request, env) {
       const geo = await getJSON(geoBase + '?location=' + encodeURIComponent(city) +
         '&number=1&key=' + encodeURIComponent(key));
       if (String(geo.code) !== '200' || !geo.location || !geo.location.length) {
-return json(200, { ok: false, error: 'city ' + (geo.code || '404') });
+        return json(200, { ok: false, error: 'city ' + (geo.code || '404') });
       }
       locId = geo.location[0].id;
       locName = geo.location[0].name || city;
@@ -441,7 +478,7 @@ return json(200, { ok: false, error: 'city ' + (geo.code || '404') });
 
 /* ======================= 音乐（网易云代理） =======================
    原 netlify/functions/music.js 用 Netlify Blobs 存 MUSIC_U，这里换成 KV。
-二维码不再本地生成 SVG（Worker 没有 qrcode 库），返回 svg:''，
+   二维码不再本地生成 SVG（Worker 没有 qrcode 库），返回 svg:''，
    前端会自动回退到 api.qrserver.com 出图 —— 这段回退逻辑本来就在 js/music.js 里。 */
 
 const NC_API = 'https://music.163.com';
@@ -469,7 +506,7 @@ async function nc(path, cookie, opts) {
       'Referer': 'https://music.163.com/',
       'Accept': 'application/json, text/plain, */*',
       'Accept-Language': 'zh-CN,zh;q=0.9'
-}
+    }
   };
   if (cookie) init.headers.Cookie = cookie;
   if (opts && opts.body) {
@@ -505,7 +542,7 @@ function cleanCookie(raw) {
   const keep = ['MUSIC_U', '__csrf', 'MUSIC_A', 'NMTID'];
   const out = [];
   s.split(';').forEach((part) => {
-const t = part.trim();
+    const t = part.trim();
     if (!t) return;
     const name = t.split('=')[0];
     if (keep.indexOf(name) >= 0) out.push(t);
@@ -540,7 +577,7 @@ function musicTrack(s) {
     artist: ar || '未知',
     album: (s.al || s.album || {}).name || '',
     duration: Math.round((s.dt || s.duration || 0) / 1000),
-coverUrl: (s.al || s.album || {}).picUrl || '',
+    coverUrl: (s.al || s.album || {}).picUrl || '',
     source: 'online'
   };
 }
@@ -579,7 +616,7 @@ async function handleMusic(request, env) {
         owner = key;
       } catch (e) {
         return json(503, {
-error: 'kv_unbound',
+          error: 'kv_unbound',
           message: 'Worker 没绑定 KV：Storage & databases → KV → 绑定到本 Worker，变量名填 MIYA_KV'
         });
       }
@@ -605,7 +642,7 @@ error: 'kv_unbound',
       const r = await nc('/api/login/qrcode/unikey?type=1', '', { method: 'POST', body: 'type=1' });
       const d = r.data || {};
       if (d.code !== 200 || !d.unikey) {
-return json(502, { error: 'qr_fail', detail: d });
+        return json(502, { error: 'qr_fail', detail: d });
       }
       const target = 'https://music.163.com/login?codekey=' + encodeURIComponent(d.unikey);
       /* svg 留空，交给前端回退到 api.qrserver.com */
@@ -630,7 +667,7 @@ return json(502, { error: 'qr_fail', detail: d });
         await kvPut(env, 'music:cookie', next);
         const me = await ncWhoami(next);
         if (me) await kvPut(env, 'music:uid', String(me.uid)).catch(() => {});
-return json(200, { code: 803, loggedIn: !!me, me: me });
+        return json(200, { code: 803, loggedIn: !!me, me: me });
       }
 
       return json(200, { code: code });   /* 800 过期 / 801 等待扫 / 802 已扫待确认 */
@@ -657,7 +694,7 @@ return json(200, { code: 803, loggedIn: !!me, me: me });
     if (!ncHasLogin(cookie)) return json(401, { error: 'not_logged_in' });
 
     if (action === 'playlists') {
-let uid = String((await kvGet(env, 'music:uid')) || '');
+      let uid = String((await kvGet(env, 'music:uid')) || '');
       if (!uid) {
         const me = await ncWhoami(cookie);
         if (!me) return json(401, { error: 'not_logged_in' });
@@ -681,7 +718,7 @@ let uid = String((await kvGet(env, 'music:uid')) || '');
       if (!id) return json(400, { error: 'no_id' });
       const r = await nc('/api/v6/playlist/detail?id=' + encodeURIComponent(id) + '&n=1000&s=8', cookie);
       const d = r.data || {};
-if (d.code !== 200 || !d.playlist) return json(502, { error: 'detail_fail', detail: d });
+      if (d.code !== 200 || !d.playlist) return json(502, { error: 'detail_fail', detail: d });
       const p = d.playlist;
       const tracks = (p.tracks || []).map(musicTrack);
       return json(200, {
@@ -706,7 +743,7 @@ if (d.code !== 200 || !d.playlist) return json(502, { error: 'detail_fail', deta
       }
       if (!one) return json(200, { url: '', reason: '这首没返回数据' });
       const playUrl = String(one.url || '').replace(/^http:\/\//, 'https://');
-return json(200, {
+      return json(200, {
         url: playUrl,
         br: one.br || 0,
         size: one.size || 0,
@@ -736,7 +773,7 @@ return json(200, {
     }
 
     return json(400, { error: 'unknown_action', action: action });
-} catch (err) {
+  } catch (err) {
     return json(500, { error: 'proxy_error', message: String((err && err.message) || err).slice(0, 300) });
   }
 }
@@ -768,7 +805,7 @@ async function saveInbox(env, token, data) {
     items: data.items.slice(-MAX_EVENTS),
     wakeAt: Number(data.wakeAt) || 0,
     updatedAt: Date.now()
-});
+  });
 }
 
 function readBridgeToken(request, body) {
@@ -799,7 +836,8 @@ async function composeReply(env, snapshot, eventText) {
     persona ? '你的人设：' + persona : '',
     '规则：用第一人称，只写这一句要说的话，60 字以内，不要旁白，不要解释，不要加引号。'
   ].filter(Boolean).join('\n');
-const usr = eventText
+
+  const usr = eventText
     ? '刚刚发生：' + String(eventText).slice(0, 600) + '\n结合这件事说一句。'
     : '没有什么特别的事，找个理由说一句。';
 
@@ -826,7 +864,7 @@ const usr = eventText
     return text.replace(/^["“”']|["“”']$/g, '').trim().slice(0, 200);
   } catch (err) {
     clearTimeout(timer);
-return '';
+    return '';
   }
 }
 
@@ -859,7 +897,7 @@ function concatBytes(...arrs) {
 
 async function hkdf(ikm, salt, info, bits) {
   const key = await crypto.subtle.importKey('raw', ikm, { name: 'HKDF' }, false, ['deriveBits']);
-const out = await crypto.subtle.deriveBits(
+  const out = await crypto.subtle.deriveBits(
     { name: 'HKDF', hash: 'SHA-256', salt: salt, info: info },
     key,
     bits
@@ -890,7 +928,7 @@ async function vapidJwt(env, audience, subject) {
     sub: subject
   })));
   const data = enc.encode(header + '.' + payload);
-const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data);
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, data);
   return header + '.' + payload + '.' + bytesToB64u(new Uint8Array(sig));
 }
 
@@ -913,7 +951,7 @@ async function sendPush(env, subscription, message) {
 
     /* 一次性的 P-256 密钥对 */
     const as = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
-const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey));
+    const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey));
     const uaKey = await crypto.subtle.importKey('raw', uaPub, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
     const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, as.privateKey, 256));
 
@@ -930,7 +968,7 @@ const asPub = new Uint8Array(await crypto.subtle.exportKey('raw', as.publicKey))
     const plaintext = concatBytes(bodyBytes, new Uint8Array([2]));
 
     const aesKey = await crypto.subtle.importKey('raw', cek, { name: 'AES-GCM' }, false, ['encrypt']);
-const cipher = new Uint8Array(await crypto.subtle.encrypt(
+    const cipher = new Uint8Array(await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv: nonce, tagLength: 128 },
       aesKey,
       plaintext
@@ -961,7 +999,184 @@ const cipher = new Uint8Array(await crypto.subtle.encrypt(
     return { ok: false, reason: 'status ' + res.status };
   } catch (err) {
     return { ok: false, reason: String((err && err.message) || err).slice(0, 80) };
+  }
 }
+
+
+/* ======================= MCP 代理 =======================
+   浏览器直接连任意 MCP 服务会被 CORS 挡掉，这里统一代发 Streamable HTTP。
+   前端只传 url / headers / session，不把 token 交给第三方页面。
+   只支持 Streamable HTTP（POST + JSON/SSE），老的 /sse 双端点不接。 */
+function mcpParse(text, id) {
+  const raw = String(text || '').trim();
+  if (!raw) return null;
+  if (raw[0] === '{' || raw[0] === '[') {
+    try {
+      const j = JSON.parse(raw);
+      if (Array.isArray(j)) return j.find((x) => x && Number(x.id) === Number(id)) || j[0] || null;
+      return j;
+    } catch (e) { return null; }
+  }
+  let out = null;
+  let data = '';
+  const flush = () => {
+    const t = data.trim();
+    data = '';
+    if (!t || t === '[DONE]') return;
+    try {
+      const j = JSON.parse(t);
+      if (j && Number(j.id) === Number(id)) out = j;
+      else if (!out && !j.id) out = j;
+    } catch (e) { }
+  };
+  raw.split(/\r?\n/).forEach((line) => {
+    if (line === '') { flush(); return; }
+    if (line.indexOf('data:') === 0) data += line.slice(5).trim();
+  });
+  flush();
+  return out;
+}
+
+async function mcpSend(url, customHeaders, payload, opt) {
+  opt = opt || {};
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), opt.timeout || 30000);
+  const headers = Object.assign({}, customHeaders || {});
+  headers['content-type'] = 'application/json';
+  headers['accept'] = 'application/json, text/event-stream';
+  if (opt.session) headers['mcp-session-id'] = opt.session;
+  if (opt.protocol) headers['mcp-protocol-version'] = opt.protocol;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify(payload),
+      redirect: 'follow',
+      signal: ctrl.signal
+    });
+    const text = await res.text();
+    const sid = res.headers.get('mcp-session-id') || opt.session || '';
+    if (!res.ok) {
+      let msg = '';
+      try { const j = JSON.parse(text); msg = (j.error && (j.error.message || j.error)) || j.message || ''; } catch (e) { msg = text.slice(0, 120); }
+      throw new Error('MCP HTTP ' + res.status + (msg ? ' · ' + String(msg).slice(0, 160) : ''));
+    }
+    return { msg: mcpParse(text, payload.id), session: sid, text: text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mcpBadHost(host) {
+  const h = String(host || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (h === 'localhost' || /^\.localhost$/.test(h) || h === '::1' || h === '0.0.0.0') return true;
+  if (/^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)) return true;
+  if (/^172\.(1[6-9]|2[0-9]|3[01])\./.test(h)) return true;
+  if (/^169\.254\./.test(h) || /^100\.(6[4-9]|[7-9][0-9]|1[0-1][0-9]|12[0-7])\./.test(h)) return true;
+  return false;
+}
+
+async function handleMcp(request, env) {
+  if (request.method === 'OPTIONS') return preflight();
+  if (request.method !== 'POST') return json(405, { error: 'method_not_allowed' });
+  let body = {};
+  try { body = await request.json(); } catch (e) { return json(400, { error: 'bad_json' }); }
+  const rawUrl = String(body.url || '').trim();
+  if (!/^https?:\/\//i.test(rawUrl)) return json(400, { error: 'bad_url', message: '地址要以 http:// 或 https:// 开头' });
+  let target;
+  try {
+    const u = new URL(rawUrl);
+    if (mcpBadHost(u.hostname)) return json(400, { error: 'bad_url', message: '这个地址是内网或本机，Worker 够不到' });
+    target = u.toString();
+  } catch (e) { return json(400, { error: 'bad_url' }); }
+  const custom = (body.headers && typeof body.headers === 'object' && !Array.isArray(body.headers)) ? body.headers : {};
+  const cleanHeaders = {};
+  Object.keys(custom).forEach((k) => {
+    if (!k || /^(host|content-length|connection)$/i.test(k)) return;
+    const v = custom[k];
+    if (v == null) return;
+    cleanHeaders[String(k)] = String(v).slice(0, 2000);
+  });
+  const protocol = String(body.protocol || '');
+  const session = String(body.session || '');
+
+  const init = async () => {
+    const r1 = await mcpSend(target, cleanHeaders, {
+      jsonrpc: '2.0', id: 1, method: 'initialize',
+      params: {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'Miya', version: '1.0.0' }
+      }
+    }, { timeout: 30000 });
+    if (!r1.msg || r1.msg.error) throw new Error((r1.msg && r1.msg.error && (r1.msg.error.message || r1.msg.error)) || 'MCP 没有返回初始化结果');
+    const pv = String((r1.msg.result && r1.msg.result.protocolVersion) || '2024-11-05');
+    const sid = r1.session || '';
+    try {
+      await mcpSend(target, cleanHeaders, { jsonrpc: '2.0', method: 'notifications/initialized' }, { session: sid, protocol: pv, timeout: 8000 });
+    } catch (e) { /* 有的服务不认这条通知，不挡后面 */ }
+    return { session: sid, protocol: pv };
+  };
+
+  try {
+    if (body.action === 'test') {
+      const ctx = await init();
+      const tools = [];
+      let cursor = '';
+      for (let page = 0; page < 8; page++) {
+        const r2 = await mcpSend(target, cleanHeaders, {
+          jsonrpc: '2.0', id: 2 + page, method: 'tools/list',
+          params: cursor ? { cursor: cursor } : {}
+        }, { session: ctx.session, protocol: ctx.protocol, timeout: 30000 });
+        if (!r2.msg || r2.msg.error) throw new Error((r2.msg && r2.msg.error && (r2.msg.error.message || r2.msg.error)) || 'tools/list 没有返回');
+        const res = (r2.msg.result || {});
+        ((res.tools) || []).forEach((t) => {
+          const name = String(t.name || '').slice(0, 80);
+          if (!name) return;
+          tools.push({
+            name: name,
+            description: String(t.description || '').slice(0, 300),
+            inputSchema: t.inputSchema || null
+          });
+        });
+        const next = String(res.nextCursor || '');
+        if (!next || next === cursor) break;
+        cursor = next;
+      }
+      return json(200, { ok: true, session: ctx.session, protocol: ctx.protocol, tools: tools });
+    }
+
+    if (body.action === 'call') {
+      const name = String(body.name || '').trim();
+      if (!name) return json(400, { error: 'bad_tool', message: '缺工具名' });
+      let ctx = { session: session, protocol: protocol };
+      if (!ctx.session || !ctx.protocol) ctx = await init();
+      const callTool = () => mcpSend(target, cleanHeaders, {
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: { name: name, arguments: body.args && typeof body.args === 'object' ? body.args : {} }
+      }, { session: ctx.session, protocol: ctx.protocol, timeout: Math.max(15000, Math.min(60000, Number(body.timeout) || 45000)) });
+      let r;
+      try {
+        r = await callTool();
+      } catch (e1) {
+        /* 会话过期一般是 404：重新握手再跑一次。400 不重试，避免工具被重复执行 */
+        if (ctx.session && /MCP HTTP 404/.test(String((e1 && e1.message) || e1))) {
+          ctx = await init();
+          r = await callTool();
+        } else {
+          throw e1;
+        }
+      }
+      if (!r.msg || r.msg.error) throw new Error((r.msg && r.msg.error && (r.msg.error.message || r.msg.error)) || 'MCP 没有返回调用结果');
+      const result = r.msg.result || {};
+      return json(200, { ok: true, session: r.session || ctx.session, protocol: ctx.protocol, result: result });
+    }
+
+    return json(400, { error: 'bad_action', message: '只认 test / call' });
+  } catch (err) {
+    const msg = String((err && err.message) || err).slice(0, 240);
+    return json(502, { error: 'mcp_failed', message: msg });
+  }
 }
 
 async function handleBridge(request, env) {
@@ -1000,7 +1215,7 @@ async function handleBridge(request, env) {
       const sub = body.subscription;
       if (!sub || !sub.endpoint) {
         return json(400, { error: 'bad_subscription', message: '订阅对象不完整' });
-}
+      }
       try {
         await kvPutJSON(env, 'bridge:push:' + token, { subscription: sub, at: Date.now() });
         return json(200, { ok: true });
@@ -1027,7 +1242,7 @@ async function handleBridge(request, env) {
         return json(200, { ok: true });
       } catch (err) {
         return json(502, { error: 'store_write_failed', message: String((err && err.message) || err).slice(0, 200) });
-}
+      }
     }
 
     if (action === 'pull') {
@@ -1050,6 +1265,112 @@ async function handleBridge(request, env) {
       return json(200, { ok: true, total: box.items.length });
     }
 
+    /* 角色要现实里做一件事：存命令，然后推一条通知让主人点 */
+    if (action === 'cmd') {
+      const tool = String(body.tool || '').slice(0, 40);
+      if (!tool) return json(400, { error: 'bad_tool', message: '缺工具名' });
+      const id = 'cmd_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      const timeout = Math.max(15, Math.min(900, Number(body.timeout) || 60));
+      const cmd = {
+        id: id,
+        tool: tool,
+        shortcut: String(body.shortcut || '').slice(0, 80),
+        args: body.args && typeof body.args === 'object' ? body.args : {},
+        status: 'pending',
+        text: '',
+        at: Date.now(),
+        timeout: timeout
+      };
+      try {
+        await kvPutJSON(env, 'bridge:cmd:' + token + ':' + id, cmd);
+      } catch (err) {
+        return json(502, { error: 'store_write_failed', message: String((err && err.message) || err).slice(0, 200) });
+      }
+
+      let push = false;
+      let why = 'no_subscription';
+      if (body.nopush) {
+        return json(200, { ok: true, id: id, push: false, why: 'nopush', timeout: timeout });
+      }
+      try {
+        const saved = await kvGetJSON(env, 'bridge:push:' + token);
+        if (saved && saved.subscription) {
+          const r = await sendPush(env, saved.subscription, {
+            title: '现实桥 · ' + tool,
+            body: '点一下，让 iPhone 运行「' + tool + '」',
+            url: './',
+            tag: 'bridge-cmd-' + id,
+            cmd: id
+          });
+          push = !!r.ok;
+          why = r.ok ? 'ok' : (r.reason || 'push_failed');
+        }
+      } catch (err) {
+        why = 'push_error';
+      }
+
+      return json(200, { ok: true, id: id, push: push, why: why, timeout: timeout });
+    }
+
+    if (action === 'result') {
+      const id = String(body.id || '').slice(0, 40);
+      if (!id) return json(400, { error: 'bad_id', message: '缺命令 id' });
+      try {
+        let text = String(body.text == null ? (body.payload == null ? '' : body.payload) : body.text).slice(0, 3000);
+        /* 快捷指令可以把截图 Base64 后放进 image（也认 imageBase64）。
+           统一补成 data URL，前端直接能塞进 <img>；不补前缀会当二进制文本显示。 */
+        let image = String(body.image || body.imageBase64 || '').trim();
+        if (!image && body.payload && typeof body.payload === 'object') {
+          image = String(body.payload.image || body.payload.imageBase64 || '').trim();
+        }
+        if (image) {
+          image = image.replace(/\s+/g, '');
+          if (!/^data:image\//i.test(image)) image = 'data:image/jpeg;base64,' + image;
+          if (image.length > 10000000) {
+            return json(413, { error: 'image_too_big', message: '截图太大了，先缩到 900 宽再转 JPEG' });
+          }
+          if (text === '[object Object]') text = '';
+        }
+        /* 结果单独一个键：不跟命令记录抢同一个 key，KV 传播乱序也不会把 done 覆盖回 pending */
+        await kvPutJSON(env, 'bridge:result:' + token + ':' + id, { id: id, text: text, image: image, at: Date.now() });
+        return json(200, { ok: true, id: id, hasImage: !!image });
+      } catch (err) {
+        return json(502, { error: 'store_write_failed', message: String((err && err.message) || err).slice(0, 200) });
+      }
+    }
+
+    if (action === 'cmdpoll') {
+      const id = String(body.id || '').slice(0, 40);
+      if (!id) return json(400, { error: 'bad_id', message: '缺命令 id' });
+      try {
+        const hit = await kvGetJSON(env, 'bridge:result:' + token + ':' + id);
+        if (hit && (hit.text != null || hit.image)) {
+          return json(200, {
+            ok: true, status: 'done', tool: '', shortcut: '', args: {},
+            text: String(hit.text || ''), image: String(hit.image || ''),
+            age: Math.round((Date.now() - Number(hit.at || 0)) / 1000), timeout: 60
+          });
+        }
+        const cmd = await kvGetJSON(env, 'bridge:cmd:' + token + ':' + id);
+        if (!cmd) return json(200, { ok: true, status: 'pending', text: '' });
+        const age = (Date.now() - Number(cmd.at || 0)) / 1000;
+        let status = String(cmd.status || 'pending');
+        if (status === 'pending' && age > 900) status = 'expired';
+        return json(200, {
+          ok: true,
+          status: status,
+          tool: String(cmd.tool || ''),
+          shortcut: String(cmd.shortcut || ''),
+          args: cmd.args || {},
+          text: String(cmd.text || ''),
+          age: Math.round(age),
+          timeout: Number(cmd.timeout) || 60
+        });
+      } catch (err) {
+        return json(502, { error: 'store_read_failed', message: String((err && err.message) || err).slice(0, 200) });
+      }
+    }
+
     if (action === 'clear') {
       await saveInbox(env, token, { items: [], wakeAt: 0 });
       return json(200, { ok: true, total: 0 });
@@ -1060,7 +1381,7 @@ async function handleBridge(request, env) {
     let payloadText = '';
     if (typeof rawPayload === 'string') payloadText = rawPayload;
     else if (rawPayload && typeof rawPayload === 'object') payloadText = JSON.stringify(rawPayload);
-payloadText = payloadText.slice(0, MAX_PAYLOAD);
+    payloadText = payloadText.slice(0, MAX_PAYLOAD);
 
     const item = {
       id: makeEventId(),
@@ -1094,7 +1415,8 @@ payloadText = payloadText.slice(0, MAX_PAYLOAD);
     try {
       const saved = await kvGetJSON(env, 'bridge:push:' + token);
       const snap = await kvGetJSON(env, 'bridge:persona:' + token);
-if (saved && saved.subscription) {
+
+      if (saved && saved.subscription) {
         const last = box.items.length ? box.items[box.items.length - 1] : null;
         const eventText = last ? String(last.payload || '') : '';
 
@@ -1134,6 +1456,7 @@ export default {
     if (path === '/netlify/functions/weather') return handleWeather(request, env);
     if (path === '/netlify/functions/music') return handleMusic(request, env);
     if (path === '/netlify/functions/bridge') return handleBridge(request, env);
+    if (path === '/netlify/functions/mcp') return handleMcp(request, env);
 
     /* 其余交给静态资源；没有绑定时退一个 404 */
     if (env && env.ASSETS) return env.ASSETS.fetch(request);

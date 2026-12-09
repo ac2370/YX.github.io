@@ -17,7 +17,7 @@
   /* ---------------- 一、图片与文件规则 ---------------- */
   var RULES = [
     '【图片与文件】',
-    '1. 对方发来的图片你是真的看得到的，聊的时候可以自然提到图里的东西，绝对不要说「我看不到图片」。',
+    '1. 对方发来的图片，只有这次请求里真的带了图，你才看得到；带了就自然提到图里的东西，不要说「我看不到图片」。没带图、图没传成功、或模型不支持时，就直说这次没看到，不要假装看过。',
     '2. 对方让你写文档、写文件、导出内容时，用下面这个块把文件直接发出去，块外面最多带一句「给你写好了」：',
     '【文件】文件名.txt',
     '文件的正文……',
@@ -193,6 +193,19 @@
 
   var PLACEHOLDER = '（发了一条图片）';
 
+  /* 图片没传成功时，把占位文字改成明确提示；模型才不会按“你看得到图”编内容 */
+  function withoutVisionBody(body) {
+    var copy = JSON.parse(JSON.stringify(body));
+    for (var i = copy.messages.length - 1; i >= 0; i--) {
+      var m = copy.messages[i];
+      if (m && m.role === 'user' && typeof m.content === 'string' && m.content.trim() === PLACEHOLDER) {
+        m.content = PLACEHOLDER + '\n（这张图没有成功传给模型，你看不到图；不要假装看过，按文字回。）';
+        break;
+      }
+    }
+    return copy;
+  }
+
   async function withVision(body) {
     if (!body || !Array.isArray(body.messages)) return null;
     var idx = -1;
@@ -236,12 +249,21 @@
         return orig.call(window, input, {
           method: init.method, headers: init.headers, body: JSON.stringify(next)
         }).then(function (res) {
-          /* 模型不支持看图：退回纯文字再来一次，别让聊天直接报错 */
-          if (res && res.status >= 400) return orig.call(window, input, init);
+          /* 模型不支持看图：退回纯文字再来一次，但要明确告诉它这次没看到图，
+             否则它会顺着“你看得到”的规则编图里的内容。 */
+          if (res && res.status >= 400) {
+            return orig.call(window, input, {
+              method: init.method, headers: init.headers,
+              body: JSON.stringify(withoutVisionBody(body))
+            });
+          }
           return res;
         });
       }).catch(function () {
-        return orig.call(window, input, init);
+        return orig.call(window, input, {
+          method: init.method, headers: init.headers,
+          body: JSON.stringify(withoutVisionBody(body))
+        });
       });
     };
     window.__plusFetch = true;

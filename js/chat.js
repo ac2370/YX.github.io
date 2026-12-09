@@ -185,7 +185,7 @@
       '3. 一条消息独立成行，消息与消息之间空一行。平时闲聊一轮 1~3 条，每条几个字到二十来字，像随手打字；遇上去解释一件事、安慰人、讲道理、吐槽一段经历，就把话说完，允许一条长到四五十个字，不要故意把句子砍碎。',
       '4. 像真人打字：短句、口语，可以有「嗯」「啊」「哦」「哈哈」「……」这类语气词，也可以有「说实话」「你别嫌我啰嗦」这种口头衔接。',
       '5. 顺着对方的话头往下接，可以接梗、轻轻调侃、说自己的情绪，不要每句都端着客服腔，也不要每句都用反问收尾。',
-      '6. 不知道的就含糊带过，不要编造设定以外的身份和经历，不要复述对方刚说过的话，不要提你是 AI、模型或任何产品名。'
+      '6. 不知道就承认不知道，不要含糊带过；不编造设定以外的身份、经历和能力。没做过的事不假装做过，做不到的事不假装做得到。不要复述对方刚说过的话，不要提你是 AI、模型或任何产品名。'
     ].join('\n'));
     if (c && c.memo && c.memo.text) {
       bits.push('【长期记忆】\n以下是你们之前发生过的事，聊到相关的地方可以自然带出来，但不要整段复述：\n' + c.memo.text);
@@ -250,7 +250,11 @@
     const last = messages[messages.length - 1];
     if (!last || last.role !== 'user') return false;
     const small = await shrinkImage(img.img, VISION_MAX);
-    if (!small) return false;
+    if (!small) {
+      const old = typeof last.content === 'string' ? last.content : '';
+      last.content = old + '\n（这张图没有成功传给模型，你看不到图；不要假装看过，按文字回。）';
+      return false;
+    }
     last.content = [
       { type: 'text', text: '（这是我刚发给你的一张图，先看清图里是什么，再顺着聊）' },
       { type: 'image_url', image_url: { url: small } }
@@ -392,7 +396,7 @@
   }
 
   /* 状态栏那一行：模型这轮报的四组数值 + 「在哪儿」，拼成气泡下面那颗小药丸。
-     活人感契约让 TA 吐的是 [好感度:62][占有欲:31][焦虑值:58][倦怠值:20] 在：卧室，
+     活人感契约让 TA 吐的是 [好感度:62][占有欲:31][焦虑值:58][倦怠值:20] 在：桌面，
      没有 [状态栏] 块，所以不能只等 panel —— 直接从数值拼。 */
   const STATE_NAME = { '好感度': '好感', '占有欲': '占有', '焦虑值': '焦虑', '倦怠值': '倦怠' };
   function stateChip(AL) {
@@ -3043,7 +3047,13 @@
       /* 这套接口不认图（多半是 400）就退回纯文字再问一次；
          超时的不重试——重试只会让人再多等一个超时 */
       if (sawImg && !streamed && result.error === 'upstream_error') {
-        result = await askAI(buildFor(t0, memoHistory(t0, budget)), sampling);
+        const retryMsgs = buildFor(t0, memoHistory(t0, budget));
+        const retryLast = retryMsgs[retryMsgs.length - 1];
+        if (retryLast && retryLast.role === 'user') {
+          const old = typeof retryLast.content === 'string' ? retryLast.content : '';
+          retryLast.content = old + '\n（这张图没有成功传给模型，你看不到图；不要假装看过，按文字回。）';
+        }
+        result = await askAI(retryMsgs, sampling);
       }
       /* 补发这一次跟着原来的模式走：上游是流式就继续流，别在第二段突然整段砸下来 */
       const recallAsk = async () => {

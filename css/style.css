@@ -8086,7 +8086,7 @@ html:not(.is-night) .oq-thread.is-wall{
 }
 /* 浅色模式只留一点很淡的白色渐隐，不压暗图 */
 html:not(.is-night) .oq-thread.is-wall::after{
-  background:linear-gradient(180deg,rgba(255,255,255,.14) 0%,rgba(255,255,255,0) 26%,rgba(255,255,255,0) 64%,rgba(255,255,255,.18) 100%);
+  background:linear-gradient(180deg,rgba(255,255,255,.18) 0%,rgba(255,255,255,0) 26%,rgba(255,255,255,0) 64%,rgba(255,255,255,.24) 100%);
 }
 
 /* ---- 上下毛玻璃渐隐：父层做 mask，子层做 backdrop-filter ---- */
@@ -8116,15 +8116,15 @@ html:not(.is-night) .oq-thread.is-wall::after{
   background:linear-gradient(180deg,rgba(12,9,7,.95) 0%,rgba(12,9,7,.94) 80%,rgba(12,9,7,.86) 92%,rgba(12,9,7,.5) 100%);
 }
 .oq-thread.is-wall .oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(12,9,7,0) 0%,rgba(12,9,7,.42) 45%,rgba(12,9,7,.88) 100%);}
-/* 浅色模式 + 背景图：顶栏/底栏换成浅色玻璃渐隐 */
+/* 浅色模式 + 背景图：透明度对齐暗色模式，颜色换成白色 */
 html:not(.is-night) .oq-thread.is-wall .oq-sct-t .oq-sct-tint{
-  background:linear-gradient(180deg,rgba(255,255,255,.82) 0%,rgba(255,255,255,.58) 55%,rgba(255,255,255,0) 100%);
+  background:linear-gradient(180deg,rgba(255,255,255,.6) 0%,rgba(255,255,255,.45) 55%,rgba(255,255,255,0) 100%);
 }
 html:not(.is-night) .oq-thread.is-wall.is-scrolled .oq-sct-t .oq-sct-tint{
-  background:linear-gradient(180deg,rgba(255,255,255,.97) 0%,rgba(255,255,255,.9) 62%,rgba(255,255,255,0) 100%);
+  background:linear-gradient(180deg,rgba(255,255,255,.95) 0%,rgba(255,255,255,.94) 80%,rgba(255,255,255,.86) 92%,rgba(255,255,255,.5) 100%);
 }
 html:not(.is-night) .oq-thread.is-wall .oq-sct-b .oq-sct-tint{
-  background:linear-gradient(180deg,rgba(255,255,255,0) 0%,rgba(255,255,255,.5) 50%,rgba(255,255,255,.9) 100%);
+  background:linear-gradient(180deg,rgba(255,255,255,0) 0%,rgba(255,255,255,.42) 45%,rgba(255,255,255,.88) 100%);
 }
 
 /* ---- 顶栏：左返回胶囊 · 中间头像+名字胶囊 · 右通话 ---- */

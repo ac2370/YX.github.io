@@ -8007,7 +8007,7 @@ border-radius:24px 24px 0 0;background:#fff;color:#1c1c1e;
    版式参考「iOS 27 · iMessage 水滴折射玻璃」：悬浮胶囊顶栏、
    头像浮在名字上方、22px 圆角气泡、上下毛玻璃渐隐、玻璃输入框。
    只作用于 .oq-thread，列表 / 信息 / 剧场等页面不受影响。
-   有聊天背景图时（.is-wall）自动切成暗色玻璃材质。
+   有聊天背景图时（.is-wall）默认切成暗色玻璃；浅色模式改用浅玻璃。
    ========================================================== */
 .oq-thread{
   position:relative;
@@ -8059,10 +8059,34 @@ border-radius:24px 24px 0 0;background:#fff;color:#1c1c1e;
   background-position:center;
   background-repeat:no-repeat;
 }
+/* 浅色模式 + 自定义背景：用浅玻璃，不沿用壁纸模式的暗玻璃。
+   否则顶栏和底栏的 tint 会一直是 rgba(12,9,7,...)，看起来就是一块黑遮罩。 */
+html:not(.is-night) .oq-thread.is-wall{
+  --sk-ink:#111;
+  --sk-soft:rgba(17,17,17,.58);
+  --sk-cap:rgba(255,255,255,.68);
+  --sk-line:rgba(255,255,255,.9);
+  --sk-shadow:inset 0 1px 1.5px rgba(255,255,255,1),inset 0 -.5px 1px rgba(255,255,255,.55),0 3px 10px rgba(0,0,0,.08);
+  --sk-in:rgba(255,255,255,.82);
+  --sk-in-ink:#111;
+  --sk-in-shadow:inset 0 0 0 .5px rgba(255,255,255,.72),0 1px 2px rgba(0,0,0,.06);
+  --sk-in-ts:none;
+  --sk-ph:rgba(0,0,0,.4);
+  --sk-chip:rgba(255,255,255,.55);
+  --sk-chip-ink:#4a4a50;
+  --sk-panel:rgba(255,255,255,.86);
+  --sk-cell:rgba(255,255,255,.45);
+  --sk-ic:rgba(255,255,255,.55);
+  --sk-edge:rgba(0,0,0,.12);
+}
 /* 壁纸模式下压一层暗角，让玻璃更透 */
 .oq-thread.is-wall::after{
   content:'';position:absolute;inset:0;z-index:1;pointer-events:none;
   background:linear-gradient(180deg,rgba(20,16,12,.18) 0%,rgba(20,16,12,0) 26%,rgba(20,16,12,0) 64%,rgba(20,16,12,.24) 100%);
+}
+/* 浅色模式只留一点很淡的白色渐隐，不压暗图 */
+html:not(.is-night) .oq-thread.is-wall::after{
+  background:linear-gradient(180deg,rgba(255,255,255,.14) 0%,rgba(255,255,255,0) 26%,rgba(255,255,255,0) 64%,rgba(255,255,255,.18) 100%);
 }
 
 /* ---- 上下毛玻璃渐隐：父层做 mask，子层做 backdrop-filter ---- */
@@ -8092,6 +8116,16 @@ border-radius:24px 24px 0 0;background:#fff;color:#1c1c1e;
   background:linear-gradient(180deg,rgba(12,9,7,.95) 0%,rgba(12,9,7,.94) 80%,rgba(12,9,7,.86) 92%,rgba(12,9,7,.5) 100%);
 }
 .oq-thread.is-wall .oq-sct-b .oq-sct-tint{background:linear-gradient(180deg,rgba(12,9,7,0) 0%,rgba(12,9,7,.42) 45%,rgba(12,9,7,.88) 100%);}
+/* 浅色模式 + 背景图：顶栏/底栏换成浅色玻璃渐隐 */
+html:not(.is-night) .oq-thread.is-wall .oq-sct-t .oq-sct-tint{
+  background:linear-gradient(180deg,rgba(255,255,255,.82) 0%,rgba(255,255,255,.58) 55%,rgba(255,255,255,0) 100%);
+}
+html:not(.is-night) .oq-thread.is-wall.is-scrolled .oq-sct-t .oq-sct-tint{
+  background:linear-gradient(180deg,rgba(255,255,255,.97) 0%,rgba(255,255,255,.9) 62%,rgba(255,255,255,0) 100%);
+}
+html:not(.is-night) .oq-thread.is-wall .oq-sct-b .oq-sct-tint{
+  background:linear-gradient(180deg,rgba(255,255,255,0) 0%,rgba(255,255,255,.5) 50%,rgba(255,255,255,.9) 100%);
+}
 
 /* ---- 顶栏：左返回胶囊 · 中间头像+名字胶囊 · 右通话 ---- */
 .oq-thd{position:absolute;top:0;left:0;right:0;height:116px;z-index:6;pointer-events:none;}
@@ -8127,6 +8161,10 @@ border-radius:24px 24px 0 0;background:#fff;color:#1c1c1e;
 }
 .oq-thread.is-wall .oq-thd-name{
   background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 12' fill='none'><path d='M2 2.2 L5.8 6 L2 9.8' stroke='rgba(255,255,255,0.75)' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+}
+/* 浅色背景模式下名字胶囊是白玻璃，箭头要换回深色 */
+html:not(.is-night) .oq-thread.is-wall .oq-thd-name{
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 12' fill='none'><path d='M2 2.2 L5.8 6 L2 9.8' stroke='%238e8e93' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/></svg>");
 }
 .oq-thd-dot{
   flex:none;width:6px;height:6px;border-radius:50%;

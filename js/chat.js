@@ -3143,7 +3143,7 @@
         if (!draftNode || !document.body.contains(draftNode)) {
           draftNode = document.createElement('div');
           draftNode.className = 'oq-row them';
-          draftNode.innerHTML = avatar(t0) + '<div class="oq-cell"><div class="oq-bubble"><div class="oq-text"></div></div></div>';
+          draftNode.innerHTML = avatar(t0) + '<div class="oq-cell">' + textBubbleHTML('', '', false, bubbleNow()) + '</div>';
           log.appendChild(draftNode);
         }
         const box = draftNode.querySelector('.oq-text');
@@ -4448,6 +4448,167 @@
     return (n / 1024 / 1024).toFixed(1) + ' MB';
   }
 
+
+  /* ============ 自定义聊天气泡（气泡调参器） ============ */
+  const BUBBLE_KEY = 'chat.bubble.v1';
+  let bubbleCache;
+
+  function bubbleNum(v, d) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : (d == null ? 0 : d);
+  }
+
+  /* #rgb / #rrggbb / rgba() → 带透明度的 rgba() */
+  function bubbleRGBA(c, a) {
+    let al = (a == null ? 1 : Number(a));
+    if (!Number.isFinite(al)) al = 1;
+    al = Math.max(0, Math.min(1, al));
+    let t = String(c == null ? '' : c).trim();
+    if (!t) return 'rgba(255,255,255,0)';
+    if (/^rgba?\(/i.test(t)) return t;
+    if (t.charAt(0) !== '#') return t;
+    if (t.length === 4) t = '#' + t[1] + t[1] + t[2] + t[2] + t[3] + t[3];
+    const n = parseInt(t.slice(1, 7), 16);
+    if (!Number.isFinite(n)) return t;
+    return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + al + ')';
+  }
+
+  function bubbleNow() {
+    if (bubbleCache !== undefined) return bubbleCache;
+    try {
+      bubbleCache = Miya.store.get(BUBBLE_KEY, null) || null;
+      if (bubbleCache && bubbleCache.json) bubbleCache = bubbleCache.json;
+    } catch (e) {
+      bubbleCache = null;
+    }
+    return bubbleCache;
+  }
+
+  function bubbleOuterStyle(bs) {
+    const st = (bs && bs.style) || {};
+    const box = (bs && bs.box) || {};
+    const ref = (bs && bs.ref) || {};
+    const r = Math.max(0, bubbleNum(st.r, 18));
+    const fs = Math.max(9, bubbleNum(box.fs, 13.5));
+    const lh = Math.max(fs, bubbleNum(box.lh, fs * 1.55));
+    const allA = Math.max(0, Math.min(1, bubbleNum(st.allA, 1)));
+    const w = Math.max(90, Math.min(390, bubbleNum(ref.w, 274)));
+    const pad = box.pad || '13px 17px';
+    return [
+      'position:relative',
+      'isolation:isolate',
+      'padding:' + pad,
+      'border:0',
+      'border-radius:' + r + 'px',
+      'max-width:' + w + 'px',
+      'font-size:calc(var(--font-scale) * ' + fs + 'px)',
+      'line-height:' + (lh / fs).toFixed(3),
+      'color:' + (st.fg || '#2b2b30'),
+      'opacity:' + allA,
+      'background:transparent',
+      'box-shadow:none',
+      'text-shadow:none',
+      'overflow:visible',
+      'word-break:break-word',
+      'white-space:pre-wrap'
+    ].join(';');
+  }
+
+  function bubbleFillHTML(bs) {
+    const st = (bs && bs.style) || {};
+    const eb = Math.max(0, bubbleNum(st.eb, 0));
+    const r = Math.max(0, bubbleNum(st.r, 18));
+    const ol = (bs && bs.outline) || st.outline;
+    const out = [];
+    if (ol && ol.on && ol.pts && ol.pts.length > 8) {
+      out.push('<div class="b-fill" aria-hidden="true" style="position:absolute;inset:0;border-radius:' + r + 'px;background:transparent;border:0;box-shadow:none;pointer-events:none;z-index:0;"></div>');
+      const pts = ol.pts.map((p) => (bubbleNum(p[0], 0) * 100).toFixed(2) + ',' + (bubbleNum(p[1], 0) * 100).toFixed(2)).join(' ');
+      const clip = 'polygon(' + ol.pts.map((p) => (bubbleNum(p[0], 0) * 100).toFixed(2) + '% ' + (bubbleNum(p[1], 0) * 100).toFixed(2) + '%').join(',') + ')';
+      let shadow = '';
+      if (bubbleNum(st.shA, 0) > 0) {
+        shadow = 'drop-shadow(' + bubbleNum(st.shX, 0) + 'px ' + bubbleNum(st.shY, 0) + 'px ' + bubbleNum(st.shB, 0) + 'px ' + bubbleRGBA(st.shCol || '#000', st.shA) + ')';
+      }
+      if (eb > 0) shadow = (shadow ? shadow + ' ' : '') + 'blur(' + eb + 'px)';
+      out.push('<svg class="b-svg" aria-hidden="true" viewBox="0 0 100 100" preserveAspectRatio="none" style="position:absolute;inset:0;width:100%;height:100%;overflow:visible;pointer-events:none;z-index:0;' + (shadow ? 'filter:' + shadow + ';' : '') + (st.mirror ? 'transform:scaleX(-1);' : '') + '"><polygon points="' + pts + '" fill="' + bubbleRGBA(st.bg || '#ffffff', st.bgA == null ? 1 : st.bgA) + '"></polygon></svg>');
+      out.push('<div class="b-clip" aria-hidden="true" style="position:absolute;inset:0;border-radius:' + r + 'px;clip-path:' + clip + ';overflow:hidden;pointer-events:none;z-index:0;"></div>');
+      return out.join('');
+    }
+    const fillR = r + eb;
+    const inset = eb > 0 ? -eb : 0;
+    const bg = bubbleRGBA(st.bg || '#ffffff', st.bgA == null ? 1 : st.bgA);
+    const border = bubbleNum(st.bw, 0) > 0
+      ? bubbleNum(st.bw, 0) + 'px solid ' + bubbleRGBA(st.lineCol || '#ffffff', st.lineA == null ? 1 : st.lineA)
+      : '0 solid transparent';
+    const shadow = [];
+    if (bubbleNum(st.shA, 0) > 0) {
+      shadow.push(bubbleNum(st.shX, 0) + 'px ' + bubbleNum(st.shY, 0) + 'px ' + bubbleNum(st.shB, 0) + 'px ' + bubbleNum(st.shS, 0) + 'px ' + bubbleRGBA(st.shCol || '#000', st.shA));
+    }
+    if (bubbleNum(st.inA, 0) > 0) {
+      shadow.push('inset ' + bubbleNum(st.inX, 0) + 'px ' + bubbleNum(st.inY, 0) + 'px ' + bubbleNum(st.inB, 0) + 'px ' + bubbleNum(st.inS, 0) + 'px ' + bubbleRGBA(st.inCol || '#000', st.inA));
+    }
+    if (st.hi) shadow.push('inset 0 1px 0 rgba(255,255,255,.62)', 'inset 0 -1px 0 rgba(255,255,255,.22)');
+    const blur = eb > 0 ? 'blur(' + eb + 'px)' : 'none';
+    const bd = bubbleNum(st.backBlur, 0) > 0 ? 'blur(' + bubbleNum(st.backBlur, 0) + 'px)' : 'none';
+    out.push('<div class="b-fill" aria-hidden="true" style="position:absolute;inset:' + inset + 'px;border-radius:' + fillR + 'px;background:' + bg + ';border:' + border + ';box-shadow:' + (shadow.length ? shadow.join(',') : 'none') + ';-webkit-backdrop-filter:' + bd + ';backdrop-filter:' + bd + ';filter:' + blur + ';pointer-events:none;z-index:0;"></div>');
+    return out.join('');
+  }
+
+  function bubbleShapesHTML(bs) {
+    const arr = (bs && bs.shapes) || [];
+    if (!arr.length) return '';
+    return '<div class="b-deco" aria-hidden="true" style="position:absolute;inset:0;overflow:visible;pointer-events:none;z-index:1;' + (bs.style && bs.style.mirror ? 'transform:scaleX(-1);' : '') + '">' +
+      arr.map((sh, i) => {
+        const w = bubbleNum(sh.w, 60), h = bubbleNum(sh.h, 60);
+        const x = bubbleNum(sh.x, 50), y = bubbleNum(sh.y, 50);
+        const color = bubbleRGBA(sh.color || '#ffffff', sh.alpha == null ? 1 : sh.alpha);
+        const tri = sh.kind === 'triangle';
+        const radius = tri ? '0' : (sh.kind === 'circle' || sh.kind === 'ellipse' ? '50%' : bubbleNum(sh.rad, 8) + '%');
+        const clip = tri ? 'clip-path:polygon(50% 0,100% 100%,0 100%);' : '';
+        return '<i class="b-shape" style="position:absolute;display:block;width:' + w + '%;height:' + h + '%;left:' + x + '%;top:' + y + '%;transform:translate(-50%,-50%) rotate(' + bubbleNum(sh.rot, 0) + 'deg);background:' + color + ';border-radius:' + radius + ';filter:' + (bubbleNum(sh.blur, 0) > 0 ? 'blur(' + bubbleNum(sh.blur, 0) + 'px)' : 'none') + ';' + clip + 'z-index:' + (i + 1) + ';"></i>';
+      }).join('') + '</div>';
+  }
+
+  function bubbleItemsHTML(bs, blend) {
+    const arr = (bs && bs.items) || [];
+    return arr.filter((it) => it && it.src && !!it.blend === !!blend).map((it, idx) => {
+      const refW = bubbleNum(it.refW || (bs.ref && bs.ref.w), 274) || 274;
+      const w = (it.wpx != null && refW)
+        ? (bubbleNum(it.wpx, 0) / refW * 100).toFixed(2) + '%'
+        : bubbleNum(it.size, 20) + '%';
+      const abx = it.abx || (bubbleNum(it.x, 50) >= 50 ? 'r' : 'l');
+      const aby = it.aby || (bubbleNum(it.y, 50) >= 50 ? 'b' : 't');
+      const x = (it.axpx != null && refW) ? (bubbleNum(it.axpx, 0) / refW * 100).toFixed(2) + '%' : bubbleNum(it.x, 50) + '%';
+      const y = (it.aypx != null) ? bubbleNum(it.aypx, 0) + 'px' : bubbleNum(it.y, 50) + '%';
+      const tf = 'translate(' + (abx === 'r' ? '50%' : '-50%') + ',' + (aby === 'b' ? '50%' : '-50%') + ') rotate(' + bubbleNum(it.rot, 0) + 'deg)';
+      const fx = [];
+      if (bubbleNum(it.bri, 0)) fx.push('brightness(' + (100 + bubbleNum(it.bri, 0)) + '%)');
+      if (it.sat != null && bubbleNum(it.sat, 100) !== 100) fx.push('saturate(' + bubbleNum(it.sat, 100) + '%)');
+      if (bubbleNum(it.hue, 0)) fx.push('hue-rotate(' + bubbleNum(it.hue, 0) + 'deg)');
+      if (bubbleNum(it.blur, 0) > 0) fx.push('blur(' + bubbleNum(it.blur, 0) + 'px)');
+      return '<img class="b-item" alt="" draggable="false" src="' + esc(it.src) + '" style="position:absolute;' +
+        (abx === 'r' ? 'right:' : 'left:') + x + ';' + (aby === 'b' ? 'bottom:' : 'top:') + y + ';width:' + w +
+        ';max-width:none;object-fit:contain;transform:' + tf + ';filter:' + (fx.length ? fx.join(' ') : 'none') +
+        ';opacity:' + bubbleNum(it.alpha, 1) + ';mix-blend-mode:' + (blend ? 'multiply' : 'normal') +
+        ';pointer-events:none;z-index:' + (10 + idx) + ';">';
+    }).join('');
+  }
+
+  function textBubbleHTML(text, quote, en, bs) {
+    const base = '<div class="oq-bubble' + (en ? ' is-en' : '') + '">' + quote +
+      '<span class="oq-text">' + esc(text == null ? '' : text) + '</span></div>';
+    if (!bs || !bs.style) return base;
+    const st = bs.style || {};
+    const r = Math.max(0, bubbleNum(st.r, 18));
+    const fgA = Math.max(0, Math.min(1, bubbleNum(st.fgA, 1)));
+    const layers = bubbleFillHTML(bs) + bubbleShapesHTML(bs) +
+      '<div class="b-float" aria-hidden="true" style="position:absolute;inset:0;overflow:visible;pointer-events:none;z-index:' + (st.imOver ? 4 : 2) + ';' + (st.mirror ? 'transform:scaleX(-1);' : '') + '">' + bubbleItemsHTML(bs, false) + '</div>' +
+      '<div class="b-mul" aria-hidden="true" style="position:absolute;inset:0;border-radius:' + r + 'px;overflow:hidden;pointer-events:none;z-index:1;' + (st.mirror ? 'transform:scaleX(-1);' : '') + '">' + bubbleItemsHTML(bs, true) + '</div>';
+    return '<div class="oq-bubble is-tuned bubble' + (en ? ' is-en' : '') + '" style="' + bubbleOuterStyle(bs) + '">' +
+      layers +
+      '<div class="b-text" style="position:relative;z-index:3;display:block;min-width:0;opacity:' + fgA + ';color:' + (st.fg || '#2b2b30') + ';text-shadow:none;overflow-wrap:break-word;">' +
+      quote + '<span class="oq-text">' + esc(text == null ? '' : text) + '</span></div></div>';
+  }
+
   function rowHTML(c, m, idx) {
     if (m.type === 'system') {
       return '<div class="oq-sys">' + esc(m.text) + '</div>';
@@ -4519,9 +4680,7 @@
       const q = m.quote
         ? '<div class="oq-quote"><b>' + esc(m.quote.name) + '</b><span>' + esc(m.quote.text) + '</span></div>'
         : '';
-      inner = '<div class="oq-bubble' + (en ? ' is-en' : '') + '">' + q +
-        '<span class="oq-text">' + esc(m.text) + '</span>' +
-        '</div>';
+      inner = textBubbleHTML(m.text, q, en, bubbleNow());
     }
 
     /* 思维链挂在气泡上方，默认折叠，不占正文位置。全局关掉就不出按钮 */
@@ -5107,6 +5266,12 @@
     document.addEventListener('visibilitychange', () => { if (!document.hidden) tickActive(); });
     setTimeout(tickActive, 3000);
   }
+
+  /* 气泡调参器应用写入后，聊天页立即换装 */
+  window.addEventListener('miya:bubble-style', () => {
+    bubbleCache = undefined;
+    if (liveThread && liveThread.render) liveThread.render();
+  });
 
   /* ============ 8. 注册 ============ */
   /* 世界层要按 id 反查名字（卷宗关系文本用），这里暴露一个只读入口 */

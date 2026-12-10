@@ -31,13 +31,17 @@
   var DESK_KEY = 'custom.desktop.v1';
   var DB_PREFIX = 'custom.db.';
   var PKG_MAX = 5 * 1024 * 1024;      /* 整包上限 5MB */
-  var HTML_MAX = 1800000;             /* 入口页文本上限 1.8M 字符 */
+  var HTML_MAX = 5 * 1024 * 1024;     /* 入口页正文存 IndexedDB，和 5MB 包上限对齐 */
+  var APP_DB = 'miya_market_v1';      /* 安装包单独存 IndexedDB，避免 localStorage 5MB 爆掉 */
+  var APP_STORE = 'apps';
+  var dbP = null;
   var esc = function (s) { return Miya.esc(s); };
 
   /* 能力 → 人话 */
   var PERM_TEXT = {
     'chat.read': '读聊天记录和联系人',
     'chat.write': '以你的身份发消息',
+    'chat.style': '把气泡样式应用到聊天页',
     'user.read': '读你的身份卡（名字、头像、简介）',
     'device.read': '读时间和设备状态'
   };
@@ -47,6 +51,7 @@
     'chat.contacts': 'chat.read',
     'chat.history': 'chat.read',
     'chat.sendMessage': 'chat.write',
+    'chat.setBubbleStyle': 'chat.style',
     'device.info': 'device.read'
   };
 
@@ -55,7 +60,78 @@
     var a = Miya.store.get(APPS_KEY, []);
     return Array.isArray(a) ? a : [];
   }
-  function saveApps(list) { Miya.store.set(APPS_KEY, list); }
+  function saveApps(list) { return Miya.store.set(APPS_KEY, list); }
+
+  /* 安装包正文放 IndexedDB；localStorage 只留轻量元数据 */
+  function openDB() {
+    if (dbP) return dbP;
+    dbP = new Promise(function (res, rej) {
+      if (!window.indexedDB) { rej(new Error('这台设备不支持本地应用存储')); return; }
+      var req = indexedDB.open(APP_DB, 1);
+      req.onupgradeneeded = function (e) {
+        var d = e.target.result;
+        if (!d.objectStoreNames.contains(APP_STORE)) {
+          d.createObjectStore(APP_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = function () { res(req.result); };
+      req.onerror = function () { rej(req.error || new Error('打开本地应用库失败')); };
+    });
+    return dbP;
+  }
+
+  function putHtml(id, html) {
+    return openDB().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction(APP_STORE, 'readwrite');
+        var req = t.objectStore(APP_STORE).put({ id: id, html: String(html || '') });
+        req.onsuccess = function () { res(); };
+        req.onerror = function () { rej(req.error || new Error('页面写入失败')); };
+        t.onerror = function () { rej(t.error || new Error('页面写入失败')); };
+      });
+    });
+  }
+
+  function getHtml(id) {
+    return openDB().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction(APP_STORE, 'readonly');
+        var req = t.objectStore(APP_STORE).get(id);
+        req.onsuccess = function () { res(req.result && typeof req.result.html === 'string' ? req.result.html : ''); };
+        req.onerror = function () { rej(req.error || new Error('页面读取失败')); };
+      });
+    });
+  }
+
+  function delHtml(id) {
+    return openDB().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction(APP_STORE, 'readwrite');
+        var req = t.objectStore(APP_STORE).delete(id);
+        req.onsuccess = function () { res(); };
+        req.onerror = function () { rej(req.error || new Error('页面删除失败')); };
+      });
+    });
+  }
+
+  /* 旧版把整页塞在 localStorage 里，启动时悄悄搬到 IndexedDB，再把正文摘掉 */
+  function metaOf(app) {
+    var o = {};
+    for (var k in app) {
+      if (!Object.prototype.hasOwnProperty.call(app, k)) continue;
+      if (k !== 'html') o[k] = app[k];
+    }
+    return o;
+  }
+  function migrateApps() {
+    var raw = Miya.store.get(APPS_KEY, []);
+    if (!Array.isArray(raw)) return;
+    var olds = raw.filter(function (a) { return a && a.id && typeof a.html === 'string'; });
+    if (!olds.length) return;
+    Promise.all(olds.map(function (a) { return putHtml(a.id, a.html); }))
+      .then(function () { saveApps(raw.map(metaOf)); })
+      .catch(function (err) { console.warn('[market] 旧应用迁移失败', err); });
+  }
 
   function findApp(id) {
     var list = loadApps();
@@ -102,19 +178,25 @@
       description: draft.description || '',
       permissions: draft.permissions || [],
       icon: draft.icon || letterIcon(draft.name),
-      html: draft.html,
       installedAt: same ? same.installedAt : Date.now()
     };
 
     var next = list.filter(function (a) { return a.id !== app.id; });
     next.unshift(app);
-    saveApps(next);
+    if (!saveApps(next)) {
+      Miya.toast('本地存储满了，先删掉一些聊天或图片再装');
+      return;
+    }
 
-    /* 只注册到内存，不往桌面数组里塞 —— 入口就在这个列表里 */
-    registerOne(app);
-    paint();
-
-    Miya.toast(same ? '「' + app.name + '」更新了' : '「' + app.name + '」装好了，在下面这个列表里');
+    putHtml(app.id, draft.html).then(function () {
+      /* 只注册到内存，不往桌面数组里塞 —— 入口就在这个列表里 */
+      registerOne(app);
+      paint();
+      Miya.toast(same ? '「' + app.name + '」更新了' : '「' + app.name + '」装好了，在下面这个列表里');
+    }).catch(function (err) {
+      saveApps(list);
+      Miya.toast('页面没存进去：' + String((err && err.message) || err || '本地存储不可用'));
+    });
   }
 
   function uninstall(id) {
@@ -122,7 +204,11 @@
     if (!app) return;
     if (!window.confirm('卸载「' + app.name + '」？它自己存的东西会一起清掉。')) return;
 
-    saveApps(loadApps().filter(function (a) { return a.id !== id; }));
+    if (!saveApps(loadApps().filter(function (a) { return a.id !== id; }))) {
+      Miya.toast('本地存储满了，卸载没写进去');
+      return;
+    }
+    delHtml(id).catch(function () {});
     clearDb(id);
     if (Miya.unregister) Miya.unregister(id);
 
@@ -149,15 +235,33 @@
 
   function runner(host, app) {
     host.className = 'app-page mk-host';
-    host.innerHTML = [
-      '<div class="mk-run">',
-      '  <iframe class="mk-frame" sandbox="allow-scripts allow-downloads" allow="autoplay" referrerpolicy="no-referrer"></iframe>',
-      '</div>'
-    ].join('');
+    host.innerHTML = '<div class="mk-run"><div class="mk-loading">正在打开…</div></div>';
 
-    var frame = host.querySelector('.mk-frame');
-    liveFrame[app.id] = frame;
-    frame.srcdoc = withSdk(app);
+    function show(html) {
+      host.innerHTML = [
+        '<div class="mk-run">',
+        '  <iframe class="mk-frame" sandbox="allow-scripts allow-downloads" allow="autoplay" referrerpolicy="no-referrer"></iframe>',
+        '</div>'
+      ].join('');
+      var frame = host.querySelector('.mk-frame');
+      liveFrame[app.id] = frame;
+      frame.title = app.name || '';
+      frame.srcdoc = withSdk({ id: app.id, html: html });
+    }
+
+    function fail(err) {
+      host.innerHTML = '<div class="mk-empty" style="margin:20px">页面没打开：' +
+        esc(String((err && err.message) || err || '找不到页面数据')) + '</div>';
+    }
+
+    if (typeof app.html === 'string' && app.html) {
+      show(app.html);
+      return;
+    }
+    getHtml(app.id).then(function (html) {
+      if (!html) throw new Error('页面数据丢了，卸载后重新装一次吧');
+      show(html);
+    }).catch(fail);
   }
 
   /* 把 SDK 塞进页面的 head */
@@ -210,7 +314,8 @@
       '  chat:{',
       '    contacts:function(){return request("chat.contacts");},',
       '    history:function(id,limit){return request("chat.history",{id:id,limit:limit});},',
-      '    sendMessage:function(id,text){return request("chat.sendMessage",{id:id,text:text});}',
+      '    sendMessage:function(id,text){return request("chat.sendMessage",{id:id,text:text});},',
+      '    setBubbleStyle:function(style){return request("chat.setBubbleStyle",{style:style});}',
       '  },',
       '  db:{',
       '    list:function(){return request("db.list");},',
@@ -276,6 +381,8 @@
         return Miya.ChatPeek.history(String(p.id || ''), Math.min(40, Number(p.limit) || 14));
       case 'chat.sendMessage':
         return sendMessage(p);
+      case 'chat.setBubbleStyle':
+        return setBubbleStyle(p);
       case 'db.list':
         return dbKeys(app.id);
       case 'db.get':
@@ -296,6 +403,23 @@
       default:
         throw new Error('不支持的能力：' + action);
     }
+  }
+
+  function setBubbleStyle(p) {
+    var style = p && p.style;
+    if (!style || typeof style !== 'object') throw new Error('缺少气泡参数');
+    if (style.clear === true) {
+      Miya.store.del('chat.bubble.v1');
+    } else {
+      var raw = '';
+      try { raw = JSON.stringify(style); } catch (e) { throw new Error('气泡参数无法读取'); }
+      if (raw.length > 2200000) throw new Error('气泡参数太大（超过 2.2MB），素材少放一点');
+      if (Miya.store.set('chat.bubble.v1', style) === false) {
+        throw new Error('本机存储空间不够，素材少放一点再试');
+      }
+    }
+    try { window.dispatchEvent(new CustomEvent('miya:bubble-style')); } catch (e) {}
+    return { ok: true };
   }
 
   function profile() {
@@ -375,8 +499,9 @@
     }
     var out = [];
     if (/AiPhone\.chat\./i.test(html)) {
-      out.push('chat.read');
+      if (/chat\.(contacts|history|sendMessage)/i.test(html)) out.push('chat.read');
       if (/chat\.sendMessage/i.test(html)) out.push('chat.write');
+      if (/chat\.setBubbleStyle/i.test(html)) out.push('chat.style');
     }
     if (/AiPhone\.user\./i.test(html)) out.push('user.read');
     if (/AiPhone\.device\./i.test(html)) out.push('device.read');
@@ -385,18 +510,25 @@
 
   function readPicked(file) {
     if (!file) return;
+    if (!file.size) { Miya.toast('这个文件是空的，读不出来'); return; }
     if (file.size > PKG_MAX) { Miya.toast('包太大了，最大 5MB'); return; }
-    if (/\.zip$/i.test(file.name || '')) readZip(file);
-    else if (/\.html?$/i.test(file.name || '')) readHtml(file);
-    else Miya.toast('只认 .html 和 .zip');
+    var name = String(file.name || '');
+    var type = String(file.type || '').toLowerCase();
+    var isZip = /\.zip$/i.test(name) || type === 'application/zip' || type === 'application/x-zip-compressed';
+    var isHtml = /\.html?$/i.test(name) || (!isZip && type === 'text/html');
+    if (isZip) readZip(file);
+    else if (isHtml) readHtml(file);
+    else Miya.toast('只认 .html 和 .zip；这次选的是「' + (name || '没有文件名') + '」');
   }
 
   function readHtml(file) {
     var fr = new FileReader();
     fr.onload = function () {
       var html = String(fr.result || '');
-      if (html.length > HTML_MAX) { Miya.toast('页面太长了，超过 1.8MB'); return; }
-      var name = (file.name || '小程序').replace(/\.html?$/i, '');
+      if (html.length > HTML_MAX) { Miya.toast('页面太长了，超过 5MB'); return; }
+      var nm = /<meta[^>]+name=["']ai-phone-app-name["'][^>]*>/i.exec(html);
+      var nmc = nm ? /content=["']([^"']+)["']/i.exec(nm[0]) : null;
+      var name = (nmc && nmc[1]) || (file.name || '小程序').replace(/\.html?$/i, '');
       preview({
         name: name,
         version: '1.0.0',
@@ -736,7 +868,7 @@
       '        <em>.html 单页，或 .zip（manifest.json + 入口页 + 资源），最大 5MB</em>',
       '      </span>',
       '    </button>',
-      '    <input type="file" class="mk-file" accept=".html,.htm,.zip" hidden>',
+      '    <input type="file" class="mk-file" accept="*/*" hidden>',
       '    <p class="section-title">精选</p>',
       picksHTML(),
       '    <p class="section-title">已安装</p>',
@@ -802,4 +934,5 @@
   /* 启动：把已装的注册回内存（只为了让列表里的「打开」有用），然后清掉早期版本留下的桌面配置 */
   try { Miya.store.del(DESK_KEY); } catch (e) {}
   registerAll();
+  migrateApps();
 })();

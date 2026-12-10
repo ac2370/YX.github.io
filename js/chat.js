@@ -248,6 +248,56 @@
     return raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
   }
 
+  /* 论文本里的 [表情:名字] 转成真正的表情消息；普通文字原样保留。 */
+  function replySegments(bubbles) {
+    const out = [];
+    (bubbles || []).forEach((line) => {
+      const parts = (window.Miya && Miya.Stickers)
+        ? Miya.Stickers.split(line)
+        : [{ type: 'text', text: String(line == null ? '' : line) }];
+      parts.forEach((part) => {
+        if (part.type === 'sticker') out.push(part);
+        else if (part.text && part.text.trim()) out.push({ type: 'text', text: part.text.trim() });
+      });
+    });
+    return out;
+  }
+
+  /* 对方回包落地：文字 / 表情混排时，状态栏和时间只挂在最后一条上。 */
+  function makeTheirsMessages(bubbles, parsed, AL, at, active) {
+    const segs = replySegments(bubbles);
+    if (!segs.length) return [];
+    const out = [];
+    segs.forEach((seg, k) => {
+      const last = k === segs.length - 1;
+      if (seg.type === 'sticker') {
+        out.push({
+          from: 'them', type: 'sticker',
+          img: seg.sticker.src,
+          name: seg.sticker.name,
+          pack: seg.sticker.pack,
+          stickerId: seg.sticker.id,
+          meaning: seg.sticker.meaning || seg.sticker.name,
+          st: last ? ((AL && AL.panel) || (parsed && parsed.status) || stateChip(AL)) : '',
+          inner: last ? ((AL && AL.inner) || (parsed && parsed.inner) || '') : '',
+          think: last ? ((parsed && parsed.think) || '') : '',
+          t: nowText(), ts: at + k,
+          active: !!(active && last)
+        });
+      } else {
+        out.push({
+          from: 'them', type: 'text', text: seg.text,
+          st: last ? ((AL && AL.panel) || (parsed && parsed.status) || stateChip(AL)) : '',
+          inner: last ? ((AL && AL.inner) || (parsed && parsed.inner) || '') : '',
+          think: last ? ((parsed && parsed.think) || '') : '',
+          t: nowText(), ts: at + k,
+          active: !!(active && last)
+        });
+      }
+    });
+    return out;
+  }
+
   /* ============ 看图：把「我刚发的这张图」缩小后带给模型 ============ */
   const VISION_MAX = 1024;
 
@@ -376,7 +426,10 @@
         role: m.from === 'me' ? 'user' : 'assistant',
         content: m.type === 'text'
           ? (m.text || '')
-          : '（发了一条' + (m.type === 'voice' ? '语音' : m.type === 'transfer' ? '转账' : '图片') + '）',
+          : m.type === 'sticker'
+            ? '（发了一张表情包：' + (m.name || '表情') +
+              (m.meaning && m.meaning !== m.name ? '，意思是：' + m.meaning : '') + '）'
+            : '（发了一条' + (m.type === 'voice' ? '语音' : m.type === 'transfer' ? '转账' : '图片') + '）',
         /* 真实发送时间：世界层给最近几条历史加「[昨天 21:03]」前缀用 */
         ts: typeof m.ts === 'number' ? m.ts : 0
       }));
@@ -405,6 +458,16 @@
     }
     while (kept.length && kept[0].role === 'assistant') kept.shift();
     return kept;
+  }
+
+  function appendStickerPrompt(messages) {
+    if (!messages || !messages.length) return messages;
+    const text = (window.Miya && Miya.Stickers) ? Miya.Stickers.systemPrompt() : '';
+    if (!text) return messages;
+    if (!messages[0] || messages[0].role !== 'system') messages.unshift({ role: 'system', content: '' });
+    if (messages[0].content.indexOf('【表情包】') >= 0) return messages;
+    messages[0].content = String(messages[0].content || '') + '\n\n' + text;
+    return messages;
   }
 
   /* ============ 0.5 记忆 / 主动行为 的常量与小工具 ============ */
@@ -465,7 +528,7 @@
     if (m.type === 'text') return m.text || '';
     if (m.type === 'voice') return '[语音]';
     if (m.type === 'image') return '[图片]';
-    if (m.type === 'sticker') return '[表情]';
+    if (m.type === 'sticker') return '[表情:' + (m.name || '表情') + ']';
     if (m.type === 'file') return '[文件] ' + (m.name || '');
     if (m.type === 'red') return '[红包] ' + (m.note || '');
     if (m.type === 'location') return '[位置] ' + (m.place || '');
@@ -1921,11 +1984,17 @@
     const pickFileEl = host.querySelector('[data-pickfile]');
     const pickStk = host.querySelector('[data-pickstk]');
 
-    /* 自定义表情包：只存 dataURL 列表 */
+    /* 自定义表情包：老版本存 dataURL 字符串，新版存 {img,name,meaning}。 */
     const STK_KEY = 'chat.stickers.v1';
+    let stkPack = (window.Miya && Miya.Stickers) ? 'mimi' : 'custom';
     const loadStk = () => {
       const v = Miya.store.get(STK_KEY, []);
-      return Array.isArray(v) ? v : [];
+      if (!Array.isArray(v)) return [];
+      return v.map((it) => {
+        if (typeof it === 'string') return { img: it, name: '我的表情', meaning: '' };
+        if (it && it.img) return it;
+        return null;
+      }).filter(Boolean);
     };
 
     let quoting = null;
@@ -2054,16 +2123,35 @@
           '</div>'
         ].join('');
       } else if (kind === 'sticker') {
-        const list = loadStk();
+        const packs = (window.Miya && Miya.Stickers) ? Miya.Stickers.packs : [];
+        if (stkPack !== 'custom' && !packs.some((x) => x.id === stkPack)) stkPack = packs.length ? packs[0].id : 'custom';
+        const tabs = packs.map((p) =>
+          '<button class="oq-stk-tab' + (stkPack === p.id ? ' is-on' : '') + '" type="button" data-stkpack="' + p.id + '">' + esc(p.name) + '</button>'
+        ).join('') +
+          '<button class="oq-stk-tab' + (stkPack === 'custom' ? ' is-on' : '') + '" type="button" data-stkpack="custom">我的</button>';
+        let grid = '';
+        if (stkPack === 'custom') {
+          const list = loadStk();
+          grid = '<div class="oq-stk-grid">' +
+            '<button class="oq-stk-add" type="button" data-stk-add aria-label="上传表情">' + plusIcon() + '</button>' +
+            list.map((it, i) => '<div class="oq-stk-cell">' +
+              '<button type="button" class="oq-stk-btn" data-stk="custom:' + i + '" title="' + esc(it.name || '表情') + '">' +
+              '<img src="' + esc(it.img) + '" alt="' + esc(it.name || '表情') + '"></button>' +
+              '<button type="button" class="oq-stk-del" data-stkdel="' + i + '" aria-label="删除">' + closeIcon() + '</button>' +
+              '</div>').join('') +
+            '</div>' +
+            (list.length ? '' : '<p class="oq-stk-empty">还没有自己的表情，点左边 + 上传；上传时可以给 TA 写一句它是什么意思</p>');
+        } else {
+          const pack = packs.find((x) => x.id === stkPack);
+          grid = '<div class="oq-stk-grid">' +
+            (pack ? pack.items.map((it, i) =>
+              '<div class="oq-stk-cell"><button type="button" class="oq-stk-btn" data-stk="' + pack.id + ':' + i + '" title="' + esc(it.name) + '">' +
+              '<img loading="lazy" decoding="async" src="' + esc(it.src) + '" alt="' + esc(it.name) + '"></button></div>'
+            ).join('') : '') +
+            '</div>';
+        }
         panelEl.className = 'oq-panel is-stk';
-        panelEl.innerHTML = '<div class="oq-stk-grid">' +
-          '<button class="oq-stk-add" type="button" data-stk-add aria-label="上传表情">' + plusIcon() + '</button>' +
-          list.map((src, i) => '<div class="oq-stk-cell">' +
-            '<button type="button" class="oq-stk-btn" data-stk="' + i + '"><img src="' + esc(src) + '" alt=""></button>' +
-            '<button type="button" class="oq-stk-del" data-stkdel="' + i + '" aria-label="删除">' + closeIcon() + '</button>' +
-            '</div>').join('') +
-          '</div>' +
-          (list.length ? '' : '<p class="oq-stk-empty">还没有表情，点左边 + 上传你自己的图</p>');
+        panelEl.innerHTML = '<div class="oq-stk-tabs">' + tabs + '</div>' + grid;
       } else {
         panelEl.className = 'oq-panel is-grid';
         panelEl.innerHTML = [
@@ -2080,6 +2168,10 @@
     }
 
     panelEl.addEventListener('click', (e) => {
+      /* 切换内置 / 我的表情 */
+      const pk = e.target.closest('[data-stkpack]');
+      if (pk) { stkPack = pk.dataset.stkpack; paintPanel('sticker', true); return; }
+
       /* 上传表情 */
       if (e.target.closest('[data-stk-add]')) { pickStk.click(); return; }
 
@@ -2093,12 +2185,26 @@
         return;
       }
 
-      /* 发一个表情 */
+      /* 发一个表情：内置的带名字和意思，自己的带名字（如果有） */
       const st = e.target.closest('[data-stk]');
       if (st) {
-        const src = loadStk()[parseInt(st.dataset.stk, 10)];
-        if (!src) return;
-        commit((t) => t.messages.push({ from: 'me', type: 'sticker', img: src, t: nowText(), ts: Date.now() }));
+        const key = String(st.dataset.stk || '');
+        let msg = null;
+        if (key.indexOf('custom:') === 0) {
+          const idx = parseInt(key.slice(7), 10);
+          const it = loadStk()[idx];
+          if (!it) return;
+          msg = { img: it.img, name: it.name || '我的表情', meaning: it.meaning || '', pack: '我的', stickerId: 'custom-' + idx };
+        } else {
+          const cut = key.lastIndexOf(':');
+          if (!window.Miya || !Miya.Stickers || cut < 0) return;
+          const pack = Miya.Stickers.packs.find((x) => x.id === key.slice(0, cut));
+          const it = pack && pack.items[parseInt(key.slice(cut + 1), 10)];
+          if (!it) return;
+          msg = { img: it.src, name: it.name, meaning: it.meaning || it.name, pack: it.pack, stickerId: it.id };
+        }
+        commit((t) => t.messages.push(Object.assign({ from: 'me', type: 'sticker', t: nowText(), ts: Date.now() }, msg)));
+        scheduleStickerReply();
         return;
       }
 
@@ -2190,6 +2296,16 @@
       });
     });
 
+    let stickerReplyTimer = null;
+    function scheduleStickerReply() {
+      if (!document.body.contains(log)) return;
+      if (stickerReplyTimer) clearTimeout(stickerReplyTimer);
+      stickerReplyTimer = setTimeout(() => {
+        stickerReplyTimer = null;
+        if (document.body.contains(log)) requestReply();
+      }, 800);
+    }
+
     let imageReplyTimer = null;
     function sendImage(data) {
       commit((t) => t.messages.push({ from: 'me', type: 'image', img: data, t: nowText(), ts: Date.now() }));
@@ -2225,8 +2341,15 @@
         if (!out) { Miya.toast('这张图读不出来'); return; }
         const list = loadStk();
         if (list.length >= 60) { Miya.toast('最多存 60 个表情'); return; }
-        list.push(out);
+        const fallback = String(f.name || '').replace(/\.[^.]+$/, '').trim().slice(0, 16) || '我的表情';
+        const label = window.prompt('给这个表情起个名字（可写成「名字｜意思」，TA 会照这个理解）', fallback);
+        if (label === null) return;
+        const parts = String(label || '').split(/[｜|]/);
+        const name = (parts[0] || fallback).trim().slice(0, 16) || fallback;
+        const meaning = (parts[1] || '').trim().slice(0, 40);
+        list.push({ img: out, name: name, meaning: meaning, ts: Date.now() });
         Miya.store.set(STK_KEY, list);
+        stkPack = 'custom';
         paintPanel('sticker', true);
       };
       img.onerror = function () { URL.revokeObjectURL(url); Miya.toast('这张图读不出来'); };
@@ -2483,7 +2606,7 @@
       const mine = m.from === 'me';
       let body = '';
       if (m.type === 'image') body = '<img class="oq-mp-img" src="' + esc(m.img || '') + '" alt="">';
-      else if (m.type === 'sticker') body = '<img class="oq-mp-stk" src="' + esc(m.img || '') + '" alt="">';
+      else if (m.type === 'sticker') body = '<img class="oq-mp-stk" src="' + esc(m.img || '') + '" alt="' + esc(m.name || '表情') + '">';
       else if (m.type === 'voice') body = '<span class="oq-mp-mini">语音 ' + esc(m.dur) + '"</span>';
       else if (m.type === 'file') body = '<span class="oq-mp-mini">' + esc(m.name) + '</span>';
       else if (m.type === 'red') body = '<span class="oq-mp-mini">红包 ¥' + esc(m.amount) + '</span>';
@@ -3045,6 +3168,38 @@
         log.scrollTop = log.scrollHeight;
       }
 
+      /* 流式下也会吐 [表情:名字]：不能把它当普通文字打出来，
+         要在这一行到齐时换成真正的表情气泡。半行预览仍按原文显示。 */
+      function commitSticker(st) {
+        if (!st) return;
+        dropDraft();
+        const arrS = load();
+        const tS = findContact(arrS, id);
+        if (!tS) return;
+        tS.messages.push({
+          from: 'them', type: 'sticker',
+          img: st.src, name: st.name, pack: st.pack,
+          stickerId: st.id, meaning: st.meaning || st.name,
+          t: nowText(), ts: Date.now()
+        });
+        tS.ts = Date.now();
+        save(arrS);
+        streamed += 1;
+        renderLog();
+        log.scrollTop = log.scrollHeight;
+      }
+
+      function commitMixed(text, preview) {
+        if (preview) { showDraft(text); return; }
+        const segs = replySegments([text]);
+        if (!segs.some((x) => x.type === 'sticker')) { commitLine(text); return; }
+        dropDraft();
+        segs.forEach((seg) => {
+          if (seg.type === 'sticker') commitSticker(seg.sticker);
+          else if (seg.text) commitLine(seg.text);
+        });
+      }
+
       /* 兜底：整条都在崩人设，就用最短的一句顶上，绝不把「我是 XX 模型」发出去 */
       function commitFallback() {
         const word = ['……', '嗯', '算了'][Math.floor(Math.random() * 3)];
@@ -3090,7 +3245,7 @@
           if (Miya.Alive.isMeta(ck.text)) { dropDraft(); metaHit = true; return; }
           text = ck.text;
         }
-        if (preview) showDraft(text); else commitLine(text);
+        commitMixed(text, preview);
       }
 
       const useStream = !(window.Miya && Miya.settings) || Miya.settings.chatStream !== false;
@@ -3171,7 +3326,7 @@
               if (Miya.Alive.isMeta(ck.text)) { dropDraft(); metaHit = true; return; }
               text = ck.text;
             }
-            if (preview) showDraft(text); else commitLine(text);
+            commitMixed(text, preview);
           });
           if (r2 && r2.error) r2 = await askAI(messages, sampling);
           return (r2 && r2.reply) ? { reply: r2.reply, finish: r2.finish || '', streamed: r2.streamed } : r2;
@@ -3442,19 +3597,10 @@
       const AL = (window.Miya && Miya.Alive) ? Miya.Alive.ingest(result.reply, t0) : null;
       if (AL) Miya.Alive.merge(t0.id, AL.state);
       const bubbles = (AL && AL.bubbles.length) ? AL.bubbles : splitBubbles(parsed.text, t0.name);
-      if (!bubbles.length) return;
+      const out = makeTheirsMessages(bubbles, parsed, AL, Date.now(), false);
+      if (!out.length) return;
       const start = t2.messages.length;
-      const at = Date.now();
-      bubbles.forEach((line, k) => {
-        const last = k === bubbles.length - 1;
-        t2.messages.push({
-          from: 'them', type: 'text', text: line,
-          st: last ? ((AL && AL.panel) || parsed.status || stateChip(AL)) : '',
-          inner: last ? ((AL && AL.inner) || parsed.inner || '') : '',
-          think: last ? (parsed.think || '') : '',
-          t: nowText(), ts: at + k
-        });
-      });
+      t2.messages.push.apply(t2.messages, out);
       t2.ts = Date.now();
       memoOf(t2).turns = (memoOf(t2).turns || 0) + 1;
       save(arr2);
@@ -3462,8 +3608,8 @@
       nudgeDrop(id);
       maybeMemo(id);
 
-      twOnce = optOn(t2, 'typewriter')
-        ? bubbles.map((line, k) => ({ idx: start + k, len: line.length }))
+      twOnce = optOn(t2, 'typewriter') && out.every((m) => m.type === 'text')
+        ? out.map((m, k) => ({ idx: start + k, len: (m.text || '').length }))
         : null;
       renderLog();
 
@@ -4328,7 +4474,8 @@
       inner = '<div class="oq-bubble is-img"><img src="' + esc(m.img || ph) + '"' +
         (m.imgId ? ' data-media="' + esc(m.imgId) + '"' : '') + ' alt=""></div>';
     } else if (m.type === 'sticker') {
-      inner = '<div class="oq-bubble is-stk"><img src="' + esc(m.img || '') + '" alt=""></div>';
+      inner = '<div class="oq-bubble is-stk"><img src="' + esc(m.img || '') + '" alt="' + esc(m.name || '表情') +
+        '" title="' + esc(m.name || '表情') + '"></div>';
     } else if (m.type === 'file') {
       inner = [
         '<div class="oq-bubble is-file" data-file="' + (idx == null ? '' : idx) + '">',
@@ -4670,6 +4817,7 @@
       };
     }
     packAllFromSettings(c, messages);
+    appendStickerPrompt(messages);
     return appendMemory(c, messages);
   }
 
@@ -4851,18 +4999,9 @@
     const ALl = (window.Miya && Miya.Alive && parsed.raw) ? Miya.Alive.ingest(parsed.raw, t) : null;
     if (ALl) Miya.Alive.merge(t.id, ALl.state);
     const bubbles = splitBubbles(parsed.text, t.name);
-    if (!bubbles.length) return null;
-    const at = Date.now();
-    bubbles.forEach((line, k) => {
-      const last = k === bubbles.length - 1;
-      t.messages.push({
-        from: 'them', type: 'text', text: line,
-        st: last ? (parsed.status || stateChip(ALl)) : '',
-        inner: last ? (parsed.inner || '') : '',
-        think: last ? (parsed.think || '') : '',
-        t: nowText(), ts: at + k, active: last
-      });
-    });
+    const out = makeTheirsMessages(bubbles, parsed, ALl, Date.now(), true);
+    if (!out.length) return null;
+    t.messages.push.apply(t.messages, out);
     t.ts = Date.now();
     const here = !!(liveThread && liveThread.id === id && liveThread.log && document.body.contains(liveThread.log));
     if (!here) t.unread = (t.unread || 0) + 1;
@@ -4911,6 +5050,7 @@
       messages[0] = { role: 'system', content: messages[0].content + '\n\n' + wxNudge };
     }
     packAllFromSettings(c, messages);
+    appendStickerPrompt(messages);
     appendMemory(c, messages);
     messages.push({
       role: 'user',

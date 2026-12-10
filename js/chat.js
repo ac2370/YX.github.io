@@ -276,29 +276,35 @@
     });
   }
 
-  /* 我最后一条就是图，才把图塞给模型；中间已经聊过文字就不塞，免得翻旧账 */
+  /* 最近一张我发的图，只要中间没隔着对方的消息就带上。
+     允许「图 + 一句说明」：图片发完再补文字，不能把图直接丢掉。 */
   async function attachLastImage(messages, c) {
     const list = (c && c.messages) || [];
+    const floor = Math.max(0, list.length - 8);
     let img = null;
-    for (let i = list.length - 1; i >= 0; i--) {
+    for (let i = list.length - 1; i >= floor; i--) {
       const m = list[i];
       if (!m) continue;
-      if (m.from !== 'me') continue;
+      if (m.from !== 'me') break;
       if (m.type === 'image' && m.img) { img = m; break; }
-      if (m.type === 'text' && String(m.text || '').trim()) break;
       if (m.type === 'file') break;
+      /* 文字不打断：可能是图后面补的一句说明，继续往前找 */
     }
     if (!img) return false;
     const last = messages[messages.length - 1];
     if (!last || last.role !== 'user') return false;
+    if (Array.isArray(last.content)) return false;
     const small = await shrinkImage(img.img, VISION_MAX);
     if (!small) {
       const old = typeof last.content === 'string' ? last.content : '';
       last.content = old + '\n（这张图没有成功传给模型，你看不到图；不要假装看过，按文字回。）';
       return false;
     }
+    const cap = String(last.content == null ? '' : last.content)
+      .replace(/（发了一条图片）/g, '').trim();
+    const note = '（这是我刚发给你的一张图，先看清图里是什么，再顺着聊）';
     last.content = [
-      { type: 'text', text: '（这是我刚发给你的一张图，先看清图里是什么，再顺着聊）' },
+      { type: 'text', text: (cap && cap !== '（发了一条图片）' ? cap + '\n' : '') + note },
       { type: 'image_url', image_url: { url: small } }
     ];
     return true;
@@ -2184,8 +2190,16 @@
       });
     });
 
+    let imageReplyTimer = null;
     function sendImage(data) {
       commit((t) => t.messages.push({ from: 'me', type: 'image', img: data, t: nowText(), ts: Date.now() }));
+      /* 发图也当成一句话：稍等一下再让对方回，给用户留补一句说明的时间 */
+      if (imageReplyTimer) clearTimeout(imageReplyTimer);
+      imageReplyTimer = setTimeout(() => {
+        imageReplyTimer = null;
+        if (!document.body.contains(log)) return;
+        requestReply();
+      }, 800);
     }
 
     /* ---------- 表情包：上传自己的图 ---------- */
@@ -3092,7 +3106,12 @@
       if (!result) result = { error: 'offline' };
       /* 这套接口不认图（多半是 400）就退回纯文字再问一次；
          超时的不重试——重试只会让人再多等一个超时 */
-      if (sawImg && !streamed && result.error === 'upstream_error') {
+      const imgRejected = !!result && (
+        result.error === 'upstream_error' ||
+        /^http_(400|413|415|422)$/.test(String(result.error || ''))
+      );
+      if (sawImg && !streamed && imgRejected) {
+        Miya.toast('这个对话模型不认图，先按文字回');
         const retryMsgs = buildFor(t0, memoHistory(t0, budget));
         const retryLast = retryMsgs[retryMsgs.length - 1];
         if (retryLast && retryLast.role === 'user') {

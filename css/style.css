@@ -4290,6 +4290,19 @@ color:#ff9d92;
 
 /* ---- 自定义表情包 ---- */
 .oq-panel.is-stk{padding:10px 9px 9px;}
+.oq-stk-tabs{
+  display:flex;gap:6px;overflow-x:auto;
+  padding:0 2px 9px;
+  scrollbar-width:none;
+}
+.oq-stk-tabs::-webkit-scrollbar{display:none;}
+.oq-stk-tab{
+  flex:none;padding:5px 9px;border:1px solid transparent;border-radius:999px;
+  background:rgba(255,255,255,.06);color:rgba(255,255,255,.66);
+  font:inherit;font-size:calc(var(--font-scale) * 10.5px);letter-spacing:.3px;
+  cursor:pointer;white-space:nowrap;
+}
+.oq-stk-tab.is-on{background:#f0f0f2;color:#26262a;}
 .oq-stk-grid{
   display:grid;
   grid-template-columns:repeat(6,1fr);
@@ -8382,6 +8395,8 @@ html:not(.is-night) .oq-thread.is-wall .oq-thd-name{
 .oq-thread .oq-vtype input::placeholder{color:var(--sk-ph);}
 .oq-thread .oq-stk-add{border-color:var(--sk-edge);color:var(--sk-soft);}
 .oq-thread .oq-stk-empty{color:var(--sk-soft);}
+.oq-thread .oq-stk-tab{border-color:var(--sk-edge);background:var(--sk-cell);color:var(--sk-soft);}
+.oq-thread .oq-stk-tab.is-on{border-color:var(--sk-ink);background:var(--sk-ink);color:#fff;}
 .oq-thread .oq-grid-item{background:var(--sk-cell);color:var(--sk-ink);border-radius:12px;}
 .oq-thread .oq-grid-item:active{background:var(--sk-ic);}
 .oq-thread .oq-grid-ic{background:var(--sk-ic);box-shadow:none;}

@@ -104,12 +104,7 @@
   function splitBubbles(text) {
     var raw = String(text == null ? '' : text).replace(/\r/g, '').trim();
     if (!raw) return [];
-    var parts = raw.split(/\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
-    if (parts.length === 1 && parts[0].length > 60) {
-      parts = (parts[0].match(/[^。！？!?…]+[。！？!?…]*/g) || [parts[0]])
-        .map(function (s) { return s.trim(); }).filter(Boolean);
-    }
-    return parts.slice(0, 6).map(function (s) { return s.slice(0, 120); });
+    return raw.split(/\n+/).map(function (s) { return s.trim(); }).filter(Boolean);
   }
 
   /* 一条多行文本 → 几颗独立气泡 */
@@ -198,7 +193,20 @@
     var copy = JSON.parse(JSON.stringify(body));
     for (var i = copy.messages.length - 1; i >= 0; i--) {
       var m = copy.messages[i];
-      if (m && m.role === 'user' && typeof m.content === 'string' && m.content.trim() === PLACEHOLDER) {
+      if (!m || m.role !== 'user') continue;
+      /* chat.js 已经先把图塞进去时，content 是数组；上游不认图要把它拆回文字，
+         只留文字部分，否则重试仍然带图，会继续 400。 */
+      if (Array.isArray(m.content)) {
+        var texts = [];
+        for (var j = 0; j < m.content.length; j++) {
+          var part = m.content[j];
+          if (part && part.type === 'text' && part.text) texts.push(String(part.text));
+        }
+        m.content = (texts.join('\n') || '（我发了一张图片）') +
+          '\n（这张图没有成功传给模型，你看不到图；不要假装看过，按文字回。）';
+        break;
+      }
+      if (typeof m.content === 'string' && m.content.trim() === PLACEHOLDER) {
         m.content = PLACEHOLDER + '\n（这张图没有成功传给模型，你看不到图；不要假装看过，按文字回。）';
         break;
       }

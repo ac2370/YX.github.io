@@ -71,16 +71,58 @@
       r = await askOnce(messages, opts, sec);
     }
     /* 空回包：多半是一次性把输出额度烧在「想一想」上了，正文一个字没剩。
-       剧场、通话、日历都走这里，抬一档 maxTokens 自动再来一次，别让人手点第二遍。 */
+       剧场、通话、日历都走这里，再要一次，别让人手点第二遍。
+       很多中转站单次输出上限只有 1024/2000，直接翻倍会回 400；
+       额度已经够大时原样再试，小的才抬到 1600 以内。 */
     const blank = r && !r.error && !String(r.reply || '').trim();
     if (r && (r.error === 'empty_reply' || blank)) {
       const up = Object.assign({}, opts || {});
       const mt = Number(up.maxTokens || 0);
-      up.maxTokens = Math.min(2000, Math.max(700, mt ? Math.round(mt * 2) : 1200));
+      up.maxTokens = mt >= 900 ? mt : Math.min(1600, Math.max(700, mt ? Math.round(mt * 1.6) : 1000));
       console.warn('[chat] 回包是空的，抬到 maxTokens=' + up.maxTokens + ' 重试一次');
       r = await askOnce(messages, up, sec);
     }
     return r;
+  }
+
+  /* ---------- 长回复：被 max_tokens 截断后接着写 ----------
+     开源小手机（Float 等）在正文里不写死单条字数，也不把「一条长消息」
+     硬拆成固定长度；真正要做的是识别上游的 finish_reason=length，
+     带上已经写出的尾巴再要一小段，直到模型自然收尾。
+     这里给聊天单独留一套，别把剧场那套 scene/story 的提示词搬过来。 */
+  const CHAT_LONG_MAX = 12000;   /* 单轮最多续到这么多字，避免无限续写 */
+  const CHAT_LONG_TRIES = 4;     /* 最多补 4 次，每次仍按当前 maxTokens 走 */
+
+  function isCutFinish(finish) {
+    const s = String(finish || '').trim().toLowerCase();
+    return s === 'length' || s === 'max_tokens'
+      || s === 'max_output_tokens' || s === 'max_completion_tokens';
+  }
+
+  /* 续写只带 system、最后一条 user、已经写出的尾巴。
+     不带整段历史：上下文越长，补写越容易被旧话题带跑，也更容易撞上下文上限。 */
+  function chatContinueMessages(messages, written) {
+    const sys = (messages || []).filter((m) => m && m.role === 'system');
+    const lastUser = (messages || []).filter((m) => m && m.role === 'user').slice(-1);
+    const tail = String(written || '').slice(-1400);
+    return sys.concat(lastUser, [
+      { role: 'assistant', content: tail },
+      {
+        role: 'user',
+        content: '（接着上面最后一句继续往下写。不要重复已经写过的内容，不要重新开头，' +
+          '不要解释你在续写；只输出后面还没说完的话。）'
+      }
+    ]);
+  }
+
+  /* 两段正文拼接：上一段没收尾就直接接，收尾了就空一行，别把句子粘死 */
+  function joinChatReply(a, b) {
+    const x = String(a == null ? '' : a);
+    const y = String(b == null ? '' : b).replace(/^\s+/, '');
+    if (!x) return y;
+    if (!y) return x;
+    const end = x.slice(-1);
+    return x + (/[。！？!?…；;”"』」）)]/.test(end) ? '\n\n' : '') + y;
   }
 
   /* 流式：边收边把整行交出去，一整行就是一颗气泡。
@@ -97,6 +139,7 @@
     }, 1500);
     let full = '';
     let line = '';
+    let finish = '';
     try {
       const res = await fetch(AI_ENDPOINT, {
         method: 'POST',
@@ -147,6 +190,10 @@
           let j = null;
           try { j = JSON.parse(pay); } catch (e) { continue; }
           const ch = (j && j.choices && j.choices[0]) || null;
+          /* 有些中转只在最后一个空 delta 里带 finish_reason；先收下，
+             再决定要不要把当前这半行落成气泡。 */
+          if (ch && ch.finish_reason) finish = String(ch.finish_reason);
+          if (j && j.finish_reason) finish = String(j.finish_reason);
           const piece = (ch && ((ch.delta && ch.delta.content) || (ch.message && ch.message.content))) || '';
           if (!piece) continue;
           full += piece;
@@ -162,7 +209,7 @@
         if (done) break;
       }
       if (line.trim()) onLine(line.trim(), false);
-      return { reply: full };
+      return { reply: full, finish: finish };
     } catch (err) {
       const aborted = err && err.name === 'AbortError';
       return { error: aborted ? 'timeout' : 'offline', got: full };
@@ -182,7 +229,7 @@
       '【聊天规则】',
       '1. 你正在用微信跟对方聊天，你在输入框里打字，发出去的只有消息气泡里的文字，除此以外什么都不发送。',
       '2. 只能写要发出去的话。不要写心理描写、环境描写、动作描写，不要写旁白，不要加括号、星号，不要用任何 markdown 标记。',
-      '3. 一条消息独立成行，消息与消息之间空一行。平时闲聊一轮 1~3 条，每条几个字到二十来字，像随手打字；遇上去解释一件事、安慰人、讲道理、吐槽一段经历，就把话说完，允许一条长到四五十个字，不要故意把句子砍碎。',
+      '3. 一条消息独立成行，消息与消息之间空一行。回复的条数和单条字数都不设死限：想只回一个字、一个问号、一串“哈哈哈”，就只发那么点；想把一件事讲完、安慰人、解释清楚、吐槽一段经历，就把话说完。可以是一条长消息，也可以分成几条，不要为了显得像真人故意砍碎，也不要为了省事把很多话硬塞进一条。',
       '4. 像真人打字：短句、口语，可以有「嗯」「啊」「哦」「哈哈」「……」这类语气词，也可以有「说实话」「你别嫌我啰嗦」这种口头衔接。',
       '5. 顺着对方的话头往下接，可以接梗、轻轻调侃、说自己的情绪，不要每句都端着客服腔，也不要每句都用反问收尾。',
       '6. 不知道就承认不知道，不要含糊带过；不编造设定以外的身份、经历和能力。没做过的事不假装做过，做不到的事不假装做得到。不要复述对方刚说过的话，不要提你是 AI、模型或任何产品名。'
@@ -193,17 +240,12 @@
     return bits.join('\n\n');
   }
 
-  /* 把一条回包拆成几颗独立气泡：一条消息一行。单行太长时按句末再切一刀。 */
+  /* 把一条回包拆成几颗独立气泡：一条消息一行。单行就是一颗完整气泡 */
   function splitBubbles(text) {
     if (window.Miya && Miya.Alive) return Miya.Alive.bubbles(text, arguments[1] || '');
     const raw = String(text == null ? '' : text).replace(/\r/g, '').trim();
     if (!raw) return [];
-    let parts = raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
-    if (parts.length === 1 && parts[0].length > 60) {
-      parts = (parts[0].match(/[^。！？!?…]+[。！？!?…]*/g) || [parts[0]])
-        .map((s) => s.trim()).filter(Boolean);
-    }
-    return parts.slice(0, 6).map((s) => s.slice(0, 120));
+    return raw.split(/\n+/).map((s) => s.trim()).filter(Boolean);
   }
 
   /* ============ 看图：把「我刚发的这张图」缩小后带给模型 ============ */
@@ -3000,43 +3042,47 @@
         if (document.body.contains(log)) renderLog();
       }
 
+      /* 流式每一行都走这里：工具标记、回忆标记、状态栏都先扣住，
+         剩下的才落成气泡。主回包和续写共用同一套判断，避免两套规则打架。 */
+      function handleStreamLine(text, preview) {
+        if (typing.parentNode) typing.parentNode.removeChild(typing);
+        /* 现实桥：第一行要是工具标记，整轮先扣住，等 iPhone 做完再接着说 */
+        if (!toolCall && streamed === 0) {
+          if (preview) {
+            if (/^[ \t]*\[\[(tool)?/.test(String(text || ''))) { dropDraft(); toolHold = true; return; }
+          } else {
+            const mc = parseMcpCall(text);
+            if (mc) { mcpCall = mc; toolHold = true; dropDraft(); return; }
+            const tc = parseToolCall(text);
+            if (tc) { toolCall = tc; toolHold = true; dropDraft(); return; }
+          }
+        }
+        if (toolHold) { dropDraft(); return; }
+        /* 还没吐过任何一句时，先看这一行是不是「我要翻旧账」的标记。
+           半行也要挡：`[回忆 2026-11` 还在打字，不能先给人看个开头 */
+        if (!recallUsed && streamed === 0 && window.Miya && Miya.Memory) {
+          if (recallKey) { dropDraft(); return; }
+          const markish = /^[ \t]*[\[【（(]\s*回忆/.test(String(text || ''));
+          if (preview) {
+            if (markish) { dropDraft(); return; }
+          } else {
+            const rc = Miya.Memory.parseRecall(text);
+            if (rc) { recallKey = rc; dropDraft(); return; }
+          }
+        }
+        if (Miya.Alive) {
+          const ck = Miya.Alive.lineCheck(text);
+          if (ck.kind !== 'text') { dropDraft(); return; }
+          if (Miya.Alive.isMeta(ck.text)) { dropDraft(); metaHit = true; return; }
+          text = ck.text;
+        }
+        if (preview) showDraft(text); else commitLine(text);
+      }
+
       const useStream = !(window.Miya && Miya.settings) || Miya.settings.chatStream !== false;
       if (useStream) {
         usedStream = true;
-        result = await askStream(messages, sampling, (text, preview) => {
-          if (typing.parentNode) typing.parentNode.removeChild(typing);
-          /* 现实桥：第一行要是工具标记，整轮先扣住，等 iPhone 做完再接着说 */
-          if (!toolCall && streamed === 0) {
-            if (preview) {
-              if (/^[ \t]*\[\[(tool)?/.test(String(text || ''))) { dropDraft(); toolHold = true; return; }
-            } else {
-              const mc = parseMcpCall(text);
-              if (mc) { mcpCall = mc; toolHold = true; dropDraft(); return; }
-              const tc = parseToolCall(text);
-              if (tc) { toolCall = tc; toolHold = true; dropDraft(); return; }
-            }
-          }
-          if (toolHold) { dropDraft(); return; }
-          /* 还没吐过任何一句时，先看这一行是不是「我要翻旧账」的标记。
-             半行也要挡：`[回忆 2026-11` 还在打字，不能先给人看个开头 */
-          if (!recallUsed && streamed === 0 && window.Miya && Miya.Memory) {
-            if (recallKey) { dropDraft(); return; }
-            const markish = /^[ \t]*[\[【（(]\s*回忆/.test(String(text || ''));
-            if (preview) {
-              if (markish) { dropDraft(); return; }
-            } else {
-              const rc = Miya.Memory.parseRecall(text);
-              if (rc) { recallKey = rc; dropDraft(); return; }
-            }
-          }
-          if (Miya.Alive) {
-            const ck = Miya.Alive.lineCheck(text);
-            if (ck.kind !== 'text') { dropDraft(); return; }
-            if (Miya.Alive.isMeta(ck.text)) { dropDraft(); metaHit = true; return; }
-            text = ck.text;
-          }
-          if (preview) showDraft(text); else commitLine(text);
-        });
+        result = await askStream(messages, sampling, handleStreamLine);
         /* 上游不吃流式就直接退回整段；已经落了气泡就别重来一遍 */
         if (result && result.error && !streamed) result = await askAI(messages, sampling);
       } else {
@@ -3055,6 +3101,42 @@
         }
         result = await askAI(retryMsgs, sampling);
       }
+
+      /* ---- 长回复续写：finish=length 时带上尾巴再要一段 ----
+         流式下完整行已经落库，续写只把新行继续落下去；不重新渲染旧气泡。
+         工具调用 / 主动回忆 / 崩人设这三类轮次不续写，避免把标记或错误内容续进去。 */
+      if (result && result.reply && isCutFinish(result.finish)
+        && !toolCall && !mcpCall && !toolHold && !recallKey && !metaHit) {
+        let tries = 0;
+        while (tries < CHAT_LONG_TRIES
+          && result && result.reply && String(result.reply).length < CHAT_LONG_MAX
+          && isCutFinish(result.finish)
+          && !toolCall && !mcpCall && !toolHold && !recallKey && !metaHit) {
+          tries += 1;
+          const contMsgs = chatContinueMessages(messages, result.reply);
+          let cont = null;
+          if (usedStream) {
+            cont = await askStream(contMsgs, sampling, handleStreamLine);
+            /* 续写段如果上游突然不认流式，退回整段；但只接受有正文的回包，
+               避免把一次空错误覆盖掉前面已经生成的内容。 */
+            if (cont && cont.error && !String(cont.reply || '').trim()) {
+              cont = await askAI(contMsgs, sampling);
+              if (cont && cont.reply && !cont.error) {
+                /* 整段续写没法逐行回放，按气泡拆开补落，再接回状态解析 */
+                const extra = splitBubbles(cont.reply, t0.name);
+                extra.forEach((x) => commitLine(x));
+              }
+            }
+          } else {
+            cont = await askAI(contMsgs, sampling);
+          }
+          if (!cont || cont.error || !String(cont.reply || '').trim()) break;
+          result.reply = joinChatReply(result.reply, cont.reply);
+          result.finish = cont.finish || '';
+        }
+        dropDraft();
+      }
+
       /* 补发这一次跟着原来的模式走：上游是流式就继续流，别在第二段突然整段砸下来 */
       const recallAsk = async () => {
         if (usedStream) {

@@ -562,7 +562,7 @@
     if (e === 'upstream_unreachable' || e === 'offline') return '连不上接口，检查一下网络';
     if (e === 'empty_reply') return '模型这次没写出东西，重试也空，多半是输出额度太小';
     if (e === 'no_body' || e === 'not_stream') return '中转站这次没回内容，再点一次试试';
-    if (r && r.message) return String(r.message).slice(0, 48);
+    if (r && r.message) return String(r.message).replace(/\s+/g, ' ').slice(0, 160);
     return '没接上，再试一次';
   }
 
@@ -585,32 +585,81 @@
   /* 单轮最多攒这么多字（含标点）。模型一次写不到这么多，
      撞上输出上限就自动接着往下要，直到它自己写完（stop）或者攒够这个数。 */
   var LONG_MAX = 15000;
-  var LONG_TRIES = 10;
+  var LONG_TRIES = 20;
+
+  /* 不同中转站对「被 max_tokens 截断」的写法不一样：
+     OpenAI 用 length，Anthropic / 部分中转用 max_tokens、MAX_TOKENS。
+     只认 length 会把截断误当成正常收尾，剧场就不会接着写。 */
+  function isCut(finish) {
+    var s = String(finish || '').trim();
+    return /^(length|max[_ ]?tokens?|max[_ ]?output[_ ]?tokens?|max[_ ]?completion[_ ]?tokens?)$/i.test(s)
+      || /token.{0,12}limit/i.test(s);
+  }
+
+  function looksLikeTokenError(msg) {
+    return /token|上下文|context|max[_ ]?tokens?|length|上限|截断|too long/i.test(String(msg || ''));
+  }
+
+  /* 不是所有中转站都肯吃 1000 的输出额度：有的模型单次上限只有 1024，
+     有的把 max_tokens 和上下文一起算。一次只降到 700 不够，直接按档往下退。 */
+  var TOKEN_LADDER = [1000, 800, 600, 450, 320, 220];
+
+  function nextTokenBudget(n) {
+    for (var i = 0; i < TOKEN_LADDER.length; i++) {
+      if (TOKEN_LADDER[i] < n) return TOKEN_LADDER[i];
+    }
+    return 0;
+  }
 
   function askLong(messages, opts) {
     var acc = '';
     var tries = 0;
+    var base = opts || {};
+    var budget = Math.max(220, Math.round(Number(base.maxTokens) || 1000));
+
+    function send(sending) {
+      var one = Object.assign({}, base, { maxTokens: budget });
+      return askRaw(sending, one).catch(function (e) {
+        /* 有些站子把 max_tokens 和上下文总量算在一起：额度不够时
+           逐级降档重试，降到能跑为止，别让整段直接断在这里。 */
+        if (!looksLikeTokenError(e && e.message)) throw e;
+        var next = nextTokenBudget(budget);
+        if (!next) throw e;
+        console.warn('[theater] 输出额度 ' + budget + ' 被接口拒绝，降到 ' + next + ' 再试');
+        budget = next;
+        return send(sending);
+      });
+    }
 
     function step() {
       tries += 1;
-      /* 续写时只把收尾的 2000 字给你，别让上下文一轮一轮滚到爆 */
+      /* 续写时只带 system + 刚写到的收尾，别把前文和历史整段再塞一遍：
+         上下文一轮一轮滚大，正是后半段回 400 的常见原因。 */
       var sending = messages;
       if (acc) {
-        sending = messages.concat([
-          { role: 'assistant', content: acc.slice(-2000) },
+        var sys = [];
+        for (var i = 0; i < messages.length; i++) {
+          if (messages[i] && messages[i].role === 'system') sys.push(messages[i]);
+        }
+        sending = sys.concat([
+          { role: 'assistant', content: acc.slice(-1000) },
           { role: 'user', content: '（上面是你刚写到的收尾。接着往下写，不要重复已经写过的内容，也不要重新开头。）' }
         ]);
       }
-      return askRaw(sending, opts).then(function (a) {
+      return send(sending).then(function (a) {
         var glue = acc && /[。！？…"”』」]$/.test(acc) ? '\n\n' : '';
         acc = (acc + glue + a.text).trim();
         /* 它自己写完了，或者已经攒够上限，就收 */
-        if (a.finish !== 'length') return acc;
+        if (!isCut(a.finish)) return acc;
         if (acc.length >= LONG_MAX) return acc;
         if (tries >= LONG_TRIES) return acc;
         return step();
       }).catch(function (e) {
-        if (acc) return acc;  /* 续写断了也把已经写出来的留住 */
+        if (acc) {
+          console.warn('[theater] 续写中断，保留已写内容：', e && e.message);
+          try { Miya.toast('续写被接口中断，先保留已经写出来的部分'); } catch (_) {}
+          return acc;  /* 续写断了也把已经写出来的留住 */
+        }
         throw e;
       });
     }
@@ -635,6 +684,10 @@
   }
 
   var PROFILE_NOTE = '以上是这个人的长相、习惯、说话方式、脾气。这场戏里的身份、职业、来历、和对方的关系，一律以前情提要为准；两者冲突时，不要用这里写的内容，也不要提它。';
+
+  /* 前情提要里既然已经写了 user / char 的身份，设定卡就只做补充。
+     不写这条优先级，开场补的 user 消息、身份卡和人物底子容易互相抢设定。 */
+  var IDENTITY_NOTE = '【身份优先级】\n前情提要里写的 user 和 char 身份、称呼、职业、关系是唯一准绳。人物底子和「关于我」只补充长相、习惯、语气；两边冲突时按前情提要，不要提设定卡。';
 
   /* 我在剧场里只给「名字 + 性别 + 代词 + 自定义」。
      年龄、职业、简介都不进——那等于把身份写死，跟前情提要打架。 */
@@ -688,6 +741,7 @@
     if (mePrev) bits.push(mePrev);
     var wb1 = worldBit(s);
     if (wb1) bits.push(wb1);
+    bits.push(IDENTITY_NOTE);
     bits.push([
       '【输出契约】',
       '每次 150~400 字；需要铺开的时候（重要的转折、大段的环境和神态）可以写长，一轮最多写 15000 字。',
@@ -716,16 +770,19 @@
     picked.forEach(function (m) {
       out.push({ role: m.role === 'char' ? 'assistant' : 'user', content: m.text });
     });
-    if (out[out.length - 1].role === 'assistant') {
+    if (out.length === 1) {
+      /* 开场时 msgs 里只有前情，没有 user；有些接口会以「缺少 user」回 400 */
+      out.push({ role: 'user', content: '（开始演这场戏。人物身份、称呼和关系以上面的前情提要为准，不要改写。）' });
+    } else if (out[out.length - 1].role === 'assistant') {
       out.push({ role: 'user', content: '（继续演，接着往下走。）' });
     }
     return out;
   }
 
   function askScene(s) {
-    /* 单次给 2000 token（多数模型单次能吐的上限附近），不够由 askLong 接着要，
+    /* 单次给 1000 token，给多数中小模型留出上下文余量；不够由 askLong 接着要，
        一轮最多攒 15000 字。 */
-    return askLong(sceneMessages(s), { temperature: 0.85, maxTokens: 2000 });
+    return askLong(sceneMessages(s), { temperature: 0.85, maxTokens: 1000 });
   }
 
   /* 写：第三人称往前推剧情 */
@@ -740,6 +797,7 @@
     if (mePrev2) bits.push(mePrev2);
     var wb2 = worldBit(s);
     if (wb2) bits.push(wb2);
+    bits.push(IDENTITY_NOTE);
     bits.push([
       '【输出契约】',
       '接着往下写一段，300~500 字；需要展开的时候可以一直往下写，一段最多 15000 字。',
@@ -769,8 +827,8 @@
   }
 
   function askStory(s) {
-    /* 同上：单次 2000 token，一轮最多攒 15000 字 */
-    return askLong(storyMessages(s), { temperature: 0.92, maxTokens: 2000 });
+    /* 同上：单次 1000 token，一轮最多攒 15000 字 */
+    return askLong(storyMessages(s), { temperature: 0.92, maxTokens: 1000 });
   }
 
   /* ======================= 开场 ======================= */

@@ -166,9 +166,11 @@
     session: null,
     draft: null,         // 编辑中的剧本 {id?, title, premise}
     curPlay: null,       // brief 页看的那部
+    archiveSession: null,// 正在看的已落幕场次
+    restartFrom: null,   // 从哪一场已落幕的戏重开
     input: '',
     busy: '',
-    ov: '',              // '' | 'pick' | 'menu' | 'ask' | 'pmenu'
+    ov: '',              // '' | 'pick' | 'menu' | 'ask' | 'pmenu' | 'restart'
     pickPlay: null,
     pickMode: 'act',
     pmenuPlay: null,
@@ -196,6 +198,41 @@
       if (s.playId === playId && s.status === 'active') return s;
     }
     return null;
+  }
+
+  /* 一部戏可以落幕很多次：每次结束都是一场独立的「完结剧目」，
+     重开时新建一场，旧的那场留在档案里，不覆盖。 */
+  function endedSessions() {
+    return S.sessions.filter(function (s) { return s.status === 'ended'; })
+      .sort(function (a, b) { return (b.endedAt || b.updatedAt || 0) - (a.endedAt || a.updatedAt || 0); });
+  }
+  function endedOf(playId) {
+    return S.sessions.filter(function (s) {
+      return s.playId === playId && s.status === 'ended';
+    });
+  }
+  function lastEndedOf(playId) {
+    var list = endedOf(playId).slice().sort(function (a, b) {
+      return (b.endedAt || b.updatedAt || 0) - (a.endedAt || a.updatedAt || 0);
+    });
+    return list[0] || null;
+  }
+  function playTitleOf(s) {
+    var p = playById(s && s.playId);
+    return (p && p.title) || (s && s.playTitle) || (s && s.title) || '无题';
+  }
+  function roundNoOf(s) {
+    if (!s) return 1;
+    var n = Number(s.roundNo);
+    if (n > 0) return n;
+    var list = endedOf(s.playId).slice().sort(function (a, b) {
+      return (a.startedAt || a.endedAt || 0) - (b.startedAt || b.endedAt || 0);
+    });
+    var i = list.indexOf(s);
+    return i >= 0 ? i + 1 : 1;
+  }
+  function roundNameOf(s) {
+    return '第 ' + roundNoOf(s) + ' 轮';
   }
 
   /* ======================= 渲染工具 ======================= */
@@ -226,12 +263,18 @@
   /* ======================= 首页 ======================= */
   function homeHTML() {
     var live = liveSessions();
+    var endedCount = endedSessions().length;
     var head = [
       '<header class="th-head">',
       '  <div class="th-head-l">',
       '    <h1>剧场</h1>',
       '    <p>' + (S.plays.length ? S.plays.length + ' 部戏' : '先写一个前情提要') + '</p>',
       '  </div>',
+      '  <button class="th-head-arch" type="button" data-archive-home aria-label="完结剧目">',
+      '    <span class="th-head-arch-ic">' + IC.book + '</span>',
+      '    <span>完结</span>',
+      '    <i>' + endedCount + '</i>',
+      '  </button>',
       '</header>'
     ].join('');
 
@@ -247,7 +290,7 @@
             '  <span class="th-live-main">',
             '    <span class="th-live-top">',
             '      <b>《' + esc(s.title || '无题') + '》</b>',
-            '      <i>' + (isStory ? '写到第 ' + (partsOf(s) + 1) + ' 段' : '第 ' + (turnsOf(s) + 1) + ' 轮') + '</i>',
+            '      <i>' + (isStory ? '写到第 ' + (partsOf(s) + 1) + ' 段' : '已聊 ' + turnsOf(s) + ' 句') + '</i>',
             '    </span>',
             '    <span class="th-live-sub">' + esc(s.charName) + ' · ' + esc(dayLabel(s.updatedAt)) + '</span>',
             '  </span>',
@@ -257,6 +300,19 @@
         }).join('')
       ].join('');
     }
+
+    var archiveEntry = endedCount
+      ? [
+        '<button class="th-arch-entry" type="button" data-archive-home>',
+        '  <span class="th-arch-entry-ic">' + IC.book + '</span>',
+        '  <span class="th-arch-entry-main">',
+        '    <b>完结剧目</b>',
+        '    <em>' + endedCount + ' 场落幕 · 点开看每一轮的结尾</em>',
+        '  </span>',
+        '  <span class="th-arch-entry-go">' + IC.arrow + '</span>',
+        '</button>'
+      ].join('')
+      : '';
 
     var listHTML;
     if (!S.plays.length) {
@@ -272,9 +328,13 @@
         '<div class="th-plays">',
         S.plays.map(function (p) {
           var last = liveOf(p.id);
+          var done = endedOf(p.id);
+          var latestEnd = lastEndedOf(p.id);
           var meta = last
-            ? '和 ' + last.charName + ' · ' + (last.mode === 'story' ? '写到第 ' + (partsOf(last) + 1) + ' 段' : '第 ' + (turnsOf(last) + 1) + ' 轮')
-            : '还没开演';
+            ? '和 ' + last.charName + ' · ' + (last.mode === 'story' ? '写到第 ' + (partsOf(last) + 1) + ' 段' : '已聊 ' + turnsOf(last) + ' 句')
+            : (done.length
+              ? '已落幕 ' + done.length + ' 轮 · 最近《' + (latestEnd && latestEnd.title || p.title) + '》'
+              : '还没开演');
           return [
             '<div class="th-item">',
             '  <button class="th-play" type="button" data-brief="' + esc(p.id) + '">',
@@ -298,9 +358,10 @@
       head,
       '<div class="th-scroll">',
       liveHTML,
+      archiveEntry,
       listHTML,
       '<div class="th-new-wrap"><button class="th-new" type="button" data-newplay><span class="th-new-ic">' + IC.plus + '</span>写一个前情提要</button></div>',
-      '<div class="th-foot">每一场单独存，不会写进聊天记录。</div>',
+      '<div class="th-foot">每一场单独存，不会写进聊天记录；落幕的会收进「完结剧目」。</div>',
       '</div>',
       S.ov ? overlayHTML() : '',
       '</div>'
@@ -331,6 +392,8 @@
     var p = S.curPlay;
     if (!p) { S.page = 'home'; return homeHTML(); }
     var live = liveOf(p.id);
+    var done = endedOf(p.id);
+    var latestEnd = lastEndedOf(p.id);
     var acts = p.premise ? (p.premise.length / 300).toFixed(0) : 1;
     return [
       '<div class="th-app th-brief">',
@@ -344,20 +407,132 @@
       '    <div class="th-bbrief">' + rich(p.premise) + '</div>',
       live
         ? '    <div class="th-bnote">有一场还没收：' + esc(live.charName) + ' · ' +
-          (live.mode === 'story' ? '写到第 ' + (partsOf(live) + 1) + ' 段' : '第 ' + (turnsOf(live) + 1) + ' 轮') + '</div>'
-        : '',
+          (live.mode === 'story' ? '写到第 ' + (partsOf(live) + 1) + ' 段' : '已聊 ' + turnsOf(live) + ' 句') + '</div>'
+        : (done.length
+          ? '    <div class="th-bnote">已落幕 ' + done.length + ' 轮 · 最近《' + esc(latestEnd && latestEnd.title || p.title) + '》</div>'
+          : ''),
       '  </div>',
       '  <div class="th-acts">',
       live
         ? '    <button class="th-act-btn is-main" type="button" data-continue="' + esc(live.id) + '">继续' + (live.mode === 'story' ? '往下写' : '演这场') + '</button>'
         : [
           '    <button class="th-act-btn" type="button" data-go="act"><span class="th-act-ic">' + IC.mask + '</span>选人来演</button>',
-          '    <button class="th-act-btn is-main" type="button" data-go="story"><span class="th-act-ic">' + IC.quill + '</span>往下写</button>'
+          '    <button class="th-act-btn" type="button" data-go="story"><span class="th-act-ic">' + IC.quill + '</span>往下写</button>',
+          done.length
+            ? '    <button class="th-act-btn" type="button" data-brief-restart>重新开始</button>'
+            : ''
         ].join(''),
       '  </div>',
       S.ov ? overlayHTML() : '',
       '</div>'
     ].join('');
+  }
+
+  /* ======================= 完结剧目 ======================= */
+  function archivePeek(s) {
+    var list = (s && s.msgs) || [];
+    for (var i = list.length - 1; i >= 0; i--) {
+      var m = list[i];
+      if (m && m.role !== 'system' && String(m.text || '').trim()) return String(m.text);
+    }
+    return '';
+  }
+
+  function archiveHTML() {
+    var list = endedSessions();
+    var cards = list.length
+      ? list.map(function (s) {
+        var play = playTitleOf(s);
+        return [
+          '<button class="th-arch-card" type="button" data-archive="' + esc(s.id) + '">',
+          '  <span class="th-arch-badge">落幕</span>',
+          '  <span class="th-arch-main">',
+          '    <b>《' + esc(s.title || play) + '》</b>',
+          '    <em>' + esc(play) + ' · ' + esc(s.charName || '') + ' · ' + roundNameOf(s) + '</em>',
+          '    <span>' + esc(oneLine(s.summary || archivePeek(s), 72)) + '</span>',
+          '    <i>' + esc(dayLabel(s.endedAt || s.updatedAt)) + '</i>',
+          '  </span>',
+          '  <span class="th-arch-go">' + IC.arrow + '</span>',
+          '</button>'
+        ].join('');
+      }).join('')
+      : [
+        '<div class="th-empty">',
+        '  <p>还没有落幕的戏</p>',
+        '  <span>在场景里点「结束这场」，这一轮就会收在这里</span>',
+        '</div>'
+      ].join('');
+
+    return [
+      '<div class="th-app th-archive">',
+      '  <header class="th-top">',
+      '    <button class="th-top-btn" type="button" data-archive-home-back aria-label="返回">' + IC.back + '</button>',
+      '    <div class="th-top-mid"><b>完结剧目</b><em>' + list.length + ' 场落幕</em></div>',
+      '    <span class="th-top-sp"></span>',
+      '  </header>',
+      '  <div class="th-bscroll">',
+      cards,
+      '  </div>',
+      '  <div class="th-foot">每一轮单独存档；重开不会覆盖上一轮。</div>',
+      '</div>'
+    ].join('');
+  }
+
+  function archiveViewHTML() {
+    var s = S.archiveSession;
+    if (!s) return archiveHTML();
+    var play = playTitleOf(s);
+    var body = [];
+    body.push('<div class="th-bsec">前情提要</div>');
+    body.push('<div class="th-abrief">' + rich(s.premise) + '</div>');
+    /* 剧情模式的 summary 就是全文，下面会逐段展开，别重复显示 */
+    if (s.summary && s.mode !== 'story') {
+      body.push('<div class="th-bsec">落幕回忆</div>');
+      body.push('<div class="th-abrief">' + rich(s.summary) + '</div>');
+    }
+
+    if (s.mode === 'story') {
+      var parts = (s.msgs || []).filter(function (m) { return m.role === 'story'; });
+      parts.forEach(function (m) {
+        body.push('<p class="th-story-p">' + rich(m.text) + '</p>');
+      });
+    } else {
+      (s.msgs || []).forEach(function (m) {
+        if (!m || m.role === 'system') return;
+        if (m.role === 'me') {
+          body.push('<div class="th-line is-me"><div class="th-bub">' + rich(m.text) + '</div></div>');
+        } else {
+          body.push('<div class="th-line is-char"><span class="th-face">' + avatarOf(s.charName) +
+            '</span><div class="th-bub">' + rich(m.text) + '</div></div>');
+        }
+      });
+    }
+
+    return [
+      '<div class="th-app th-archive-view">',
+      '  <header class="th-top">',
+      '    <button class="th-top-btn" type="button" data-archive-list aria-label="返回">' + IC.back + '</button>',
+      '    <div class="th-top-mid">',
+      '      <b>《' + esc(s.title || play) + '》</b>',
+      '      <em>' + esc(play) + ' · ' + esc(s.charName || '') + ' · ' + roundNameOf(s) + '</em>',
+      '    </div>',
+      '    <span class="th-top-sp"></span>',
+      '  </header>',
+      '  <div class="th-astage" data-stage>',
+      body.join(''),
+      '  </div>',
+      '  <div class="th-acts">',
+      '    <button class="th-act-btn is-main" type="button" data-archive-restart>重新开始这一部</button>',
+      '  </div>',
+      S.ov ? overlayHTML() : '',
+      '</div>'
+    ].join('');
+  }
+
+  function restartTitleOf(s) {
+    var play = playTitleOf(s);
+    var n = endedOf(s && s.playId).length + 1;
+    return play + ' · 第' + n + '轮';
   }
 
   /* ======================= 选角色层 ======================= */
@@ -423,6 +598,28 @@
       ].join('');
     }
 
+    if (S.ov === 'restart') {
+      var from = S.restartFrom || {};
+      return [
+        '<div class="th-dim" data-close-ov></div>',
+        '<div class="th-sheet th-restart-sheet">',
+        '  <div class="th-grab"></div>',
+        '  <div class="th-sheet-head">',
+        '    <b>重开《' + esc(from.title || playTitleOf(from)) + '》</b>',
+        '    <em>这一轮会留在完结剧目里；新一轮可以换个名字</em>',
+        '  </div>',
+        '  <label class="th-restart-field">',
+        '    <span>新一轮的名字</span>',
+        '    <input class="th-in-title" type="text" data-restart-title maxlength="30" value="' + esc(restartTitleOf(from)) + '">',
+        '  </label>',
+        '  <div class="th-ask-btns">',
+        '    <button type="button" data-restart-go>开演</button>',
+        '    <button type="button" class="is-danger" data-close-ov>取消</button>',
+        '  </div>',
+        '</div>'
+      ].join('');
+    }
+
     if (S.ov === 'ask') {
       var a = S.ask || {};
       return [
@@ -474,7 +671,7 @@
       '    <button class="th-top-btn" type="button" data-back aria-label="返回">' + IC.back + '</button>',
       '    <div class="th-top-mid">',
       '      <b>《' + esc(s.title) + '》</b>',
-      '      <em>' + esc(s.charName) + ' · 第 ' + (turns + 1) + ' 轮</em>',
+      '      <em>' + esc(s.charName) + ' · 已聊 ' + turns + ' 句</em>',
       '    </div>',
       '    <button class="th-top-btn" type="button" data-menu aria-label="更多">' + IC.more + '</button>',
       '  </header>',
@@ -536,6 +733,8 @@
     else if (S.page === 'story') html = storyHTML();
     else if (S.page === 'edit') html = editHTML();
     else if (S.page === 'brief') html = briefHTML();
+    else if (S.page === 'archive') html = archiveHTML();
+    else if (S.page === 'archiveView') html = archiveViewHTML();
     else html = homeHTML();
     hostEl.innerHTML = html;
     bind();
@@ -832,7 +1031,8 @@
   }
 
   /* ======================= 开场 ======================= */
-  function startSession(playId, charId, mode) {
+  function startSession(playId, charId, mode, opts) {
+    opts = opts || {};
     var p = playById(playId);
     var c = charOf(charId);
     if (!p || !c) { Miya.toast('找不到这部戏或这个人'); return; }
@@ -841,22 +1041,30 @@
     for (var i = 0; i < S.sessions.length; i++) {
       var x = S.sessions[i];
       if (x.playId === p.id && x.charId === c.id && x.status === 'active' && x.mode === mode) {
+        if (opts.forceNew) { Miya.toast('这部戏现在还有一场在演，先结束它再重开'); return; }
         resume(x.id);
         return;
       }
     }
 
     var now = Date.now();
+    var endedN = endedOf(p.id).length;
+    var roundNo = Number(opts.roundNo) || (endedN + 1);
+    /* 第一轮用剧本名；后面每一轮默认带轮次，用户重开时还能自己改 */
+    var title = String(opts.title || '').trim() ||
+      (endedN ? p.title + ' · 第' + roundNo + '轮' : p.title);
     var s = {
       id: newId(),
       playId: p.id,
-      title: p.title,
+      playTitle: p.title,
+      title: title,
       premise: p.premise,
       charId: c.id,
       charName: c.name,
       userName: meName(),
       mode: mode || 'act',
       status: 'active',
+      roundNo: roundNo,
       msgs: [],
       summary: '',
       startedAt: now,
@@ -865,6 +1073,7 @@
     };
 
     S.session = s;
+    S.archiveSession = null;
     S.ov = '';
     S.input = '';
     S.busy = '';
@@ -1018,11 +1227,12 @@
       s.endedAt = Date.now();
       s.updatedAt = Date.now();
       putRec(s).then(function () { return writeDiary(s, s.summary); }).then(function (written) {
-        S.page = 'home';
+        S.page = 'archive';
         S.session = null;
+        S.archiveSession = null;
         return loadAll().then(function () {
           paint();
-          Miya.toast(written ? '收好了，写进 ' + written + ' 的日记里了' : '这场收好了');
+          Miya.toast(written ? '这一轮落幕了，已收进完结剧目；也写进 ' + written + ' 的日记' : '这一轮落幕了，已收进完结剧目');
         });
       }).catch(function () {
         Miya.toast('收场没成功，再试一次');
@@ -1060,11 +1270,12 @@
       return putRec(s).then(function () { return writeDiary(s, text); });
     }).then(function (written) {
       S.busy = '';
-      S.page = 'home';
+      S.page = 'archive';
       S.session = null;
+      S.archiveSession = null;
       return loadAll().then(function () {
         paint();
-        Miya.toast(written ? '收好了，写进 ' + written + ' 的日记里了' : '这场收好了');
+        Miya.toast(written ? '这一轮落幕了，已收进完结剧目；也写进 ' + written + ' 的日记' : '这一轮落幕了，已收进完结剧目');
       });
     }).catch(function (err) {
       S.busy = '';
@@ -1092,6 +1303,40 @@
     S.pickMode = mode || 'act';
     S.ov = 'pick';
     paint();
+  }
+
+  function openRestart(s) {
+    if (!s) return;
+    S.restartFrom = s;
+    S.ov = 'restart';
+    paint();
+  }
+
+  /* 从一轮已经落幕的戏重开：新建一轮，旧轮留在完结剧目里，标题可以改 */
+  function restartArchived() {
+    var from = S.restartFrom;
+    if (!from) return;
+    var p = playById(from.playId);
+    if (!p) { Miya.toast('这部戏已经不在了'); S.ov = ''; S.restartFrom = null; paint(); return; }
+    for (var i = 0; i < S.sessions.length; i++) {
+      var x = S.sessions[i];
+      if (x.playId === from.playId && x.charId === from.charId &&
+          x.status === 'active' && x.mode === from.mode) {
+        Miya.toast('这一部现在还有一场在演，先结束它再重开');
+        S.ov = '';
+        S.restartFrom = null;
+        paint();
+        return;
+      }
+    }
+    var input = hostEl.querySelector('[data-restart-title]');
+    var title = String(input && input.value || '').trim() || restartTitleOf(from);
+    var roundNo = endedOf(from.playId).length + 1;
+    S.ov = '';
+    S.restartFrom = null;
+    startSession(from.playId, from.charId, from.mode, {
+      title: title, roundNo: roundNo, forceNew: true
+    });
   }
 
   function resume(id) {
@@ -1193,6 +1438,58 @@
       });
     });
 
+    /* 完结剧目入口 */
+    Miya.$$('[data-archive-home]', root).forEach(function (b) {
+      b.addEventListener('click', function () {
+        S.page = 'archive';
+        S.archiveSession = null;
+        S.ov = '';
+        S.restartFrom = null;
+        paint();
+      });
+    });
+    var archBack = root.querySelector('[data-archive-home-back]');
+    if (archBack) archBack.addEventListener('click', function () {
+      S.page = 'home';
+      S.ov = '';
+      paint();
+    });
+    var archList = root.querySelector('[data-archive-list]');
+    if (archList) archList.addEventListener('click', function () {
+      S.page = 'archive';
+      S.archiveSession = null;
+      S.ov = '';
+      paint();
+    });
+
+    /* 点开某一轮已落幕的戏 */
+    Miya.$$('[data-archive]', root).forEach(function (b) {
+      b.addEventListener('click', function () {
+        var s = sessionById(b.dataset.archive);
+        if (!s || s.status !== 'ended') { Miya.toast('这一轮找不到了'); return; }
+        S.archiveSession = s;
+        S.page = 'archiveView';
+        S.ov = '';
+        paint();
+      });
+    });
+
+    var briefRestart = root.querySelector('[data-brief-restart]');
+    if (briefRestart) {
+      briefRestart.addEventListener('click', function () {
+        if (!S.curPlay) return;
+        var last = lastEndedOf(S.curPlay.id);
+        if (last) openRestart(last);
+      });
+    }
+
+    var archRestart = root.querySelector('[data-archive-restart]');
+    if (archRestart) archRestart.addEventListener('click', function () {
+      openRestart(S.archiveSession);
+    });
+    var restartGo = root.querySelector('[data-restart-go]');
+    if (restartGo) restartGo.addEventListener('click', restartArchived);
+
     /* 剧本更多菜单 */
     Miya.$$('[data-pmenu]', root).forEach(function (b) {
       b.addEventListener('click', function (e) {
@@ -1292,7 +1589,12 @@
 
     /* 关层 */
     Miya.$$('[data-close-ov]', root).forEach(function (b) {
-      b.addEventListener('click', function () { S.ov = ''; S.ask = null; paint(); });
+      b.addEventListener('click', function () {
+        S.ov = '';
+        S.ask = null;
+        S.restartFrom = null;
+        paint();
+      });
     });
 
     /* 顶栏返回 */
@@ -1413,6 +1715,8 @@
       S.page = 'home';
       S.session = null;
       S.curPlay = null;
+      S.archiveSession = null;
+      S.restartFrom = null;
       S.draft = null;
       S.ov = '';
       S.busy = '';

@@ -1558,6 +1558,23 @@ min-height:0;
 }
 .oq-bubble.is-en{font-family:inherit;letter-spacing:.1px;}
 
+/* ---- 自定义气泡（气泡调参器应用） ---- */
+.oq-bubble.is-tuned{overflow:visible;}
+.oq-bubble.is-tuned .b-fill,
+.oq-bubble.is-tuned .b-svg,
+.oq-bubble.is-tuned .b-clip,
+.oq-bubble.is-tuned .b-deco,
+.oq-bubble.is-tuned .b-float,
+.oq-bubble.is-tuned .b-mul,
+.oq-bubble.is-tuned .b-shape,
+.oq-bubble.is-tuned .b-item{pointer-events:none;}
+.oq-bubble.is-tuned .b-svg{display:block;}
+.oq-bubble.is-tuned .b-text{display:block;min-width:0;}
+.oq-bubble.is-tuned .b-text .oq-text{white-space:pre-wrap;word-break:break-word;}
+.oq-bubble.is-tuned .b-mul{overflow:hidden;}
+.oq-bubble.is-tuned .oq-quote{position:relative;z-index:3;}
+
+
 .oq-time{font-size:calc(var(--font-scale) * 8.5px);color:#9a95a8;letter-spacing:.3px;padding:0 2px;}
 
 /* 语音条 */

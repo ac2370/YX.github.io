@@ -6547,6 +6547,16 @@ background:#ffffff;color:#26262a;
 .th-arch-main i{font-style:normal;font-size:calc(var(--font-scale) * 9.5px);color:#b0b0b7;}
 .th-arch-go{flex:none;display:grid;place-items:center;width:18px;color:#c2c2c8;margin-top:12px;}
 .th-arch-go svg{width:14px;height:14px;}
+.th-arch-row{position:relative;margin-bottom:9px;}
+.th-arch-row .th-arch-card{margin-bottom:0;padding-right:52px;}
+.th-arch-del{
+  position:absolute;right:10px;top:10px;z-index:2;
+  width:30px;height:30px;border-radius:50%;
+  border:1px solid #f0dede;background:#fdf7f7;color:#b23b3b;
+  display:grid;place-items:center;cursor:pointer;
+}
+.th-arch-del:active{background:#fbeceb;}
+.th-arch-del svg{width:14px;height:14px;}
 
 .th-restart-field{display:flex;flex-direction:column;gap:7px;padding:2px 8px 14px;}
 .th-restart-field span{font-size:calc(var(--font-scale) * 10px);letter-spacing:.6px;color:#a6a6ad;}
@@ -6799,6 +6809,8 @@ font-family:Georgia,"Songti SC","Times New Roman",serif;
 .th-act-btn:active{background:#fafafb;}
 .th-act-btn.is-main{background:#26262a;border-color:#26262a;color:#ffffff;}
 .th-act-btn.is-main:active{background:#3a3a40;}
+.th-act-btn.is-danger{color:#b23b3b;border-color:#f0dede;background:#fdf7f7;}
+.th-act-btn.is-danger:active{background:#fbeceb;}
 .th-act-ic{display:grid;place-items:center;opacity:.75;}
 .th-act-ic svg{width:15px;height:15px;}
 
@@ -10172,5 +10184,9 @@ html.is-night .th-arch-main b{color:#e9e9ec;}
 html.is-night .th-arch-main em{color:#c8ccd2;}
 html.is-night .th-arch-main span{color:#c8ccd2;}
 html.is-night .th-arch-main i{color:#aab0b7;}
+html.is-night .th-arch-del{border-color:#4a2a2a;background:#2a1e1e;color:#ff9084;}
+html.is-night .th-arch-del:active{background:#352323;}
+html.is-night .th-act-btn.is-danger{color:#ff9084;border-color:#3b2a2a;background:#241a1a;}
+html.is-night .th-act-btn.is-danger:active{background:#2e2020;}
 html.is-night .th-restart-field span{color:#aab0b7;}
 html.is-night .th-restart-field .th-in-title{border-color:#2b2b30;background:#232327;color:#e9e9ec;}

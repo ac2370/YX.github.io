@@ -336,7 +336,7 @@
       const m = list[i];
       if (!m) continue;
       if (m.from !== 'me') break;
-      if (m.type === 'image' && m.img) { img = m; break; }
+      if (m.type === 'image' && (m.img || m.imgId)) { img = m; break; }
       if (m.type === 'file') break;
       /* 文字不打断：可能是图后面补的一句说明，继续往前找 */
     }
@@ -344,7 +344,17 @@
     const last = messages[messages.length - 1];
     if (!last || last.role !== 'user') return false;
     if (Array.isArray(last.content)) return false;
-    const small = await shrinkImage(img.img, VISION_MAX);
+    /* 新图片只存 imgId，真正的大图在 IndexedDB 里，先取回来再给模型看 */
+    let src = img.img || '';
+    if (!src && img.imgId) {
+      try { src = await mediaGet(img.imgId); } catch (e) { src = ''; }
+    }
+    if (!src) {
+      const old = typeof last.content === 'string' ? last.content : '';
+      last.content = old + '\n（这张图没有成功传给模型，你看不到图；不要假装看过，按文字回。）';
+      return false;
+    }
+    const small = await shrinkImage(src, VISION_MAX);
     if (!small) {
       const old = typeof last.content === 'string' ? last.content : '';
       last.content = old + '\n（这张图没有成功传给模型，你看不到图；不要假装看过，按文字回。）';
@@ -2307,8 +2317,7 @@
     }
 
     let imageReplyTimer = null;
-    function sendImage(data) {
-      commit((t) => t.messages.push({ from: 'me', type: 'image', img: data, t: nowText(), ts: Date.now() }));
+    function afterImageSent() {
       /* 发图也当成一句话：稍等一下再让对方回，给用户留补一句说明的时间 */
       if (imageReplyTimer) clearTimeout(imageReplyTimer);
       imageReplyTimer = setTimeout(() => {
@@ -2316,6 +2325,20 @@
         if (!document.body.contains(log)) return;
         requestReply();
       }, 800);
+    }
+    function sendImage(data) {
+      /* 图片正文进 IndexedDB，聊天记录只留一个 imgId。
+         否则一张图就把 chat.contacts.v5 顶爆，表现就是「发出去不显示」。 */
+      const mid = 'me_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+      mediaPut(mid, data).then(() => {
+        commit((t) => t.messages.push({ from: 'me', type: 'image', imgId: mid, t: nowText(), ts: Date.now() }));
+        afterImageSent();
+      }).catch(() => {
+        /* 图片库都写不进时才退回老写法；至少这次会话里还能看见 */
+        commit((t) => t.messages.push({ from: 'me', type: 'image', img: data, t: nowText(), ts: Date.now() }));
+        Miya.toast('图片没存进媒体库，可能重开就没了');
+        afterImageSent();
+      });
     }
 
     /* ---------- 表情包：上传自己的图 ---------- */

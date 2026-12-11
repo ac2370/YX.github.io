@@ -56,11 +56,58 @@
   };
 
   /* ============ 0. 存储 ============ */
+  var REG_ID = '__registry__';
+  var memApps = null;
   function loadApps() {
+    if (memApps) return memApps.slice();
     var a = Miya.store.get(APPS_KEY, []);
     return Array.isArray(a) ? a : [];
   }
-  function saveApps(list) { return Miya.store.set(APPS_KEY, list); }
+  /* 应用列表也往 IndexedDB 写一份：localStorage 被聊天图片塞满时，
+     应用市场仍能安装/卸载，重开页面再从 IndexedDB 恢复列表。 */
+  function saveApps(list) {
+    memApps = (Array.isArray(list) ? list : []).slice();
+    var ok = Miya.store.set(APPS_KEY, memApps);
+    putRegistry(memApps).catch(function (err) {
+      console.warn('[market] 应用列表写入本地库失败', err);
+    });
+    return true;
+  }
+  function putRegistry(list) {
+    return openDB().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction(APP_STORE, 'readwrite');
+        var req = t.objectStore(APP_STORE).put({ id: REG_ID, html: JSON.stringify(list || []) });
+        req.onsuccess = function () { res(); };
+        req.onerror = function () { rej(req.error || new Error('应用列表写入失败')); };
+        t.onerror = function () { rej(t.error || new Error('应用列表写入失败')); };
+      });
+    });
+  }
+  function getRegistry() {
+    return openDB().then(function (d) {
+      return new Promise(function (res, rej) {
+        var t = d.transaction(APP_STORE, 'readonly');
+        var req = t.objectStore(APP_STORE).get(REG_ID);
+        req.onsuccess = function () {
+          var rec = req.result;
+          if (!rec || typeof rec.html !== 'string') { res({ exists: false, list: [] }); return; }
+          try { res({ exists: true, list: JSON.parse(rec.html) || [] }); }
+          catch (e) { res({ exists: false, list: [] }); }
+        };
+        req.onerror = function () { rej(req.error || new Error('应用列表读取失败')); };
+        t.onerror = function () { rej(t.error || new Error('应用列表读取失败')); };
+      });
+    });
+  }
+  function hydrateRegistry() {
+    return getRegistry().then(function (reg) {
+      if (!reg || !reg.exists) return;
+      memApps = Array.isArray(reg.list) ? reg.list : [];
+      registerAll();
+      paint();
+    }).catch(function (err) { console.warn('[market] 应用列表恢复失败', err); });
+  }
 
   /* 安装包正文放 IndexedDB；localStorage 只留轻量元数据 */
   function openDB() {
@@ -408,16 +455,17 @@
   function setBubbleStyle(p) {
     var style = p && p.style;
     if (!style || typeof style !== 'object') throw new Error('缺少气泡参数');
-    if (style.clear === true) {
-      Miya.store.del('chat.bubble.v1');
-    } else {
+    if (style.clear !== true) {
       var raw = '';
       try { raw = JSON.stringify(style); } catch (e) { throw new Error('气泡参数无法读取'); }
       if (raw.length > 2200000) throw new Error('气泡参数太大（超过 2.2MB），素材少放一点');
-      if (Miya.store.set('chat.bubble.v1', style) === false) {
-        throw new Error('本机存储空间不够，素材少放一点再试');
-      }
     }
+    /* 交给聊天模块存进 IndexedDB；localStorage 满了也不影响应用。 */
+    if (Miya.ChatPeek && Miya.ChatPeek.setBubbleStyle) {
+      return Miya.ChatPeek.setBubbleStyle(style);
+    }
+    if (style.clear === true) Miya.store.del('chat.bubble.v1');
+    else Miya.store.set('chat.bubble.v1', style);
     try { window.dispatchEvent(new CustomEvent('miya:bubble-style')); } catch (e) {}
     return { ok: true };
   }
@@ -934,5 +982,6 @@
   /* 启动：把已装的注册回内存（只为了让列表里的「打开」有用），然后清掉早期版本留下的桌面配置 */
   try { Miya.store.del(DESK_KEY); } catch (e) {}
   registerAll();
+  hydrateRegistry();
   migrateApps();
 })();

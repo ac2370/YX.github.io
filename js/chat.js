@@ -4473,6 +4473,71 @@
     return 'rgba(' + ((n >> 16) & 255) + ',' + ((n >> 8) & 255) + ',' + (n & 255) + ',' + al + ')';
   }
 
+  /* 气泡样式也存一份 IndexedDB：聊天图片把 localStorage 塞满时，
+     气泡参数照样能写进去，不会出现「装好了但应用不上」。 */
+  const BUBBLE_DB = 'miya_bubble_v1';
+  const BUBBLE_STORE = 'style';
+  let bubbleDbP = null, bubbleHydrating = false, bubbleTouched = false;
+
+  function bubbleDb() {
+    if (bubbleDbP) return bubbleDbP;
+    bubbleDbP = new Promise((res, rej) => {
+      if (!window.indexedDB) { rej(new Error('这台设备不支持本地气泡库')); return; }
+      const req = indexedDB.open(BUBBLE_DB, 1);
+      req.onupgradeneeded = (e) => {
+        const d = e.target.result;
+        if (!d.objectStoreNames.contains(BUBBLE_STORE)) d.createObjectStore(BUBBLE_STORE, { keyPath: 'id' });
+      };
+      req.onsuccess = () => res(req.result);
+      req.onerror = () => rej(req.error || new Error('打开气泡库失败'));
+    });
+    return bubbleDbP;
+  }
+  function bubbleSave(style) {
+    return bubbleDb().then((d) => new Promise((res, rej) => {
+      const t = d.transaction(BUBBLE_STORE, 'readwrite');
+      const req = t.objectStore(BUBBLE_STORE).put({ id: 'main', data: style });
+      req.onsuccess = () => res();
+      req.onerror = () => rej(req.error || new Error('气泡参数写入失败'));
+      t.onerror = () => rej(t.error || new Error('气泡参数写入失败'));
+    }));
+  }
+  function bubbleClearDb() {
+    return bubbleDb().then((d) => new Promise((res, rej) => {
+      const t = d.transaction(BUBBLE_STORE, 'readwrite');
+      const req = t.objectStore(BUBBLE_STORE).delete('main');
+      req.onsuccess = () => res();
+      req.onerror = () => rej(req.error || new Error('气泡参数删除失败'));
+      t.onerror = () => rej(t.error || new Error('气泡参数删除失败'));
+    }));
+  }
+  function bubbleReadDb() {
+    return bubbleDb().then((d) => new Promise((res, rej) => {
+      const t = d.transaction(BUBBLE_STORE, 'readonly');
+      const req = t.objectStore(BUBBLE_STORE).get('main');
+      req.onsuccess = () => res(req.result && req.result.data ? req.result.data : null);
+      req.onerror = () => rej(req.error || new Error('气泡参数读取失败'));
+      t.onerror = () => rej(t.error || new Error('气泡参数读取失败'));
+    }));
+  }
+  function bubbleHydrate() {
+    if (bubbleHydrating) return;
+    bubbleHydrating = true;
+    bubbleReadDb().then((data) => {
+      if (bubbleTouched) return;
+      if (data) bubbleCache = data;
+      else if (bubbleCache === undefined) {
+        try {
+          bubbleCache = Miya.store.get(BUBBLE_KEY, null) || null;
+          if (bubbleCache && bubbleCache.json) bubbleCache = bubbleCache.json;
+        } catch (e) { bubbleCache = null; }
+      }
+      if (bubbleCache) {
+        try { window.dispatchEvent(new CustomEvent('miya:bubble-style')); } catch (e) {}
+      }
+    }).catch(() => {}).then(() => { bubbleHydrating = false; });
+  }
+
   function bubbleNow() {
     if (bubbleCache !== undefined) return bubbleCache;
     try {
@@ -4481,6 +4546,7 @@
     } catch (e) {
       bubbleCache = null;
     }
+    if (bubbleCache === undefined && !bubbleHydrating) bubbleHydrate();
     return bubbleCache;
   }
 
@@ -5269,13 +5335,32 @@
 
   /* 气泡调参器应用写入后，聊天页立即换装 */
   window.addEventListener('miya:bubble-style', () => {
-    bubbleCache = undefined;
     if (liveThread && liveThread.render) liveThread.render();
   });
 
   /* ============ 8. 注册 ============ */
   /* 世界层要按 id 反查名字（卷宗关系文本用），这里暴露一个只读入口 */
+  bubbleHydrate();
+
   Miya.ChatPeek = {
+    /* 气泡调参器应用用：写内存 + IndexedDB，localStorage 只当缓存 */
+    setBubbleStyle(style) {
+      if (style && style.clear === true) {
+        bubbleTouched = true;
+        bubbleCache = null;
+        try { Miya.store.del(BUBBLE_KEY); } catch (e) {}
+        bubbleClearDb().catch(() => {});
+        try { window.dispatchEvent(new CustomEvent('miya:bubble-style')); } catch (e) {}
+        return { ok: true };
+      }
+      if (!style || typeof style !== 'object') throw new Error('缺少气泡参数');
+      bubbleTouched = true;
+      bubbleCache = style;
+      try { Miya.store.set(BUBBLE_KEY, style); } catch (e) {}
+      bubbleSave(style).catch(() => {});
+      try { window.dispatchEvent(new CustomEvent('miya:bubble-style')); } catch (e) {}
+      return { ok: true };
+    },
     nameOf(id) {
       const c = findContact(load(), id);
       return c ? c.name : '';

@@ -361,7 +361,7 @@
       archiveEntry,
       listHTML,
       '<div class="th-new-wrap"><button class="th-new" type="button" data-newplay><span class="th-new-ic">' + IC.plus + '</span>写一个前情提要</button></div>',
-      '<div class="th-foot">每一场单独存，不会写进聊天记录；落幕的会收进「完结剧目」。</div>',
+      '<div class="th-foot">每一场单独存，只收进「完结剧目」，不写进日记和聊天记录。</div>',
       '</div>',
       S.ov ? overlayHTML() : '',
       '</div>'
@@ -590,8 +590,8 @@
         '<div class="th-sheet">',
         '  <div class="th-grab"></div>',
         '  <button class="th-row" type="button" data-act="undo"><span class="th-row-ic">' + IC.undo + '</span><span class="th-row-tt">撤回<em>退回到上一次生成之前，' + (story ? '删掉最后那一段' : '你那一句也会退回来') + '</em></span></button>',
-        '  <button class="th-row" type="button" data-act="end"><span class="th-row-ic">' + IC.flag + '</span><span class="th-row-tt">' + (story ? '收场并写日记' : '结束这场') + '<em>' + (story ? '把写完的剧情收进 TA 的日记' : '收成一段回忆，写进 TA 的日记') + '</em></span></button>',
-        '  <button class="th-row" type="button" data-act="restart"><span class="th-row-ic">' + IC.restart + '</span><span class="th-row-tt">重新开始<em>保留已写的日记，这场从头来</em></span></button>',
+        '  <button class="th-row" type="button" data-act="end"><span class="th-row-ic">' + IC.flag + '</span><span class="th-row-tt">' + (story ? '收场并完结' : '结束这场') + '<em>' + (story ? '把写完的剧情收进「完结剧目」' : '收成一段回忆，收进「完结剧目」') + '</em></span></button>',
+        '  <button class="th-row" type="button" data-act="restart"><span class="th-row-ic">' + IC.restart + '</span><span class="th-row-tt">重新开始<em>保留「完结剧目」里的旧轮，这场从头来</em></span></button>',
         '  <button class="th-row" type="button" data-act="leave"><span class="th-row-ic">' + IC.book + '</span><span class="th-row-tt">先放着<em>回到剧场，下次接着' + (story ? '写' : '演') + '</em></span></button>',
         '  <button class="th-sheet-cancel" type="button" data-close-ov>取消</button>',
         '</div>'
@@ -1226,13 +1226,13 @@
       s.summary = parts.map(function (m) { return m.text; }).join('\n\n');
       s.endedAt = Date.now();
       s.updatedAt = Date.now();
-      putRec(s).then(function () { return writeDiary(s, s.summary); }).then(function (written) {
+      putRec(s).then(function () {
         S.page = 'archive';
         S.session = null;
         S.archiveSession = null;
         return loadAll().then(function () {
           paint();
-          Miya.toast(written ? '这一轮落幕了，已收进完结剧目；也写进 ' + written + ' 的日记' : '这一轮落幕了，已收进完结剧目');
+          Miya.toast('这一轮落幕了，已收进「完结剧目」');
         });
       }).catch(function () {
         Miya.toast('收场没成功，再试一次');
@@ -1267,34 +1267,21 @@
       s.status = 'ended';
       s.endedAt = Date.now();
       s.updatedAt = Date.now();
-      return putRec(s).then(function () { return writeDiary(s, text); });
-    }).then(function (written) {
+      return putRec(s);
+    }).then(function () {
       S.busy = '';
       S.page = 'archive';
       S.session = null;
       S.archiveSession = null;
       return loadAll().then(function () {
         paint();
-        Miya.toast(written ? '这一轮落幕了，已收进完结剧目；也写进 ' + written + ' 的日记' : '这一轮落幕了，已收进完结剧目');
+        Miya.toast('这一轮落幕了，已收进「完结剧目」');
       });
     }).catch(function (err) {
       S.busy = '';
       paint();
       Miya.toast(err && err.message ? err.message : '收场没成功，再试一次');
     });
-  }
-
-  /* 写成角色名下的一篇日记；日记模块不在就只留在这场里 */
-  function writeDiary(s, text) {
-    if (!Miya.Diary || typeof Miya.Diary.add !== 'function') return Promise.resolve(false);
-    return Miya.Diary.add({
-      title: '《' + s.title + '》',
-      body: text,
-      charId: s.charId,
-      charName: s.charName,
-      tags: ['剧场'],
-      kind: 'theater'
-    }).then(function () { return s.charName; }).catch(function () { return false; });
   }
 
   /* ======================= 交互 ======================= */
@@ -1627,14 +1614,14 @@
           S.ov = '';
           if (!s) return;
           if (s.mode === 'story') {
-            ask('收场？写完的剧情会收进 ' + s.charName + ' 的日记里。', '收场', endScene);
+            ask('收场？写完的剧情只会收进「完结剧目」，不会写进日记。', '收场', endScene);
           } else {
-            ask('结束这一场，会写一篇日记留在 ' + s.charName + ' 名下。', '结束', endScene);
+            ask('结束这一场？只会收进「完结剧目」，不会写进日记。', '结束', endScene);
           }
         }
         if (a === 'restart') {
           S.ov = '';
-          ask('重新开始？这一场已经写好的内容会清掉，已经写进日记的不动。', '重来', restart);
+          ask('重新开始？这一场已经写好的内容会清掉，已经收进「完结剧目」的旧轮不动。', '重来', restart);
         }
         if (a === 'leave') {
           S.page = 'home';

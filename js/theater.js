@@ -444,16 +444,18 @@
       ? list.map(function (s) {
         var play = playTitleOf(s);
         return [
-          '<button class="th-arch-card" type="button" data-archive="' + esc(s.id) + '">',
-          '  <span class="th-arch-badge">落幕</span>',
-          '  <span class="th-arch-main">',
-          '    <b>《' + esc(s.title || play) + '》</b>',
-          '    <em>' + esc(play) + ' · ' + esc(s.charName || '') + ' · ' + roundNameOf(s) + '</em>',
-          '    <span>' + esc(oneLine(s.summary || archivePeek(s), 72)) + '</span>',
-          '    <i>' + esc(dayLabel(s.endedAt || s.updatedAt)) + '</i>',
-          '  </span>',
-          '  <span class="th-arch-go">' + IC.arrow + '</span>',
-          '</button>'
+          '<div class="th-arch-row">',
+          '  <button class="th-arch-card" type="button" data-archive="' + esc(s.id) + '">',
+          '    <span class="th-arch-badge">落幕</span>',
+          '    <span class="th-arch-main">',
+          '      <b>《' + esc(s.title || play) + '》</b>',
+          '      <em>' + esc(play) + ' · ' + esc(s.charName || '') + ' · ' + roundNameOf(s) + '</em>',
+          '      <span>' + esc(oneLine(s.summary || archivePeek(s), 72)) + '</span>',
+          '      <i>' + esc(dayLabel(s.endedAt || s.updatedAt)) + '</i>',
+          '    </span>',
+          '  </button>',
+          '  <button class="th-arch-del" type="button" data-arch-del="' + esc(s.id) + '" aria-label="删除这一轮">' + IC.trash + '</button>',
+          '</div>'
         ].join('');
       }).join('')
       : [
@@ -474,6 +476,7 @@
       cards,
       '  </div>',
       '  <div class="th-foot">每一轮单独存档；重开不会覆盖上一轮。</div>',
+      S.ov ? overlayHTML() : '',
       '</div>'
     ].join('');
   }
@@ -523,6 +526,7 @@
       '  </div>',
       '  <div class="th-acts">',
       '    <button class="th-act-btn is-main" type="button" data-archive-restart>重新开始这一部</button>',
+      '    <button class="th-act-btn is-danger" type="button" data-arch-del="' + esc(s.id) + '">删除这一轮</button>',
       '  </div>',
       S.ov ? overlayHTML() : '',
       '</div>'
@@ -1207,6 +1211,24 @@
     Miya.toast('退回了一步');
   }
 
+  /* ======================= 删除完结 ======================= */
+  function removeArchive(s) {
+    if (!s) return;
+    var title = s.title || playTitleOf(s);
+    ask('删除这一轮《' + title + '》？只会从「完结剧目」里移除，删掉后不能恢复。', '删除', function () {
+      delRec(s.id).then(function () {
+        if (S.archiveSession && S.archiveSession.id === s.id) S.archiveSession = null;
+        S.page = 'archive';
+        return loadAll();
+      }).then(function () {
+        paint();
+        Miya.toast('已从「完结剧目」删除');
+      }).catch(function () {
+        Miya.toast('删除没成功，再试一次');
+      });
+    });
+  }
+
   /* ======================= 结束 ======================= */
   function ask(text, okText, onOk) {
     S.ask = { text: text, ok: okText, onOk: onOk };
@@ -1448,6 +1470,18 @@
       S.ov = '';
       paint();
     });
+
+    /* 删除完结：挂一次委托，列表卡片和详情页共用 */
+    if (!root.__archDelBound) {
+      root.__archDelBound = true;
+      root.addEventListener('click', function (ev) {
+        var b = ev.target && ev.target.closest ? ev.target.closest('[data-arch-del]') : null;
+        if (!b || !root.contains(b)) return;
+        ev.stopPropagation();
+        var s = sessionById(b.dataset.archDel) || S.archiveSession;
+        removeArchive(s);
+      });
+    }
 
     /* 点开某一轮已落幕的戏 */
     Miya.$$('[data-archive]', root).forEach(function (b) {

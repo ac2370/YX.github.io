@@ -263,6 +263,20 @@
     return out;
   }
 
+  /* 对方主动发图：模型只写 [图片:画面描述] 这一行，前端生成图后再落成图片气泡。
+     只认整行标记，避免把正文里随口提到的「图片」也当成指令。 */
+  const IMG_LINE = /^[ \t]*[\[【]\s*(?:发)?(?:图片|照片)\s*[:：]\s*([^\]\n】]{1,160})\s*[\]】]\s*$/m;
+  const IMG_HEAD = /^[ \t]*[\[【]\s*(?:发)?(?:图片|照片)\s*[:：]/;
+
+  function takeImageScene(text) {
+    let scene = '';
+    const clean = String(text == null ? '' : text).replace(IMG_LINE, (m, desc) => {
+      if (!scene) scene = String(desc || '').trim().slice(0, 160);
+      return '';
+    }).replace(/\n{3,}/g, '\n\n').trim();
+    return { text: clean, scene: scene };
+  }
+
   /* 对方回包落地：文字 / 表情混排时，状态栏和时间只挂在最后一条上。 */
   function makeTheirsMessages(bubbles, parsed, AL, at, active) {
     const segs = replySegments(bubbles);
@@ -2214,7 +2228,7 @@
           msg = { img: it.src, name: it.name, meaning: it.meaning || it.name, pack: it.pack, stickerId: it.id };
         }
         commit((t) => t.messages.push(Object.assign({ from: 'me', type: 'sticker', t: nowText(), ts: Date.now() }, msg)));
-        scheduleStickerReply();
+        /* 发完不自动让对方回，等用户点「让对方回一条」 */
         return;
       }
 
@@ -2306,38 +2320,17 @@
       });
     });
 
-    let stickerReplyTimer = null;
-    function scheduleStickerReply() {
-      if (!document.body.contains(log)) return;
-      if (stickerReplyTimer) clearTimeout(stickerReplyTimer);
-      stickerReplyTimer = setTimeout(() => {
-        stickerReplyTimer = null;
-        if (document.body.contains(log)) requestReply();
-      }, 800);
-    }
-
-    let imageReplyTimer = null;
-    function afterImageSent() {
-      /* 发图也当成一句话：稍等一下再让对方回，给用户留补一句说明的时间 */
-      if (imageReplyTimer) clearTimeout(imageReplyTimer);
-      imageReplyTimer = setTimeout(() => {
-        imageReplyTimer = null;
-        if (!document.body.contains(log)) return;
-        requestReply();
-      }, 800);
-    }
     function sendImage(data) {
       /* 图片正文进 IndexedDB，聊天记录只留一个 imgId。
-         否则一张图就把 chat.contacts.v5 顶爆，表现就是「发出去不显示」。 */
+         否则一张图就把 chat.contacts.v5 顶爆，表现就是「发出去不显示」。
+         发完不自动让对方回：等用户点输入框右边那个「让对方回一条」再回。 */
       const mid = 'me_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
       mediaPut(mid, data).then(() => {
         commit((t) => t.messages.push({ from: 'me', type: 'image', imgId: mid, t: nowText(), ts: Date.now() }));
-        afterImageSent();
       }).catch(() => {
         /* 图片库都写不进时才退回老写法；至少这次会话里还能看见 */
         commit((t) => t.messages.push({ from: 'me', type: 'image', img: data, t: nowText(), ts: Date.now() }));
         Miya.toast('图片没存进媒体库，可能重开就没了');
-        afterImageSent();
       });
     }
 
@@ -3050,6 +3043,59 @@
       });
     }
 
+    /* 对方在回复里写了 [图片:画面描述]：真的生成一张，再落成 TA 的图片气泡。
+       生成期间先挂一行「正在拍照」，避免用户以为点了没反应。 */
+    let photoGenBusy = false;
+    async function sendThemImage(scene, cName) {
+      if (!scene || photoGenBusy) return '';
+      if (!window.Miya || !Miya.Face || !Miya.api || !Miya.api.ready('image')) {
+        Miya.toast('生图接口没配好，这张照片没发成');
+        return '';
+      }
+      const t = findContact(load(), id);
+      if (!t) return '';
+      const name = cName || t.note || t.name || 'TA';
+      photoGenBusy = true;
+      const row = document.createElement('div');
+      row.className = 'oq-row';
+      row.innerHTML = '<div class="oq-sys">' + esc(name) + ' 正在拍照…</div>';
+      if (document.body.contains(log)) { log.appendChild(row); log.scrollTop = log.scrollHeight; }
+      try {
+        const src = await Miya.Face.make({
+          refs: Miya.Face.has(id) ? [id] : [],
+          meKey: false,
+          otherKey: id,
+          meName: ME.name,
+          otherName: name,
+          scene: String(scene).slice(0, 160),
+          log: () => {}
+        });
+        if (row.parentNode) row.parentNode.removeChild(row);
+        if (!src) throw new Error('没有生成图片');
+        const mid = 'gen_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
+        try {
+          await mediaPut(mid, src);
+          commit((tt) => tt.messages.push({
+            from: 'them', type: 'image', imgId: mid,
+            t: nowText(), ts: Date.now(), gen: 1
+          }));
+        } catch (e) {
+          commit((tt) => tt.messages.push({
+            from: 'them', type: 'image', img: src,
+            t: nowText(), ts: Date.now(), gen: 1
+          }));
+        }
+        saveChatPhoto(src, 'self');
+        return src;
+      } catch (err) {
+        if (row.parentNode) row.parentNode.removeChild(row);
+        Miya.toast('照片没拍成：' + String((err && err.message) || err).slice(0, 30));
+        return '';
+      } finally {
+        photoGenBusy = false;
+      }
+    }
+
     function maybePhoto() {
       if (photoBusy) return;
       if (!Miya.Face || !Miya.api.ready('image')) return;
@@ -3154,6 +3200,7 @@
       let streamed = 0;      /* 流式下已经真正发出去的泡泡数 */
       let metaHit = false;   /* 这条回包崩人设了，整条作废 */
       let recallKey = null;  /* 模型要求翻某一天/某个月 */
+      let imageScene = '';   /* 模型这轮想主动发的照片，画面描述 */
       let recallUsed = false;/* 已经补发过一次，不再套娃 */
       let usedStream = false;
       let draftNode = null;
@@ -3250,6 +3297,15 @@
           }
         }
         if (toolHold) { dropDraft(); return; }
+        /* 对方主动发图：整行是 [图片:画面描述] 就先扣住，等回包结束再生成，
+           不能把这行标记当普通文字发出去。 */
+        const imgLine = String(text || '');
+        if (preview) {
+          if (IMG_HEAD.test(imgLine)) { dropDraft(); return; }
+        } else {
+          const ip = takeImageScene(imgLine);
+          if (ip.scene) { imageScene = ip.scene; dropDraft(); return; }
+        }
         /* 还没吐过任何一句时，先看这一行是不是「我要翻旧账」的标记。
            半行也要挡：`[回忆 2026-11` 还在打字，不能先给人看个开头 */
         if (!recallUsed && streamed === 0 && window.Miya && Miya.Memory) {
@@ -3568,6 +3624,12 @@
         return;
       }
 
+      /* 回包里可能只剩一张图的标记：先把标记抽出来，正文才不会被它污染。
+         流式已经在 handleStreamLine 里扣过一次，这里再兜底一次。 */
+      const imgPick = takeImageScene(result.reply);
+      result.reply = imgPick.text;
+      if (imgPick.scene && !imageScene) imageScene = imgPick.scene;
+
       /* 关键：只有「真的流式吐过字」才算流式回包。
          上游不认 stream、回了一整段 JSON 时 result.streamed === false，
          这里必须当普通回包往下走，否则第一次点击会把拿到的回复直接扔掉。 */
@@ -3581,6 +3643,7 @@
       /* 流式真出过气泡：只补状态/内心/思考，别整段重发 */
       if (streamOK && streamed === 0) {
         if (metaHit) commitFallback();
+        else if (imageScene) await sendThemImage(imageScene, t0.name);
         return;
       }
       if (streamed > 0) {
@@ -3604,10 +3667,14 @@
           maybeMemo(id);
           if (document.body.contains(log)) renderLog();
         }
+        if (imageScene) await sendThemImage(imageScene, t0.name);
         return;
       }
 
-      if (!parsed.text) return;
+      if (!parsed.text) {
+        if (imageScene) await sendThemImage(imageScene, t0.name);
+        return;
+      }
 
       const arr2 = load();
       const t2 = findContact(arr2, id);
@@ -3636,8 +3703,9 @@
         : null;
       renderLog();
 
-      /* 我要是张口要了照片，TA 说完话再看心情拍一张 */
-      maybePhoto();
+      /* 模型主动写了图片标记：按它的画面生成一张；没有标记才走旧的「要照片」判断 */
+      if (imageScene) await sendThemImage(imageScene, t0.name);
+      else maybePhoto();
       /* 我要是要一份文档，TA 就去写一份发过来 */
       maybeDoc();
     }

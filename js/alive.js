@@ -63,8 +63,8 @@
     var name = (c && c.name) || '对方';
     return [
       '【说话方式】以下只规定说话的形状；人设优先，任何情况下都不要跳出角色。',
-      '1. 拆分：一条消息占一行，消息与消息之间空一行。平时闲聊 1~3 条；碰上要讲一件事、安慰人、吐槽一段经历，可以连发 2~4 条。',
-      '2. 长度：闲聊时一条几个字到二十来字就够了，像随手打字；但碰上要解释清楚一件事、讲个道理、安慰人，允许一条写到三四十个字，别把话砍成碎片让对方看不懂。',
+      '1. 拆分：一条消息占一行，消息与消息之间空一行。条数不设死限：想简单回答就只发一条，想把一件事讲完、安慰人、吐槽一段经历，就顺着连发几条。',
+      '2. 长度：单条不设字数上限。想只回几个字就只回几个字，想把话讲清楚就写完整；不为了分条硬砍，也不为了显长硬凑。',
       '3. 口语：像真人在微信上打字，可以有语气词、口头禅、表情、网络用语，允许只说半句。',
       '4. 不复读：不要连续两轮用同样的开头、语气词或句式；不要复述对方刚说的话；不要每句都反问。',
       '5. 时间：按现在的时间说话，深夜不问「吃午饭了吗」。',
@@ -188,7 +188,7 @@
     return s.trim();
   }
 
-  /* 正文 → 气泡数组：按空行切、单行太长再按句末切、去掉重复与空段 */
+  /* 正文 → 气泡数组：按空行切；每个气泡保持完整，不再按字数截断或强拆 */
   function bubbles(text, name) {
     var s = String(text == null ? '' : text).replace(/\r/g, '');
     s = s.replace(/```[\s\S]*?```/g, ' ');
@@ -197,20 +197,13 @@
       return x.replace(/\n+/g, ' ').replace(/\s{2,}/g, ' ').trim();
     }).filter(Boolean);
 
-    if (parts.length === 1 && parts[0].length > 40) {
-      parts = (parts[0].match(/[^。！？!?…~～]+[。！？!?…~～]*/g) || [parts[0]])
-        .map(function (x) { return x.trim(); }).filter(Boolean);
-    }
-
     var out = [], prev = '';
     for (var i = 0; i < parts.length; i++) {
       var line = dropPrefix(parts[i], name);
       if (!line) continue;
       if (line === prev) continue;
-      if (line.length > 60) line = line.slice(0, 60);
       out.push(line);
       prev = line;
-      if (out.length >= 4) break;
     }
     return out;
   }
@@ -221,9 +214,19 @@
     var text = String(raw == null ? '' : raw).replace(/\r/g, '');
     var st = takeState(text);
     var inner = grabBlock(st.rest, '内心');
+    var innerVal = inner.value;
     var panel = grabBlock(inner.rest, '状态栏');
     var body = panel.rest;
     body = body.replace(/<\/?思考>/g, ' ').replace(/[\[【]状态(栏)?[\]】][\s\S]*$/, ' ');
+
+    /* 状态行和内心有两种写法：契约新版是 [内心]…[/内心] 块，
+       也会出现老的单行 [内心]xxx。单行版必须在这里也摘掉，否则
+       解析结果会把「[内心]…」当成一颗气泡发出去。 */
+    var mi = body.match(/^[ \t]*[\[【]内心[\]】]\s*([^\n]*)/m);
+    if (mi) {
+      if (!innerVal) innerVal = String(mi[1] || '').trim();
+      body = body.replace(mi[0], '\n');
+    }
 
     /* 数值被剥走后，那一行往往还剩「在：桌面」——捡出来挂到状态栏上，
        别让它当正文发出去 */
@@ -238,7 +241,7 @@
     return {
       bubbles: bubbles(body, name),
       state: st.state,
-      inner: inner.value,
+      inner: innerVal,
       panel: panel.value,
       place: place
     };

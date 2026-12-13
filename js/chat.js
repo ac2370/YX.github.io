@@ -546,6 +546,72 @@
     return bits.join(' · ');
   }
 
+  /* 聊天页气泡下面那颗状态栏是「这一轮实际报出来的数」，
+     聊天信息页却只读 Alive 的持久化状态。本地存储写满时那边的
+     merge 会静默失败，两处就会对不上：气泡显示好感 62，信息页还是 50。
+     所以信息页先从最近一条 TA 消息的 st 里取数，再退回持久化状态。 */
+  function stateFromMessages(c) {
+    const list = (c && c.messages) || [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (!m || m.from !== 'them' || !m.st) continue;
+      const got = {};
+      const re = /(好感度?|占有欲?|焦虑值?|倦怠值?)\s*[：:]?\s*(\d+(?:\.\d+)?)/g;
+      let hit;
+      while ((hit = re.exec(String(m.st)))) {
+        const key = hit[1].indexOf('好感') === 0 ? '好感度'
+          : hit[1].indexOf('占有') === 0 ? '占有欲'
+            : hit[1].indexOf('焦虑') === 0 ? '焦虑值' : '倦怠值';
+        got[key] = Math.max(0, Math.min(100, Math.round(Number(hit[2]))));
+      }
+      if (Object.keys(got).length) return got;
+    }
+    return null;
+  }
+
+  /* 老版本留下的 [状态]/[内心] 原始行。
+     正常回包会被 parseReply / Alive.ingest 剥掉，但旧聊天记录里
+     已经落库的那些不会自己消失；这里在显示和历史迁移时兜底清掉。 */
+  function isRawMetaMsg(m) {
+    if (!m || m.type !== 'text' || m.from !== 'them') return false;
+    const s = String(m.text || '').trim();
+    return /^[\[【]状态(?:栏)?[\]】]/.test(s)
+      || /^[\[【]内心[\]】]/.test(s)
+      || /^[\[【](?:好感度|占有欲|焦虑值|倦怠值)[\]】]?\s*[：:]/.test(s);
+  }
+
+  /* 把旧记录里的状态行并到前一条 TA 消息上，再把这些原始行删掉。
+     只处理 from:them 的整行标记，不动对方正常说的话。 */
+  function scrubLegacyMeta(t) {
+    if (!t || !Array.isArray(t.messages)) return false;
+    const list = t.messages;
+    const out = [];
+    let changed = false;
+    list.forEach((m) => {
+      if (!isRawMetaMsg(m)) { out.push(m); return; }
+      const s = String(m.text || '').trim();
+      let prev = null;
+      for (let j = out.length - 1; j >= 0; j--) {
+        const p = out[j];
+        if (!p) continue;
+        if (p.from === 'them' && p.type !== 'system') { prev = p; break; }
+        if (p.from === 'me') break;
+      }
+      if (prev) {
+        if (/^[\[【]状态(?:栏)?[\]】]/.test(s)) {
+          if (!prev.st) prev.st = s.replace(/^[\[【]状态(?:栏)?[\]】]\s*[：:]?\s*/, '').trim();
+        } else if (/^[\[【]内心[\]】]/.test(s)) {
+          if (!prev.inner) prev.inner = s.replace(/^[\[【]内心[\]】]\s*/, '').trim();
+        } else if (!prev.st) {
+          prev.st = s.replace(/[\[【\]】]/g, '').replace(/[：:]/g, ':').replace(/\s+/g, ' ').trim();
+        }
+      }
+      changed = true;
+    });
+    if (changed) t.messages = out;
+    return changed;
+  }
+
   /* 一条消息压成一句话，摘要和旁白都用它 */
   function briefOf(m) {
     if (!m) return '';
@@ -1865,8 +1931,12 @@
   /* ============ 6. 对话框 ============ */
   function threadView(host, id) {
     enterFull();
-    const c = findContact(load(), id);
+    const boot = load();
+    const c = findContact(boot, id);
     if (!c) { location.hash = '#/app/chat'; return; }
+    /* 旧版落库时把 [状态]/[内心] 当成普通文字留下来了：打开会话时
+       并进前一条 TA 消息的状态栏/内心，再从聊天记录里移除。 */
+    if (scrubLegacyMeta(c)) save(boot);
 
     host.className = 'app-page oq-host';
     host.innerHTML = [
@@ -1927,6 +1997,7 @@
     function renderLog(keepScroll, anchorIdx) {
       const fresh = findContact(load(), id);
       if (!fresh) return;
+      scrubLegacyMeta(fresh);
       const msgs = fresh.messages || [];
       const total = msgs.length;
       const start = Math.max(0, total - renderLimit);
@@ -4014,9 +4085,12 @@
       '  <div class="ci-group">',
       '    <div class="ci-row"><span class="ci-label">此刻的数值</span>',
       '      <span class="ci-value">' + (function () {
-        var sv = (window.Miya && Miya.Alive) ? Miya.Alive.state(c.id) : null;
-        if (!sv) return '—';
-        return '好感 ' + sv['好感度'] + ' · 占有 ' + sv['占有欲'] + ' · 焦虑 ' + sv['焦虑值'] + ' · 倦怠 ' + sv['倦怠值'];
+        var sv = (window.Miya && Miya.Alive && Miya.Alive.state) ? Miya.Alive.state(c.id) : null;
+        var live = stateFromMessages(c);
+        if (!sv && !live) return '—';
+        /* 缺的字段按默认补齐；有消息里的实时值就以实时值为准，和聊天气泡一致 */
+        var out = Object.assign({ '好感度': 50, '占有欲': 30, '焦虑值': 20, '倦怠值': 20 }, sv || {}, live || {});
+        return '好感 ' + out['好感度'] + ' · 占有 ' + out['占有欲'] + ' · 焦虑 ' + out['焦虑值'] + ' · 倦怠 ' + out['倦怠值'];
       })() + '</span></div>',
       '  </div>',
 

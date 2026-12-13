@@ -23,7 +23,12 @@
   <script>
     try {
       var s0 = JSON.parse(localStorage.getItem('miya.settings') || '{}');
-      var m0 = s0.theme || 'light';
+      /* 主题单独留一份小记录 + cookie：本地存储被聊天记录占满时，
+         settings 里新选的主题可能写不进去，刷新后就退回浅色。 */
+      var c0 = String(document.cookie || '').match(/(?:^|;\s*)miya_theme=([^;]+)/);
+      var t0 = '';
+      try { t0 = localStorage.getItem('miya.theme') || ''; } catch (e) {}
+      var m0 = (c0 && c0[1]) || t0 || s0.theme || 'light';
       if (m0 === 'dark' || (m0 === 'auto' && window.matchMedia && matchMedia('(prefers-color-scheme: dark)').matches)) {
         document.documentElement.classList.add('is-night');
       }

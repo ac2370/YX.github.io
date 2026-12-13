@@ -53,10 +53,33 @@
     } catch (e) { /* 隐私模式写不进去就算了，本次会话仍然生效 */ }
   }
 
+  /* 主题额外存一份很小、独立的记录。
+     聊天记录把 localStorage 塞满时，miya.settings 会写失败，
+     刷新后主题就退回浅色；cookie 不受 5MB 配额影响。 */
+  function cookieMode() {
+    try {
+      const m = String(document.cookie || '').match(/(?:^|;\s*)miya_theme=([^;]+)/);
+      return m ? decodeURIComponent(m[1]) : '';
+    } catch (e) { return ''; }
+  }
+  function rememberMode(m) {
+    try { localStorage.setItem('miya.theme', m); } catch (e) {}
+    try {
+      document.cookie = 'miya_theme=' + encodeURIComponent(m) +
+        '; path=/; max-age=31536000; SameSite=Lax';
+    } catch (e) {}
+  }
+
   /* ---------------- 暗夜 ---------------- */
   function mode() {
-    const m = getSetting('theme');
-    return MODES.indexOf(m) >= 0 ? m : 'light';
+    const m = cookieMode();
+    if (MODES.indexOf(m) >= 0) return m;
+    try {
+      const local = localStorage.getItem('miya.theme') || '';
+      if (MODES.indexOf(local) >= 0) return local;
+    } catch (e) {}
+    const s = getSetting('theme');
+    return MODES.indexOf(s) >= 0 ? s : 'light';
   }
   function resolved() {
     const m = mode();
@@ -72,6 +95,7 @@
   function setMode(m) {
     if (MODES.indexOf(m) < 0) return;
     setSetting('theme', m);
+    rememberMode(m);
     paint();
   }
 

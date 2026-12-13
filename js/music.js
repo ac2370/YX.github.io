@@ -491,9 +491,24 @@
     }).catch(function () {});
   }
 
+  /* 用户经常整行复制请求头，会带上「Cookie:」前缀；也有人只复制了 MUSIC_U
+     的值。这里先归一化，后端再按标准 Cookie 校验，少让人白试一遍。 */
+  function normalizeCookie(raw) {
+    var v = String(raw || '').trim();
+    v = v.replace(/^(?:cookie|set-cookie)\s*:\s*/i, '');
+    v = v.replace(/\r?\n+/g, '; ');
+    if (!/MUSIC_U\s*=/i.test(v) && /^[A-Za-z0-9_\-%+/=.]{20,}$/.test(v)) v = 'MUSIC_U=' + v;
+    return v;
+  }
+
   function saveCookie() {
-    var v = String(S.draftCookie || '').trim();
+    var v = normalizeCookie(S.draftCookie);
     if (!v) { Miya.toast('先把 Cookie 贴上'); return; }
+    if (!/MUSIC_U\s*=/.test(v)) {
+      S.err = '要贴整条 Cookie（里面要有 MUSIC_U=...），不是只贴字段名';
+      paint();
+      return;
+    }
     S.busy = '正在认这个 Cookie';
     paint();
     fn('cookie', null, { cookie: v }).then(function (d) {
@@ -702,10 +717,10 @@
       '<p class="mu-hint">手机网易云音乐 → 左上角扫一扫 → 确认登录。登录态存在服务器上，只有这台设备能取。</p>',
 
       '<div class="mu-sec">或者贴 Cookie</div>',
-      '<label class="mu-field"><span>MUSIC_U</span>',
-      '  <textarea class="mu-ta" data-cookieinput rows="3" placeholder="MUSIC_U=...">' + esc(S.draftCookie) + '</textarea>',
+      '<label class="mu-field"><span>完整 Cookie</span>',
+      '  <textarea class="mu-ta" data-cookieinput rows="3" placeholder="MUSIC_U=...; __csrf=...">' + esc(S.draftCookie) + '</textarea>',
       '</label>',
-      '<p class="mu-hint">电脑打开 music.163.com 登录 → F12 → Network → 点一个请求 → 复制请求头里的 Cookie。</p>',
+      '<p class="mu-hint">电脑打开 music.163.com 登录 → F12 → Network → 点一个请求 → 复制请求头里的整行 Cookie（带 Cookie: 也行）。至少要包含 MUSIC_U=...，有 __csrf=... 一起贴更稳。</p>',
       '<div class="mu-btns"><button class="mu-btn is-main" type="button" data-cookiesave>用这个 Cookie</button></div>',
       S.busy ? '<div class="mu-busy"><span class="dy-spin"></span>' + esc(S.busy) + '</div>' : '',
       '</div>',

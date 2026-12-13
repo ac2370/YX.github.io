@@ -1920,26 +1920,50 @@
       syncScrolled();
     }
     let twOnce = null;
+    /* 只渲染最近这一段：聊天记录再多，DOM 也不会跟着无限长。
+       往上翻可以点「查看更早」，一次多放 80 条。 */
+    let renderLimit = 80;
 
-    function renderLog() {
+    function renderLog(keepScroll, anchorIdx) {
       const fresh = findContact(load(), id);
       if (!fresh) return;
       const msgs = fresh.messages || [];
+      const total = msgs.length;
+      const start = Math.max(0, total - renderLimit);
+      const prevH = keepScroll ? log.scrollHeight : 0;
+      const prevT = keepScroll ? log.scrollTop : 0;
       const parts = [];
-      if (!msgs.length) {
+      if (!total) {
         parts.push('<div class="oq-day">还没有消息，说点什么吧</div>');
       } else {
-        parts.push('<div class="oq-day">今天</div>');
+        if (start > 0) {
+          parts.push('<button class="oq-day" type="button" data-more style="border:0;cursor:pointer;font:inherit;">查看更早的 ' + start + ' 条</button>');
+        }
+        parts.push('<div class="oq-day">' + (start > 0 ? '更早' : '今天') + '</div>');
         let prev = null;
-        msgs.forEach((m, i) => {
+        for (let i = start; i < total; i++) {
+          const m = msgs[i];
           if (prev && gapMinutes(prev, m.t) >= 10) parts.push('<div class="oq-day">' + esc(m.t) + '</div>');
           parts.push(rowHTML(fresh, m, i));
           prev = m.t;
-        });
+        }
       }
       log.innerHTML = parts.join('');
       hydrateMedia(log);
-      log.scrollTop = log.scrollHeight;
+      const anchor = anchorIdx == null ? null : log.querySelector('[data-msg="' + anchorIdx + '"]');
+      if (anchor) {
+        const top = anchor.getBoundingClientRect().top - log.getBoundingClientRect().top + log.scrollTop;
+        log.scrollTop = Math.max(0, top - 8);
+      } else {
+        log.scrollTop = keepScroll ? prevT + (log.scrollHeight - prevH) : log.scrollHeight;
+      }
+      const more = log.querySelector('[data-more]');
+      if (more) more.addEventListener('click', () => {
+        const first = log.querySelector('.oq-row');
+        const keepIdx = first ? first.getAttribute('data-msg') : '';
+        renderLimit += 80;
+        renderLog(true, keepIdx);
+      });
 
       /* 通话挂断后要刷新这一页（通话层不在路由里） */
       Miya.refreshThread = () => {
@@ -1977,6 +2001,45 @@
         };
         runJob(0);
       }
+    }
+
+    /* 流式每落一条只追加这一行，不再整段聊天记录重排。
+       以前每来一行就 renderLog()，记录一多，DOM 和内存会被反复推高，
+       手机上看着就像页面闪一下重新加载。 */
+    function appendRow(c, m, idx) {
+      if (!m || !document.body.contains(log)) return false;
+      const prev = (c.messages || [])[idx - 1];
+      const holder = document.createElement('div');
+      holder.innerHTML = rowHTML(c, m, idx);
+      const row = holder.firstElementChild;
+      if (!row) return false;
+      const frag = document.createDocumentFragment();
+      if (idx === 0 || (prev && gapMinutes(prev.t, m.t) >= 10)) {
+        const day = document.createElement('div');
+        day.className = 'oq-day';
+        day.textContent = idx === 0 ? '今天' : (m.t || '');
+        frag.appendChild(day);
+      }
+      frag.appendChild(row);
+      log.appendChild(frag);
+      hydrateMedia(row);
+      log.scrollTop = log.scrollHeight;
+      return true;
+    }
+
+    /* 只换最后一颗气泡：回包结束后要补状态/内心，不用把整段记录重排 */
+    function replaceRow(c, m, idx) {
+      if (!m || !document.body.contains(log)) return false;
+      const old = log.querySelector('[data-msg="' + idx + '"]');
+      if (!old) return false;
+      const holder = document.createElement('div');
+      holder.innerHTML = rowHTML(c, m, idx);
+      const row = holder.firstElementChild;
+      if (!row) return false;
+      old.replaceWith(row);
+      hydrateMedia(row);
+      log.scrollTop = log.scrollHeight;
+      return true;
     }
 
     host.querySelector('[data-back]').addEventListener('click', () => {
@@ -3230,12 +3293,15 @@
         const arrS = load();
         const tS = findContact(arrS, id);
         if (!tS) return;
-        tS.messages.push({ from: 'them', type: 'text', text: text, t: nowText(), ts: Date.now() });
+        const msg = { from: 'them', type: 'text', text: text, t: nowText(), ts: Date.now() };
+        tS.messages.push(msg);
         tS.ts = Date.now();
         save(arrS);
         streamed += 1;
-        renderLog();
-        log.scrollTop = log.scrollHeight;
+        if (!appendRow(tS, msg, tS.messages.length - 1)) {
+          renderLog();
+          log.scrollTop = log.scrollHeight;
+        }
       }
 
       /* 流式下也会吐 [表情:名字]：不能把它当普通文字打出来，
@@ -3246,17 +3312,20 @@
         const arrS = load();
         const tS = findContact(arrS, id);
         if (!tS) return;
-        tS.messages.push({
+        const msg = {
           from: 'them', type: 'sticker',
           img: st.src, name: st.name, pack: st.pack,
           stickerId: st.id, meaning: st.meaning || st.name,
           t: nowText(), ts: Date.now()
-        });
+        };
+        tS.messages.push(msg);
         tS.ts = Date.now();
         save(arrS);
         streamed += 1;
-        renderLog();
-        log.scrollTop = log.scrollHeight;
+        if (!appendRow(tS, msg, tS.messages.length - 1)) {
+          renderLog();
+          log.scrollTop = log.scrollHeight;
+        }
       }
 
       function commitMixed(text, preview) {
@@ -3651,6 +3720,7 @@
         if (ALs) Miya.Alive.merge(t0.id, ALs.state);
         const arr3 = load();
         const t3 = findContact(arr3, id);
+        let lastIdx = -1;
         if (t3 && t3.messages.length) {
           for (let i = t3.messages.length - 1; i >= 0; i--) {
             const m3 = t3.messages[i];
@@ -3658,6 +3728,7 @@
               m3.st = (ALs && ALs.panel) || parsed.status || stateChip(ALs);
               m3.inner = (ALs && ALs.inner) || parsed.inner || '';
               m3.think = parsed.think || '';
+              lastIdx = i;
               break;
             }
           }
@@ -3665,7 +3736,7 @@
           save(arr3);
           nudgeDrop(id);
           maybeMemo(id);
-          if (document.body.contains(log)) renderLog();
+          if (lastIdx >= 0 && !replaceRow(t3, t3.messages[lastIdx], lastIdx)) renderLog();
         }
         if (imageScene) await sendThemImage(imageScene, t0.name);
         return;

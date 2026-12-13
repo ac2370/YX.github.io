@@ -85,19 +85,25 @@ function pickCookie(list, name) {
   return '';
 }
 
-/* 解析「MUSIC_U=xxx; __csrf=yyy」这类手贴 Cookie，只留真正需要的几个 */
+/* 解析「MUSIC_U=xxx; __csrf=yyy」这类手贴 Cookie，只留真正需要的几个。
+   兼容三种常见粘贴：整条 Cookie、带「Cookie:」前缀的请求头、只贴 MUSIC_U 的值。 */
 function cleanCookie(raw) {
-  const s = String(raw || '').trim();
+  let s = String(raw || '').trim();
   if (!s) return '';
+  s = s.replace(/^(?:cookie|set-cookie)\s*:\s*/i, '');
+  s = s.replace(/\r?\n+/g, '; ');
+  if (!/MUSIC_U\s*=/i.test(s) && /^[A-Za-z0-9_\-%+/=.]{20,}$/.test(s)) s = 'MUSIC_U=' + s;
   const keep = ['MUSIC_U', '__csrf', 'MUSIC_A', 'NMTID'];
   const out = [];
   s.split(';').forEach(function (part) {
     const t = part.trim();
     if (!t) return;
-    const name = t.split('=')[0];
-    if (keep.indexOf(name) >= 0) out.push(t);
+    const eq = t.indexOf('=');
+    if (eq < 0) return;
+    const name = t.slice(0, eq).trim();
+    const val = t.slice(eq + 1).trim();
+    if (keep.indexOf(name) >= 0) out.push(name + '=' + val);
   });
-  if (!out.length && s.indexOf('=') > 0) return s;
   return out.join('; ');
 }
 

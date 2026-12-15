@@ -252,9 +252,10 @@
   function replySegments(bubbles) {
     const out = [];
     (bubbles || []).forEach((line) => {
+      const clean = stripTimePrefix(line);
       const parts = (window.Miya && Miya.Stickers)
-        ? Miya.Stickers.split(line)
-        : [{ type: 'text', text: String(line == null ? '' : line) }];
+        ? Miya.Stickers.split(clean)
+        : [{ type: 'text', text: String(clean == null ? '' : clean) }];
       parts.forEach((part) => {
         if (part.type === 'sticker') out.push(part);
         else if (part.text && part.text.trim()) out.push({ type: 'text', text: part.text.trim() });
@@ -449,7 +450,7 @@
       .map((m) => ({
         role: m.from === 'me' ? 'user' : 'assistant',
         content: m.type === 'text'
-          ? (m.text || '')
+          ? stripTimePrefix(m.text || '')
           : m.type === 'sticker'
             ? '（发了一张表情包：' + (m.name || '表情') +
               (m.meaning && m.meaning !== m.name ? '，意思是：' + m.meaning : '') + '）'
@@ -580,6 +581,15 @@
       || /^[\[【](?:好感度|占有欲|焦虑值|倦怠值)[\]】]?\s*[：:]/.test(s);
   }
 
+  /* 模型有时会照着历史里的时间标注，把「[今天 19:03]」也写进回复。
+     新回包由 world.js 的清理规则剥掉；这里负责把旧记录和显示层兜底。 */
+  function stripTimePrefix(s) {
+    return String(s == null ? '' : s).replace(
+      /^[ \t]*[\[【](?:今天|昨天|前天|[0-9]+[ \t]*天前|[0-9]{1,2}月[0-9]{1,2}日)[ \t]+[0-9]{1,2}:[0-9]{2}[\]】][ \t]*/gm,
+      ''
+    ).trim();
+  }
+
   /* 把旧记录里的状态行并到前一条 TA 消息上，再把这些原始行删掉。
      只处理 from:them 的整行标记，不动对方正常说的话。 */
   function scrubLegacyMeta(t) {
@@ -588,6 +598,10 @@
     const out = [];
     let changed = false;
     list.forEach((m) => {
+      if (m && m.from === 'them' && typeof m.text === 'string') {
+        const clean = stripTimePrefix(m.text);
+        if (clean !== m.text) { m.text = clean; changed = true; }
+      }
       if (!isRawMetaMsg(m)) { out.push(m); return; }
       const s = String(m.text || '').trim();
       let prev = null;
@@ -615,7 +629,7 @@
   /* 一条消息压成一句话，摘要和旁白都用它 */
   function briefOf(m) {
     if (!m) return '';
-    if (m.type === 'text') return m.text || '';
+    if (m.type === 'text') return stripTimePrefix(m.text || '');
     if (m.type === 'voice') return '[语音]';
     if (m.type === 'image') return '[图片]';
     if (m.type === 'sticker') return '[表情:' + (m.name || '表情') + ']';
@@ -2761,7 +2775,7 @@
       else if (m.type === 'file') body = '<span class="oq-mp-mini">' + esc(m.name) + '</span>';
       else if (m.type === 'red') body = '<span class="oq-mp-mini">红包 ¥' + esc(m.amount) + '</span>';
       else if (m.type === 'location') body = '<span class="oq-mp-mini">位置 ' + esc(m.place) + '</span>';
-      else body = esc(m.text || '');
+      else body = esc(stripTimePrefix(m.text || ''));
       return '<div class="oq-mp-row ' + (mine ? 'me' : 'them') + '"><div class="oq-mp-bubble">' + body + '</div></div>';
     }
 
@@ -4982,7 +4996,7 @@
       const q = m.quote
         ? '<div class="oq-quote"><b>' + esc(m.quote.name) + '</b><span>' + esc(m.quote.text) + '</span></div>'
         : '';
-      inner = textBubbleHTML(m.text, q, en, bubbleNow());
+      inner = textBubbleHTML(stripTimePrefix(m.text), q, en, bubbleNow());
     }
 
     /* 思维链挂在气泡上方，默认折叠，不占正文位置。全局关掉就不出按钮 */

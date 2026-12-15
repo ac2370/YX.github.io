@@ -174,6 +174,8 @@
 
 知道此刻大致时段、星期、距上一条消息过了多久；精神状态、回复速度、话题内容符合这个时间。
 
+历史记录里每条前面的「[今天 19:03]」只是系统给你的时间标注，不是对话内容。你回复时绝对不要写时间戳、日期或方括号前缀，直接写要说的话。
+
 不机械报时；不把“夜深”直接等于“睡觉”；不臆想对方的物理状态。
 
 不反复催睡、催吃、催回家；但季疏影会管作息，这是人设：只在有具体由头时管——考前、低电量、熬夜到很晚、没吃饭、身体不舒服；说一次，不连环问。
@@ -314,6 +316,7 @@
      find 里的 {{char}} 会替换成当前角色名。 */
   const DEFAULT_REGEX = [
     { id: 'rx_prefix', name: '去掉「角色名：」前缀', on: true, find: '^\\s*[\\[【]?{{char}}[\\]】]?\\s*[:：]\\s*', flags: 'gm', repl: '' },
+    { id: 'rx_time', name: '去掉消息时间前缀', on: true, find: '^\\s*[\\[【](?:今天|昨天|前天|[0-9]+\\s*天前|[0-9]{1,2}月[0-9]{1,2}日)\\s+[0-9]{1,2}:[0-9]{2}[\\]】]\\s*', flags: 'gm', repl: '' },
     { id: 'rx_side', name: '删掉整行括号旁白', on: true, find: '^\\s*[（(][^）)\\n]{1,40}[）)]\\s*$', flags: 'gm', repl: '' },
     { id: 'rx_act', name: '删掉 *动作* 描写', on: true, find: '\\*[^*\\n]{1,30}\\*', flags: 'g', repl: '' },
     { id: 'rx_md', name: '去掉 markdown 星号', on: true, find: '\\*\\*|__', flags: 'g', repl: '' },
@@ -829,15 +832,19 @@
       if (text) sysParts.push(text);
     });
 
-    /* 最后几条带上「这条是几点发的」：隔了四个小时才回、凌晨三点还在聊，
+    /* 最后几条的用户消息带上「这条是几点发的」：隔了四个小时才回、凌晨三点还在聊，
        这些都写在字面上，模型才接得住。再往前的历史不加，省 token。
+       只标用户消息，不标 TA 自己的历史回复——两边都标，模型会照着格式
+       给自己的回复也加一个「[今天 19:03]」。
        顺便把 ts 之类的前端字段剥掉，发给上游的只有 role / content。 */
     const TAIL = 8;
     const head = history.slice(0, Math.max(0, history.length - TAIL))
       .map((m) => ({ role: m.role, content: m.content }));
     const tail = history.slice(-TAIL).map((m) => {
       const body = { role: m.role, content: m.content };
-      if (m && m.ts) body.content = '[' + stampText(m.ts, tz) + '] ' + (m.content || '');
+      if (m && m.ts && m.role === 'user') {
+        body.content = '[' + stampText(m.ts, tz) + '] ' + (m.content || '');
+      }
       return body;
     });
 

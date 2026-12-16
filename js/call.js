@@ -387,7 +387,7 @@
     if (!call) return;
     clearTimeout(call.autoTimer);
     if (call.auto === false) return;
-    const span = Math.max(6, call.autoMax - call.autoMin);
+    const span = Math.max(0, call.autoMax - call.autoMin);
     const wait = (call.autoMin + Math.random() * span) * 1000;
     call.autoTimer = setTimeout(() => {
       if (!call || call.phase !== 'idle') return;
@@ -507,8 +507,10 @@
       autoTimer: null,
       auto: c.callAuto !== false,
       rate: typeof c.callRate === 'number' ? c.callRate : 1,
-      autoMin: typeof c.callAutoMin === 'number' ? c.callAutoMin : 18,
-      autoMax: typeof c.callAutoMax === 'number' ? c.callAutoMax : 40,
+      /* 通话里 TA 主动开口的间隔：1～2 分钟之间随机。
+         每次 schedule() 都会重新抽一次，不会固定卡在同一秒。 */
+      autoMin: 60,
+      autoMax: 120,
       layer: layer,
       dom: {
         bg: layer.querySelector('.cl-bg'),

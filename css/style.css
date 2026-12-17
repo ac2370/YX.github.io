@@ -6750,7 +6750,8 @@ padding:12px 0 12px 12px;
 .th-item-more svg{width:16px;height:16px;}
 .th-item-more:active{opacity:.5;}
 
-.th-new-wrap{padding:18px 0 0;}
+.th-new-wrap{padding:10px 0 0;}
+.th-new-wrap .th-foot{margin-top:10px;}
 .th-new{
   display:flex;align-items:center;justify-content:center;gap:8px;width:100%;
   padding:13px;border:1px solid #e4e4e8;border-radius:12px;

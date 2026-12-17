@@ -615,6 +615,18 @@
       '<p class="st-note">聊天请求经 Netlify Function 转发，密钥只随这一次请求走，不写进仓库。</p>',
       '<p class="st-note">要看图，对话模型本身必须支持图片输入（vision），比如 gpt-4o、GLM-4V、Qwen-VL；纯文本模型会自动退回文字。</p>',
 
+      '<p class="st-group">记忆向量</p>',
+      '<div class="st-card">',
+      '  <div class="setting-field">',
+      '    <span class="setting-field-head"><span class="setting-name">向量模型</span></span>',
+      '    <input class="setting-input" type="text" data-field="embed.model"',
+      '      value="' + esc((Miya.api.get('embed') || {}).model || '') + '"',
+      '      placeholder="text-embedding-3-small / doubao-embedding"',
+      '      autocomplete="off" autocapitalize="off" spellcheck="false">',
+      '    <span class="setting-desc">填了才启用；地址和密钥沿用上面的对话接口。留空就只用词面召回，不影响聊天。</span>',
+      '  </div>',
+      '</div>',
+
       '<p class="st-group">采样</p>',
       '<div class="st-card">',
       rangeHTML('preset:temperature', '温度', '越高越活泼，越低越稳。默认 0.9',

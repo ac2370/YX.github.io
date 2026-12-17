@@ -79,6 +79,96 @@
     return (window.Miya && Miya.MemoryStore) ? Miya.MemoryStore : null;
   }
 
+  /* ============ 向量：和对话共用地址/密钥，模型单独填 ============ */
+  function embedCfg() {
+    var chat = (Miya.api && Miya.api.get) ? (Miya.api.get('chat') || {}) : {};
+    var emb = (Miya.api && Miya.api.get) ? (Miya.api.get('embed') || {}) : {};
+    var base = String(emb.baseUrl || chat.baseUrl || '').replace(/\/+$/, '').trim();
+    var key = String(emb.apiKey || chat.apiKey || '').trim();
+    var model = String(emb.model || '').trim();
+    return { base: base, key: key, model: model, on: !!(base && key && model) };
+  }
+
+  function cosine(a, b) {
+    if (!Array.isArray(a) || !Array.isArray(b) || !a.length || a.length !== b.length) return 0;
+    var dot = 0, na = 0, nb = 0;
+    for (var i = 0; i < a.length; i++) {
+      var x = Number(a[i]) || 0, y = Number(b[i]) || 0;
+      dot += x * y; na += x * x; nb += y * y;
+    }
+    if (!na || !nb) return 0;
+    return dot / (Math.sqrt(na) * Math.sqrt(nb));
+  }
+
+  /* 文本 → 向量。失败/超时返回 null，调用方一律回退词面召回。 */
+  function embedTexts(texts, timeoutMs) {
+    var cfg = embedCfg();
+    if (!cfg.on) return Promise.resolve(null);
+    var list = (Array.isArray(texts) ? texts : [texts]).map(function (x) {
+      return String(x == null ? '' : x).trim().slice(0, 2000);
+    });
+    if (!list.length || list.some(function (x) { return !x; })) return Promise.resolve(null);
+
+    var ctrl = new AbortController();
+    var timer = setTimeout(function () { ctrl.abort(); }, timeoutMs || 12000);
+    return fetch('/.netlify/functions/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'embed',
+        input: list,
+        api: { baseUrl: cfg.base, apiKey: cfg.key, model: cfg.model }
+      }),
+      signal: ctrl.signal
+    }).then(function (r) { return r.json(); }).then(function (j) {
+      clearTimeout(timer);
+      if (!j || j.error || !Array.isArray(j.vectors) || j.vectors.length !== list.length) return null;
+      return j.vectors;
+    }).catch(function () {
+      clearTimeout(timer);
+      return null;
+    });
+  }
+
+  function roundVec(v) {
+    var out = [];
+    for (var i = 0; i < v.length; i++) out.push(Math.round((Number(v[i]) || 0) * 10000) / 10000);
+    return out;
+  }
+
+  /* 把还没有向量的记忆补上。ids 为空就补这个联系人所有缺向量的单元。
+     这是后台任务，失败静默；下次聊天/日结还会再试。 */
+  function vectorize(contactId, ids) {
+    var S = store();
+    var cfg = embedCfg();
+    if (!S || !cfg.on) return Promise.resolve(false);
+    return S.list(contactId, {}).then(function (all) {
+      var pick = (all || []).filter(function (u) {
+        if (!u || !u.text) return false;
+        if (ids && ids.indexOf(u.id) < 0) return false;
+        return !Array.isArray(u.vec) || u.vec.length === 0 || u.vecModel !== cfg.model;
+      }).slice(0, 24);
+      if (!pick.length) return false;
+      return embedTexts(pick.map(function (u) { return u.text; }), 20000).then(function (vecs) {
+        if (!vecs) return false;
+        var fresh = Object.create(null);
+        pick.forEach(function (u, i) { if (vecs[i] && vecs[i].length) fresh[u.id] = roundVec(vecs[i]); });
+        if (!Object.keys(fresh).length) return false;
+        return S.list(contactId, {}).then(function (latest) {
+          var updates = [];
+          (latest || []).forEach(function (u) {
+            if (!fresh[u.id]) return;
+            u.vec = fresh[u.id];
+            u.vecModel = cfg.model;
+            updates.push(u);
+          });
+          return updates.length ? S.bulkPut(updates).then(function () { return true; }) : false;
+        });
+      });
+    }).catch(function () { return false; });
+  }
+
+
   function hash32(s) {
     var h = 2166136261;
     s = String(s || '');
@@ -275,7 +365,13 @@
       }).then(function () {
         syncFactsToContact(contactId, cleanCores);
         return S.metaSet('lastDay:' + contactId, day);
-      }).then(function () { return true; });
+      }).then(function () {
+        /* 向量放后台补，不拖慢日记落库；失败下次再试 */
+        try {
+          setTimeout(function () { vectorize(contactId, writes.map(function (u) { return u.id; })); }, 1200);
+        } catch (e) {}
+        return true;
+      });
     });
   }
 
@@ -318,47 +414,65 @@
     });
   }
 
-  /* 聊天中途的联想：先词面召回，再顺着 links 扩散一跳。二期换成向量余弦。 */
+  /* 聊天中途的联想：优先向量余弦，失败就用词面 Dice；再顺着 links 扩散一跳。 */
   function recall(contactId, query, opts) {
     opts = opts || {};
     var S = store();
     var q = String(query || '').trim();
     if (!S || !q) return Promise.resolve('');
+
     return S.list(contactId, { kinds: ['daily', 'core', 'openLoop'] }).then(function (all) {
       var now = Date.now();
       var byId = Object.create(null);
       (all || []).forEach(function (u) { if (u && u.id) byId[u.id] = u; });
-      var scored = [];
-      (all || []).forEach(function (u) {
-        if (!u || !u.text) return;
-        if (u.kind === 'openLoop' && u.expiresAt && u.expiresAt < now) return;
-        var sim = overlapScore(q, u.text);
-        if (sim <= 0) return;
-        var age = u.day ? daysBetween(u.day, dayOf(now)) : 7;
-        var rec = Math.max(0, 1 - age / 30);
-        var imp = clampImportance(u.importance) / 5;
-        var score = sim * 0.7 + rec * 0.15 + imp * 0.15;
-        scored.push({ u: u, score: score, direct: true });
-      });
-      scored.sort(function (a, b) { return b.score - a.score; });
-      var seed = scored.slice(0, 3);
-      var picked = seed.slice();
-      var seen = Object.create(null);
-      picked.forEach(function (x) { seen[x.u.id] = 1; });
-      seed.forEach(function (x) {
-        (x.u.links || []).slice(0, 3).forEach(function (lid) {
-          if (seen[lid] || !byId[lid]) return;
-          seen[lid] = 1;
-          picked.push({ u: byId[lid], score: x.score * 0.55, direct: false });
+
+      function rank(qvec, vmodel) {
+        var scored = [];
+        (all || []).forEach(function (u) {
+          if (!u || !u.text) return;
+          if (u.kind === 'openLoop' && u.expiresAt && u.expiresAt < now) return;
+          var lex = overlapScore(q, u.text);
+          var sim = lex;
+          if (qvec && Array.isArray(u.vec) && u.vec.length && (!vmodel || u.vecModel === vmodel)) {
+            var cos = cosine(qvec, u.vec);
+            if (cos > 0) sim = cos * 0.65 + lex * 0.35;
+          }
+          if (sim <= 0) return;
+          var age = u.day ? daysBetween(u.day, dayOf(now)) : 7;
+          var rec = Math.max(0, 1 - age / 30);
+          var imp = clampImportance(u.importance) / 5;
+          var score = sim * 0.7 + rec * 0.15 + imp * 0.15;
+          scored.push({ u: u, score: score, direct: true });
         });
-      });
-      picked = picked.filter(function (x) { return x.score >= (opts.minScore || 0.12); })
-        .sort(function (a, b) { return b.score - a.score; }).slice(0, opts.limit || 3);
-      if (!picked.length) return '';
-      var lines = ['【可能相关的记忆】'];
-      picked.forEach(function (x) { lines.push('· ' + clip(x.u.text, 80)); });
-      lines.push('（只是背景，不要主动复述；不相关就忽略。）');
-      return lines.join('\n');
+        scored.sort(function (a, b) { return b.score - a.score; });
+
+        var seed = scored.slice(0, 3);
+        var picked = seed.slice();
+        var seen = Object.create(null);
+        picked.forEach(function (x) { seen[x.u.id] = 1; });
+        seed.forEach(function (x) {
+          (x.u.links || []).slice(0, 3).forEach(function (lid) {
+            if (seen[lid] || !byId[lid]) return;
+            seen[lid] = 1;
+            picked.push({ u: byId[lid], score: x.score * 0.55, direct: false });
+          });
+        });
+        picked = picked.filter(function (x) { return x.score >= (opts.minScore || 0.12); })
+          .sort(function (a, b) { return b.score - a.score; }).slice(0, opts.limit || 3);
+        if (!picked.length) return '';
+        var lines = ['【可能相关的记忆】'];
+        picked.forEach(function (x) { lines.push('· ' + clip(x.u.text, 80)); });
+        lines.push('（只是背景，不要主动复述；不相关就忽略。）');
+        return lines.join('\n');
+      }
+
+      var lexical = rank(null);
+      var vcfg = embedCfg();
+      if (!vcfg.on) return lexical;
+      return embedTexts([q], 900).then(function (qv) {
+        if (!qv || !qv[0]) return lexical;
+        return rank(qv[0], vcfg.model);
+      }).catch(function () { return lexical; });
     });
   }
 
@@ -611,7 +725,7 @@
 
   /* ========================= 对外 ========================= */
   Miya.Memory = {
-    version: 1,
+    version: 2,
     LIM: LIM,
 
     /* 联系人身上的记忆体 */
@@ -686,6 +800,8 @@
     writeDay: writeDay,
     briefing: briefing,
     recall: recall,
+    vectorize: vectorize,
+    embedCfg: embedCfg,
     units: function (id, opts) {
       var S = store();
       return S ? S.list(id, opts || {}) : Promise.resolve([]);

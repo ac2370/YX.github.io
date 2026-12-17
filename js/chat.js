@@ -744,8 +744,42 @@
     return o;
   }
 
-  const load = () => (Miya.store.get(KEY, []) || []).map(normalizeContact);
-  const save = (list) => Miya.store.set(KEY, list);
+  /* localStorage 只有 5MB 左右。聊天记录、图片、语音都塞在里面时，
+     setItem 会直接抛配额错误，旧代码却只 console.warn，然后 renderLog()
+     又从 localStorage 读回旧数据——刚发的那条就被“吃”掉了。
+     这里做两件事：写失败时把最新列表留在内存里继续显示，并自动把
+     历史图片/语音搬到 IndexedDB，腾出空间后再落盘。 */
+  let volatileContacts = null;
+  let quotaToastAt = 0;
+  let mediaCompactStarted = false;
+
+  function warnQuotaOnce() {
+    if (Date.now() - quotaToastAt < 15000) return;
+    quotaToastAt = Date.now();
+    try {
+      Miya.toast('本地存储满了：这条先留在页面里，别刷新；正在清理旧图片/语音');
+    } catch (e) {}
+  }
+
+  const load = () => {
+    if (volatileContacts) return volatileContacts;
+    return (Miya.store.get(KEY, []) || []).map(normalizeContact);
+  };
+
+  const save = (list) => {
+    const ok = Miya.store.set(KEY, list);
+    if (ok) {
+      volatileContacts = null;
+      return true;
+    }
+    volatileContacts = list;
+    warnQuotaOnce();
+    if (!mediaCompactStarted) {
+      mediaCompactStarted = true;
+      Promise.resolve().then(() => compactLegacyMedia()).catch(() => {});
+    }
+    return false;
+  };
   const findContact = (list, id) => list.filter((c) => c.id === id)[0];
 
   /* 可搜索到的人。
@@ -1245,6 +1279,43 @@
       tx.onerror = () => reject(tx.error || new Error('idb_write_failed'));
       tx.onabort = () => reject(tx.error || new Error('idb_write_aborted'));
     }));
+  }
+
+  /* localStorage 只留消息元数据，历史里的 base64 图片/语音/文件/自定义表情
+     搬到 IndexedDB。只处理 data: 开头的内容，远程 URL 不动。
+     一条一条搬，避免一次性把几十张图读进内存。 */
+  async function compactLegacyMedia() {
+    const arr = load();
+    const jobs = [];
+    arr.forEach((t) => {
+      (t.messages || []).forEach((m) => {
+        if (!m) return;
+        if (m.type === 'image' && !m.imgId && typeof m.img === 'string' && /^data:image\//i.test(m.img)) {
+          jobs.push({ m: m, field: 'imgId', drop: 'img', data: m.img });
+        } else if (m.type === 'voice' && !m.audioId && typeof m.audio === 'string' && /^data:audio\//i.test(m.audio)) {
+          jobs.push({ m: m, field: 'audioId', drop: 'audio', data: m.audio });
+        } else if (m.type === 'sticker' && !m.stickerImgId && typeof m.img === 'string' && /^data:image\//i.test(m.img)) {
+          jobs.push({ m: m, field: 'stickerImgId', drop: 'img', data: m.img });
+        } else if (m.type === 'file' && !m.dataId && typeof m.data === 'string' && /^data:/i.test(m.data)) {
+          jobs.push({ m: m, field: 'dataId', drop: 'data', data: m.data });
+        }
+      });
+    });
+    if (!jobs.length) return false;
+    let changed = false;
+    for (const job of jobs) {
+      try {
+        const id = 'mig_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+        await mediaPut(id, job.data);
+        job.m[job.field] = id;
+        delete job.m[job.drop];
+        changed = true;
+      } catch (e) {
+        /* 单条搬失败就保留原样，下次还有机会 */
+      }
+    }
+    if (changed) save(arr);
+    return changed;
   }
   function hydrateMedia(rootEl) {
     if (!rootEl) return;
@@ -2528,11 +2599,22 @@
       if (f.size > 2 * 1024 * 1024) { Miya.toast('文件超过 2MB，浏览器里存不下'); return; }
       const fr = new FileReader();
       fr.onload = () => {
-        commit((t) => t.messages.push({
-          from: 'me', type: 'file',
-          name: f.name, size: f.size, mime: f.type || '',
-          data: fr.result, t: nowText(), ts: Date.now()
-        }));
+        const src = String(fr.result || '');
+        const id2 = 'file_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+        /* 文件也走 IndexedDB，localStorage 只留文件名和大小 */
+        mediaPut(id2, src).then(() => {
+          commit((t) => t.messages.push({
+            from: 'me', type: 'file',
+            name: f.name, size: f.size, mime: f.type || '',
+            dataId: id2, t: nowText(), ts: Date.now()
+          }));
+        }).catch(() => {
+          commit((t) => t.messages.push({
+            from: 'me', type: 'file',
+            name: f.name, size: f.size, mime: f.type || '',
+            data: src, t: nowText(), ts: Date.now()
+          }));
+        });
       };
       fr.onerror = () => Miya.toast('这个文件读不出来');
       fr.readAsDataURL(f);
@@ -2918,7 +3000,14 @@
         if (!blob.size) { Miya.toast('这段没录到声音'); return; }
         const fr = new FileReader();
         fr.onload = () => {
-          commit((t) => t.messages.push({ from: 'me', type: 'voice', dur: dur, audio: fr.result, t: nowText(), ts: Date.now() }));
+          const src = String(fr.result || '');
+          const id2 = 'aud_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
+          /* 语音也走 IndexedDB，别把整段 base64 塞进 localStorage */
+          mediaPut(id2, src).then(() => {
+            commit((t) => t.messages.push({ from: 'me', type: 'voice', dur: dur, audioId: id2, t: nowText(), ts: Date.now() }));
+          }).catch(() => {
+            commit((t) => t.messages.push({ from: 'me', type: 'voice', dur: dur, audio: src, t: nowText(), ts: Date.now() }));
+          });
         };
         fr.readAsDataURL(blob);
       };
@@ -3335,6 +3424,7 @@
       const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
       const messages = buildFor(t0, memoHistory(t0, budget));
       appendRecallRule(t0, messages);
+      await appendMemoryBriefing(t0, messages);
       const toolNote = bridgeToolNote();
       if (toolNote && messages[0] && messages[0].role === 'system') {
         messages[0].content += toolNote;
@@ -3877,12 +3967,17 @@
         const tt = findContact(load(), id);
         const idx = parseInt(play.dataset.play, 10);
         const mm = tt && tt.messages && tt.messages[idx];
-        if (mm && mm.audio) {
+        const start = (src) => {
+          if (!src) { Miya.toast('这段放不出来'); return; }
           try {
             if (playing) { playing.pause(); playing = null; }
-            playing = new Audio(mm.audio);
+            playing = new Audio(src);
             playing.play().catch(() => Miya.toast('这段放不出来'));
           } catch (err) { Miya.toast('这段放不出来'); }
+        };
+        if (mm && mm.audio) start(mm.audio);
+        else if (mm && mm.audioId) {
+          mediaGet(mm.audioId).then(start).catch(() => Miya.toast('这段语音没存下来'));
         }
         return;
       }
@@ -3895,15 +3990,18 @@
       if (fileEl) {
         const tt = findContact(load(), id);
         const fm = tt && tt.messages && tt.messages[parseInt(fileEl.dataset.file, 10)];
-        if (fm && fm.data) {
+        const saveFile = (src) => {
+          if (!src) { Miya.toast('这个文件没存下来'); return; }
           const a = document.createElement('a');
-          a.href = fm.data;
+          a.href = src;
           a.download = fm.name || 'file';
           document.body.appendChild(a);
           a.click();
           a.remove();
           Miya.toast('已另存一份');
-        }
+        };
+        if (fm && fm.data) saveFile(fm.data);
+        else if (fm && fm.dataId) mediaGet(fm.dataId).then(saveFile).catch(() => Miya.toast('这个文件没存下来'));
         return;
       }
 
@@ -4938,9 +5036,10 @@
 
     let inner = '';
     if (m.type === 'voice') {
+      const hasAudio = !!(m.audio || m.audioId);
       inner = [
-        '<div class="oq-bubble is-voice' + (m.audio ? ' has-audio' : '') + '" data-voice="' + esc(m.dur) + '"' +
-          (m.audio ? ' data-play="' + (idx == null ? '' : idx) + '"' : '') +
+        '<div class="oq-bubble is-voice' + (hasAudio ? ' has-audio' : '') + '" data-voice="' + esc(m.dur) + '"' +
+          (hasAudio ? ' data-play="' + (idx == null ? '' : idx) + '"' : '') +
           ' style="min-width:' + Math.min(200, 90 + (m.dur || 0) * 5) + 'px">',
         '  <span class="oq-wave">' + '<i></i>'.repeat(6) + '</span>',
         '  <span class="oq-dur">' + esc(m.dur) + '"</span>',
@@ -4951,8 +5050,10 @@
       inner = '<div class="oq-bubble is-img"><img src="' + esc(m.img || ph) + '"' +
         (m.imgId ? ' data-media="' + esc(m.imgId) + '"' : '') + ' alt=""></div>';
     } else if (m.type === 'sticker') {
-      inner = '<div class="oq-bubble is-stk"><img src="' + esc(m.img || '') + '" alt="' + esc(m.name || '表情') +
-        '" title="' + esc(m.name || '表情') + '"></div>';
+      const ph = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+      inner = '<div class="oq-bubble is-stk"><img src="' + esc(m.img || ph) + '"' +
+        (m.stickerImgId ? ' data-media="' + esc(m.stickerImgId) + '"' : '') +
+        ' alt="' + esc(m.name || '表情') + '" title="' + esc(m.name || '表情') + '"></div>';
     } else if (m.type === 'file') {
       inner = [
         '<div class="oq-bubble is-file" data-file="' + (idx == null ? '' : idx) + '">',
@@ -5155,6 +5256,58 @@
       role: 'system',
       content: String(messages[0].content || '') + '\n\n' + memText
     };
+    return messages;
+  }
+
+  /* 记忆库：briefing 每天只进一次，recall 只跟当前这句话相关时才进。
+     都在请求前算，超时就跳过，不拖慢正常回复。 */
+  function withMemoryTimeout(p, ms, fallback) {
+    return Promise.race([
+      Promise.resolve(p).catch(function () { return fallback; }),
+      new Promise(function (res) { setTimeout(function () { res(fallback); }, ms); })
+    ]);
+  }
+
+  function lastUserTextOf(c) {
+    const list = (c && c.messages) || [];
+    for (let i = list.length - 1; i >= 0; i--) {
+      const m = list[i];
+      if (m && m.from === 'me' && m.type === 'text' && String(m.text || '').trim()) return String(m.text);
+    }
+    return '';
+  }
+
+  async function appendMemoryBriefing(c, messages) {
+    if (!c || !messages || !messages.length) return messages;
+    if (!window.Miya || !Miya.Memory) return messages;
+    if (!messages[0] || messages[0].role !== 'system') {
+      messages.unshift({ role: 'system', content: '' });
+    }
+    const brief = await withMemoryTimeout(
+      (Miya.Memory && Miya.Memory.briefing) ? Miya.Memory.briefing(c.id) : '',
+      900, ''
+    );
+    if (brief) {
+      messages[0] = {
+        role: 'system',
+        content: String(messages[0].content || '') +
+          '\n\n' + String(brief).trim() +
+          '\n（这些是背景，不要逐条复述，只在相关时自然带出来。）'
+      };
+    }
+    const q = lastUserTextOf(c);
+    if (q) {
+      const rel = await withMemoryTimeout(
+        (Miya.Memory && Miya.Memory.recall) ? Miya.Memory.recall(c.id, q, { limit: 3 }) : '',
+        700, ''
+      );
+      if (rel) {
+        messages[0] = {
+          role: 'system',
+          content: String(messages[0].content || '') + '\n\n' + String(rel).trim()
+        };
+      }
+    }
     return messages;
   }
 

@@ -8193,14 +8193,14 @@ html:not(.is-night) .oq-thread.is-wall{
 }
 /* 浅色模式只留一点很淡的白色渐隐，不压暗图 */
 html:not(.is-night) .oq-thread.is-wall::after{
-  background:linear-gradient(180deg,rgba(255,255,255,.18) 0%,rgba(255,255,255,0) 26%,rgba(255,255,255,0) 64%,rgba(255,255,255,.24) 100%);
+  background:linear-gradient(180deg,rgba(255,255,255,.18) 0%,rgba(255,255,255,0) 11.5%,rgba(255,255,255,0) 64%,rgba(255,255,255,.24) 100%);
 }
 
 /* ---- 上下毛玻璃渐隐：父层做 mask，子层做 backdrop-filter ---- */
 .oq-sct{position:absolute;left:0;right:0;z-index:3;pointer-events:none}
-.oq-sct-t{top:0;height:186px;
-  -webkit-mask-image:linear-gradient(180deg,#000 0%,#000 54%,transparent 100%);
-  mask-image:linear-gradient(180deg,#000 0%,#000 54%,transparent 100%);}
+.oq-sct-t{top:0;height:104px;
+  -webkit-mask-image:linear-gradient(180deg,#000 0%,#000 60%,transparent 100%);
+  mask-image:linear-gradient(180deg,#000 0%,#000 60%,transparent 100%);}
 .oq-sct-b{bottom:0;height:140px;
   -webkit-mask-image:linear-gradient(180deg,transparent 0%,#000 46%,#000 100%);
   mask-image:linear-gradient(180deg,transparent 0%,#000 46%,#000 100%);}
@@ -8235,7 +8235,7 @@ html:not(.is-night) .oq-thread.is-wall .oq-sct-b .oq-sct-tint{
 }
 
 /* ---- 顶栏：左返回胶囊 · 中间头像+名字胶囊 · 右通话 ---- */
-.oq-thd{position:absolute;top:0;left:0;right:0;height:116px;z-index:6;pointer-events:none;}
+.oq-thd{position:absolute;top:0;left:0;right:0;height:104px;z-index:6;pointer-events:none;}
 .oq-thd-back{
   position:absolute;top:14px;left:12px;
   width:38px;height:38px;padding:0;border-radius:50%;
@@ -8252,13 +8252,13 @@ html:not(.is-night) .oq-thread.is-wall .oq-sct-b .oq-sct-tint{
   max-width:190px;pointer-events:auto;cursor:pointer;
 }
 .oq-thd-ava{
-  width:56px;height:56px;margin-top:8px;font-size:calc(var(--font-scale) * 15px);
+  width:56px;height:56px;margin-top:4px;font-size:calc(var(--font-scale) * 15px);
   box-shadow:0 2px 8px rgba(0,0,0,.1),0 0 0 .5px rgba(255,255,255,.6);
 }
 .oq-thd-name{
-  margin-top:6px;height:26px;max-width:190px;
+  margin-top:4px;height:24px;max-width:190px;
   display:inline-flex;align-items:center;gap:5px;
-  padding:0 22px 0 12px;border-radius:13px;
+  padding:0 22px 0 12px;border-radius:12px;
   background-color:var(--sk-cap);border:1px solid var(--sk-line);box-shadow:var(--sk-shadow);
   -webkit-backdrop-filter:blur(8px) saturate(180%);backdrop-filter:blur(8px) saturate(180%);
   color:var(--sk-ink);font-size:calc(var(--font-scale) * 13.5px);font-weight:600;letter-spacing:.2px;
@@ -8294,7 +8294,7 @@ html:not(.is-night) .oq-thread.is-wall .oq-thd-name{
   position:relative;z-index:2;
   flex:1;min-height:0;
   display:flex;flex-direction:column;gap:3px;
-  padding:120px 12px 10px;
+  padding:108px 12px 10px;
   overflow-y:auto;overflow-x:hidden;
   background:transparent;
   scrollbar-width:none;

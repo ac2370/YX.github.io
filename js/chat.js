@@ -5283,30 +5283,39 @@
     if (!messages[0] || messages[0].role !== 'system') {
       messages.unshift({ role: 'system', content: '' });
     }
-    const brief = await withMemoryTimeout(
+    /* 老记忆可能还没有向量，顺手在后台补齐；不阻塞这一轮 */
+    try {
+      if (Miya.Memory.vectorize) Miya.Memory.vectorize(c.id).catch(function () {});
+    } catch (e) {}
+
+    const q = lastUserTextOf(c);
+    const briefP = withMemoryTimeout(
       (Miya.Memory && Miya.Memory.briefing) ? Miya.Memory.briefing(c.id) : '',
       900, ''
     );
+    const recallP = q ? withMemoryTimeout(
+      (Miya.Memory && Miya.Memory.recall) ? Miya.Memory.recall(c.id, q, { limit: 3 }) : '',
+      1200, ''
+    ) : Promise.resolve('');
+
+    /* 两件事并行算：briefing 900ms、recall 1200ms，最坏多等 1.2 秒，
+       不会再串成 2 秒多。 */
+    const parts = await Promise.all([briefP, recallP]);
+    const brief = String(parts[0] || '').trim();
+    const rel = String(parts[1] || '').trim();
     if (brief) {
       messages[0] = {
         role: 'system',
         content: String(messages[0].content || '') +
-          '\n\n' + String(brief).trim() +
+          '\n\n' + brief +
           '\n（这些是背景，不要逐条复述，只在相关时自然带出来。）'
       };
     }
-    const q = lastUserTextOf(c);
-    if (q) {
-      const rel = await withMemoryTimeout(
-        (Miya.Memory && Miya.Memory.recall) ? Miya.Memory.recall(c.id, q, { limit: 3 }) : '',
-        700, ''
-      );
-      if (rel) {
-        messages[0] = {
-          role: 'system',
-          content: String(messages[0].content || '') + '\n\n' + String(rel).trim()
-        };
-      }
+    if (rel) {
+      messages[0] = {
+        role: 'system',
+        content: String(messages[0].content || '') + '\n\n' + rel
+      };
     }
     return messages;
   }

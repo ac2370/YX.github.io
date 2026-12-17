@@ -23,6 +23,7 @@ const CORS = {
 
 const MAX_TURNS = 40;
 const MAX_CHARS = 6000;
+const MAX_SYSTEM_CHARS = 16000;
 const TIMEOUT_MS = 24000;
 
 function json(statusCode, payload) {
@@ -33,25 +34,51 @@ function json(statusCode, payload) {
   };
 }
 
-/* 入参清洗：裁轮数、裁单条长度、裁总长度，防止把上下文撑爆 */
+/* 入参清洗：裁轮数、裁单条长度、裁总长度，防止把上下文撑爆。
+   system 提示词单独放宽，并且永远保留：它被 2000 字截断后，住户说明书和
+   聊天规则会一起消失，模型就只剩角色卡和历史，容易顺着旧话继续编。 */
 function cleanMessages(list) {
+  const systems = list.filter((m) => m && m.role === 'system');
+  const rest = list.filter((m) => m && m.role !== 'system').slice(-MAX_TURNS);
+  const input = systems.concat(rest);
   const out = [];
-  list.slice(-MAX_TURNS).forEach((m) => {
+  input.forEach((m) => {
     if (!m || typeof m !== 'object') return;
     const role = m.role === 'assistant' || m.role === 'system' ? m.role : 'user';
-    const content = (typeof m.content === 'string' ? m.content : '').slice(0, 2000).trim();
+    const maxLen = role === 'system' ? MAX_SYSTEM_CHARS : 2000;
+
+    if (Array.isArray(m.content)) {
+      const parts = [];
+      m.content.forEach((p) => {
+        if (!p || typeof p !== 'object') return;
+        if (p.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+          parts.push({ type: 'text', text: p.text.slice(0, maxLen) });
+        } else if (p.type === 'image_url' && p.image_url && typeof p.image_url.url === 'string' && p.image_url.url) {
+          parts.push({ type: 'image_url', image_url: { url: p.image_url.url } });
+        }
+      });
+      if (parts.length) out.push({ role: role, content: parts });
+      return;
+    }
+
+    const content = (typeof m.content === 'string' ? m.content : '').slice(0, maxLen).trim();
     if (!content) return;
     out.push({ role: role, content: content });
   });
 
+  /* 字符预算只裁历史，system 永远保留；一张图按 1200 字算 */
+  const systemItems = out.filter((m) => m.role === 'system');
+  const historyItems = out.filter((m) => m.role !== 'system');
   let total = 0;
-  const kept = [];
-  for (let i = out.length - 1; i >= 0; i--) {
-    total += out[i].content.length;
-    if (total > MAX_CHARS) break;
-    kept.unshift(out[i]);
+  const keptHistory = [];
+  for (let i = historyItems.length - 1; i >= 0; i--) {
+    const c = historyItems[i].content;
+    const cost = Array.isArray(c) ? 1200 : c.length;
+    if (total + cost > MAX_CHARS) break;
+    total += cost;
+    keptHistory.unshift(historyItems[i]);
   }
-  return kept;
+  return systemItems.concat(keptHistory);
 }
 
 /* 前端传来的接口配置：只有非空字段才覆盖环境变量 */
@@ -114,6 +141,94 @@ async function listModels(base, key) {
   return json(200, { models: ids, count: ids.length, mode: 'live' });
 }
 
+
+/* ======================= 向量 =======================
+   和对话共用同一套 API 地址 / 密钥，只是模型换成 embedding 模型。
+   失败时返回明确错误，前端自动退回词面召回。 */
+async function handleEmbed(body, api) {
+  if (!api.base || !api.key || !api.model) {
+    return json(200, {
+      error: 'not_configured',
+      mode: 'unconfigured',
+      message: '先填 API 地址、密钥和向量模型'
+    });
+  }
+
+  const raw = body && body.input;
+  let inputs = Array.isArray(raw) ? raw.slice(0, 24) : [raw];
+  inputs = inputs.map(function (x) { return String(x == null ? '' : x).trim().slice(0, 4000); })
+    .filter(function (x) { return !!x; });
+  if (!inputs.length) {
+    return json(400, { error: 'no_input', message: 'input 不能为空' });
+  }
+
+  const url = /\/embeddings$/.test(api.base) ? api.base : api.base + '/embeddings';
+  const ctrl = new AbortController();
+  const timeout = Math.round(Math.min(25000, Math.max(5000, Number(body.timeoutMs) || 18000)));
+  const timer = setTimeout(function () { ctrl.abort(); }, timeout);
+
+  let res;
+  let data = null;
+  let rawText = '';
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + api.key
+      },
+      body: JSON.stringify({ model: api.model, input: inputs }),
+      signal: ctrl.signal
+    });
+    rawText = await res.text().catch(function () { return ''; });
+    try { data = rawText ? JSON.parse(rawText) : null; } catch (e) { data = null; }
+  } catch (err) {
+    clearTimeout(timer);
+    const aborted = err && err.name === 'AbortError';
+    return json(504, {
+      error: aborted ? 'timeout' : 'upstream_unreachable',
+      message: (aborted ? '向量接口超时' : String((err && err.message) || err)).slice(0, 200)
+    });
+  }
+  clearTimeout(timer);
+
+  if (!res.ok) {
+    let detail = '';
+    if (data && data.error) detail = data.error.message || JSON.stringify(data.error);
+    else if (rawText) detail = /^</.test(rawText) ? '上游返回了 HTML（多半是网关或中转站出错）' : rawText;
+    detail = String(detail || '上游没给原因').replace(/\s+/g, ' ').slice(0, 240);
+    return json(502, {
+      error: 'upstream_error',
+      status: res.status,
+      message: 'HTTP ' + res.status + ' · ' + detail
+    });
+  }
+
+  const rows = (data && Array.isArray(data.data)) ? data.data.slice() : [];
+  rows.sort(function (a, b) {
+    return (Number(a && a.index) || 0) - (Number(b && b.index) || 0);
+  });
+  const vectors = rows.map(function (x) {
+    if (Array.isArray(x)) return x;
+    return x && Array.isArray(x.embedding) ? x.embedding : null;
+  }).filter(function (v) {
+    return Array.isArray(v) && v.length > 0 && v.every(function (n) { return typeof n === 'number' && isFinite(n); });
+  });
+
+  if (vectors.length !== inputs.length) {
+    return json(502, {
+      error: 'bad_vectors',
+      message: '向量数量和输入数量对不上（' + vectors.length + '/' + inputs.length + '）'
+    });
+  }
+
+  return json(200, {
+    vectors: vectors,
+    model: api.model,
+    dims: vectors[0].length
+  });
+}
+
 exports.handler = async (event) => {
   if (event.httpMethod === 'OPTIONS') {
     return { statusCode: 204, headers: CORS, body: '' };
@@ -130,6 +245,9 @@ exports.handler = async (event) => {
   }
 
   const api = resolveApi(body);
+
+  /* ---- 向量 ---- */
+  if (body.action === 'embed') return handleEmbed(body, api);
 
   /* ---- 拉模型 ---- */
   if (body.action === 'models') {
@@ -250,6 +368,9 @@ exports.handler = async (event) => {
 
   return json(200, {
     reply: reply.trim(),
+    /* 把「为什么停」带回去：length = 撞了 max_tokens 被切断，
+       前端（尤其剧场这种长文）可以据此自动续写。 */
+    finish: String((choice && choice.finish_reason) || ''),
     mode: api.custom ? 'custom' : 'live',
     model: api.model
   });

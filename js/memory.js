@@ -62,6 +62,306 @@
     return clip(s, n || 46);
   }
 
+  /* 保留换行的截断：briefing 是多行块，不能用 clip 把换行压成空格 */
+  function clipBlock(s, n) {
+    var t = String(s == null ? '' : s).replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    return t.length > n ? t.slice(0, n) + '…' : t;
+  }
+
+  /* ========================= 记忆单元（IndexedDB） =========================
+     daily：一天一句
+     core：稳定事实 / 喜好 / 雷区 / 承诺
+     openLoop：没说完、还没结果的事
+     聊天流水仍然归聊天模块，这里只存“提炼后的记忆”。 */
+  var DAY_MS = 86400000;
+
+  function store() {
+    return (window.Miya && Miya.MemoryStore) ? Miya.MemoryStore : null;
+  }
+
+  function hash32(s) {
+    var h = 2166136261;
+    s = String(s || '');
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  function normKey(s) {
+    return String(s == null ? '' : s).toLowerCase()
+      .replace(/[，。！？、；：,.!?;:"'“”‘’（）()\[\]【】]/g, '')
+      .replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+
+  function unitId(contactId, kind, key) {
+    return kind + ':' + contactId + ':' + hash32(normKey(key));
+  }
+
+  function clampImportance(n) {
+    n = Number(n);
+    if (!isFinite(n)) n = 3;
+    return Math.max(1, Math.min(5, Math.round(n)));
+  }
+
+  /* 中文没有空格，用二字切分 + 英文单词，足够做第一版相关性判断。
+     二期接 embedding 时，只替换 tokens/score 这一层，不动数据结构。 */
+  function tokens(text) {
+    var s = String(text || '').toLowerCase();
+    var out = Object.create(null);
+    (s.match(/[a-z0-9_]{2,}/g) || []).forEach(function (w) { out[w] = 1; });
+    var han = s.replace(/[^\u4e00-\u9fa5]/g, ' ');
+    han.split(/\s+/).forEach(function (seg) {
+      if (!seg) return;
+      if (seg.length === 1) { out[seg] = 1; return; }
+      for (var i = 0; i < seg.length - 1; i++) out[seg.slice(i, i + 2)] = 1;
+    });
+    return Object.keys(out);
+  }
+
+  function overlapScore(a, b) {
+    var A = tokens(a), B = tokens(b);
+    if (!A.length || !B.length) return 0;
+    var set = Object.create(null);
+    A.forEach(function (x) { set[x] = 1; });
+    var hit = 0;
+    B.forEach(function (x) { if (set[x]) hit++; });
+    /* Dice：短查询不会因为词少被压得太低 */
+    return (2 * hit) / (A.length + B.length);
+  }
+
+  function dayOf(t) {
+    return ymd(t || Date.now());
+  }
+
+  function daysBetween(a, b) {
+    var pa = String(a || '').split('-'), pb = String(b || '').split('-');
+    if (pa.length < 3 || pb.length < 3) return 99;
+    var ta = new Date(Number(pa[0]), Number(pa[1]) - 1, Number(pa[2])).getTime();
+    var tb = new Date(Number(pb[0]), Number(pb[1]) - 1, Number(pb[2])).getTime();
+    return Math.abs(tb - ta) / DAY_MS;
+  }
+
+  function uniqLinks(list) {
+    var seen = Object.create(null), out = [];
+    (list || []).forEach(function (x) {
+      if (!x || seen[x]) return;
+      seen[x] = 1;
+      out.push(x);
+    });
+    return out;
+  }
+
+  /* 新记忆写入时，和旧记忆做一次词面关联。二期的 embedding 也接在这里：
+     只要把 overlapScore 换成余弦相似度，links 结构不用改。 */
+  function linkUnits(contactId, units) {
+    var S = store();
+    if (!S || !units || units.length < 1) return Promise.resolve(false);
+    return S.list(contactId, {}).then(function (all) {
+      var byId = Object.create(null);
+      all.forEach(function (u) { byId[u.id] = u; });
+      var dirty = Object.create(null);
+      units.forEach(function (n) {
+        all.forEach(function (o) {
+          if (!o || o.id === n.id) return;
+          if (o.kind === 'core' && n.kind === 'core' && o.key && n.key && o.key === n.key) return;
+          var sim = overlapScore(n.text, o.text);
+          if (sim < 0.5) return;
+          n.links = uniqLinks((n.links || []).concat(o.id)).slice(-8);
+          o.links = uniqLinks((o.links || []).concat(n.id)).slice(-8);
+          dirty[n.id] = n;
+          dirty[o.id] = o;
+        });
+      });
+      var list = Object.keys(dirty).map(function (k) { return dirty[k]; });
+      return list.length ? S.bulkPut(list) : false;
+    });
+  }
+
+  /* 把结构化 core 同步到联系人身上的 mem.facts，旧「记忆」页不用改也能看到 */
+  function syncFactsToContact(contactId, cores) {
+    if (!cores || !cores.length || !Miya.ChatPeek || !Miya.ChatPeek.patch) return;
+    try {
+      Miya.ChatPeek.patch(contactId, function (c) {
+        if (!c.mem || typeof c.mem !== 'object') c.mem = {};
+        var m = c.mem;
+        if (!Array.isArray(m.facts)) m.facts = [];
+        cores.forEach(function (x) {
+          var k = String(x.key || x.k || '').trim();
+          var v = String(x.value || x.v || x.text || '').trim();
+          if (!k || !v) return;
+          var hit = -1;
+          for (var i = 0; i < m.facts.length; i++) {
+            if (String(m.facts[i].k || '').trim() === k) { hit = i; break; }
+          }
+          var rec = { k: k, v: v, permanent: clampImportance(x.importance) >= 4, lastAt: Date.now() };
+          if (hit >= 0) m.facts[hit] = rec;
+          else m.facts.unshift(rec);
+        });
+        if (m.facts.length > LIM.factMax) m.facts = m.facts.slice(0, LIM.factMax);
+      });
+    } catch (e) { /* 同步 UI 只是顺手，失败不影响记忆库 */ }
+  }
+
+  /* 日结写入：一天一次，可重复调用，按 id upsert */
+  function writeDay(payload) {
+    var S = store();
+    if (!S || !payload) return Promise.resolve(false);
+    var contactId = String(payload.contactId || payload.id || '').trim();
+    if (!contactId) return Promise.resolve(false);
+    var day = String(payload.day || dayOf(Date.now() - DAY_MS));
+    var now = Date.now();
+    var dailyText = String(payload.daily || payload.summary || '').trim();
+    var cores = Array.isArray(payload.core) ? payload.core : [];
+    var loops = Array.isArray(payload.openLoops) ? payload.openLoops : (Array.isArray(payload.loops) ? payload.loops : []);
+
+    return S.list(contactId, {}).then(function (existing) {
+      var map = Object.create(null);
+      existing.forEach(function (u) { map[u.id] = u; });
+      var writes = [];
+      if (dailyText) {
+        var did = unitId(contactId, 'daily', day);
+        var old = map[did] || {};
+        writes.push(Object.assign({}, old, {
+          id: did, contactId: contactId, kind: 'daily', day: day,
+          text: clip(dailyText, 120),
+          importance: clampImportance(payload.importance || old.importance || 3),
+          source: payload.source || 'daily',
+          diaryId: payload.diaryId || old.diaryId || '',
+          vec: old.vec || null, vecModel: old.vecModel || '',
+          createdAt: old.createdAt || now, updatedAt: now
+        }));
+      }
+      var cleanCores = [];
+      cores.forEach(function (x) {
+        if (!x) return;
+        var k = String(x.key || x.k || x.name || '').trim();
+        var v = String(x.value || x.v || x.text || '').trim();
+        if (!k || !v) return;
+        var id = unitId(contactId, 'core', k);
+        var old2 = map[id] || {};
+        cleanCores.push({ key: k, value: v, importance: clampImportance(x.importance || old2.importance || 3) });
+        writes.push(Object.assign({}, old2, {
+          id: id, contactId: contactId, kind: 'core', day: day, key: k,
+          text: k + '：' + v,
+          importance: clampImportance(x.importance || old2.importance || 3),
+          source: payload.source || 'daily',
+          createdAt: old2.createdAt || now, updatedAt: now, lastSeen: now,
+          vec: old2.vec || null, vecModel: old2.vecModel || '',
+          seen: (old2.seen || 0) + 1
+        }));
+      });
+      loops.forEach(function (x) {
+        if (!x) return;
+        var text = String(x.text || x.value || x.v || '').trim();
+        if (!text) return;
+        var days = Math.max(1, Math.min(14, Number(x.expiresInDays) || 5));
+        var id = unitId(contactId, 'openLoop', text);
+        var old3 = map[id] || {};
+        writes.push(Object.assign({}, old3, {
+          id: id, contactId: contactId, kind: 'openLoop', day: day,
+          text: clip(text, 100),
+          importance: clampImportance(x.importance || old3.importance || 4),
+          expiresAt: now + days * DAY_MS,
+          source: payload.source || 'daily',
+          vec: old3.vec || null, vecModel: old3.vecModel || '',
+          createdAt: old3.createdAt || now, updatedAt: now
+        }));
+      });
+      if (!writes.length) return false;
+      return S.bulkPut(writes).then(function () {
+        return linkUnits(contactId, writes);
+      }).then(function () {
+        syncFactsToContact(contactId, cleanCores);
+        return S.metaSet('lastDay:' + contactId, day);
+      }).then(function () { return true; });
+    });
+  }
+
+  /* 第二天第一次开窗时用：最近 3 个有记录的 daily + 有效 openLoop；core 由 block() 的 facts 带出 */
+  function briefing(contactId, opts) {
+    opts = opts || {};
+    var S = store();
+    if (!S) return Promise.resolve('');
+    var today = dayOf(Date.now());
+    return S.metaGet('briefingDay:' + contactId).then(function (last) {
+      if (!opts.force && last === today) return '';
+      return S.list(contactId, { kinds: ['daily', 'core', 'openLoop'] }).then(function (all) {
+        var now = Date.now();
+        var daily = (all || []).filter(function (u) {
+          return u.kind === 'daily' && u.day && u.day < today;
+        }).sort(function (a, b) { return String(b.day).localeCompare(String(a.day)); }).slice(0, 3).reverse();
+        var loops = (all || []).filter(function (u) {
+          return u.kind === 'openLoop' && (!u.expiresAt || u.expiresAt > now);
+        }).sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); }).slice(0, 5);
+        var lines = [];
+        if (daily.length) {
+          lines.push('【这几天你还记得】');
+          daily.forEach(function (u) {
+            lines.push('· ' + String(u.day || '').slice(5).replace('-', '月') + '日：' + clip(u.text, 70));
+          });
+        }
+        if (loops.length) {
+          lines.push('【还没说完的】');
+          loops.forEach(function (u) { lines.push('· ' + clip(u.text, 60)); });
+        }
+        if (!lines.length) {
+          /* 还没跑过新日结：退回现有日记，至少让第二天有连续性 */
+          var old = recentDiary(contactId, 3);
+          if (!old) return '';
+          return S.metaSet('briefingDay:' + contactId, today).then(function () { return clipBlock(old, 360); });
+        }
+        var text = clipBlock(lines.join('\n'), 560);
+        return S.metaSet('briefingDay:' + contactId, today).then(function () { return text; });
+      });
+    });
+  }
+
+  /* 聊天中途的联想：先词面召回，再顺着 links 扩散一跳。二期换成向量余弦。 */
+  function recall(contactId, query, opts) {
+    opts = opts || {};
+    var S = store();
+    var q = String(query || '').trim();
+    if (!S || !q) return Promise.resolve('');
+    return S.list(contactId, { kinds: ['daily', 'core', 'openLoop'] }).then(function (all) {
+      var now = Date.now();
+      var byId = Object.create(null);
+      (all || []).forEach(function (u) { if (u && u.id) byId[u.id] = u; });
+      var scored = [];
+      (all || []).forEach(function (u) {
+        if (!u || !u.text) return;
+        if (u.kind === 'openLoop' && u.expiresAt && u.expiresAt < now) return;
+        var sim = overlapScore(q, u.text);
+        if (sim <= 0) return;
+        var age = u.day ? daysBetween(u.day, dayOf(now)) : 7;
+        var rec = Math.max(0, 1 - age / 30);
+        var imp = clampImportance(u.importance) / 5;
+        var score = sim * 0.7 + rec * 0.15 + imp * 0.15;
+        scored.push({ u: u, score: score, direct: true });
+      });
+      scored.sort(function (a, b) { return b.score - a.score; });
+      var seed = scored.slice(0, 3);
+      var picked = seed.slice();
+      var seen = Object.create(null);
+      picked.forEach(function (x) { seen[x.u.id] = 1; });
+      seed.forEach(function (x) {
+        (x.u.links || []).slice(0, 3).forEach(function (lid) {
+          if (seen[lid] || !byId[lid]) return;
+          seen[lid] = 1;
+          picked.push({ u: byId[lid], score: x.score * 0.55, direct: false });
+        });
+      });
+      picked = picked.filter(function (x) { return x.score >= (opts.minScore || 0.12); })
+        .sort(function (a, b) { return b.score - a.score; }).slice(0, opts.limit || 3);
+      if (!picked.length) return '';
+      var lines = ['【可能相关的记忆】'];
+      picked.forEach(function (x) { lines.push('· ' + clip(x.u.text, 80)); });
+      lines.push('（只是背景，不要主动复述；不相关就忽略。）');
+      return lines.join('\n');
+    });
+  }
+
   /* ========================= 联系人身上的 mem ========================= */
   function memOf(c) {
     if (!c) return { impression: '', facts: [], archive: {} };
@@ -222,7 +522,14 @@
 
   /* ========================= 拼装整块 ========================= */
   function block(id) {
-    var parts = [catalog(id), recentDiary(id, 3), factsText(id), eventsText(id)]
+    /* 已经有结构化 daily 时，不再重复塞一遍近三天日记；
+       结构化 daily 由 briefing 每天只注入一次。 */
+    var hasDaily = false;
+    try {
+      hasDaily = !!(window.Miya && Miya.MemoryStore && Miya.MemoryStore.cached &&
+        Miya.MemoryStore.cached(id, 'daily').length);
+    } catch (e) { hasDaily = false; }
+    var parts = [catalog(id), hasDaily ? '' : recentDiary(id, 3), factsText(id), eventsText(id)]
       .filter(function (x) { return !!String(x || '').trim(); });
     if (!parts.length) return '';
     var text = parts.join('\n\n');
@@ -375,9 +682,23 @@
     eventsText: eventsText,
     block: block,
 
+    /* 日结 / 开窗 / 中途联想（IndexedDB 记忆单元） */
+    writeDay: writeDay,
+    briefing: briefing,
+    recall: recall,
+    units: function (id, opts) {
+      var S = store();
+      return S ? S.list(id, opts || {}) : Promise.resolve([]);
+    },
+
     /* 主动回忆 */
     parseRecall: parseRecall,
     stripRecall: stripRecall,
     diaryFor: diaryFor
   };
+
+  /* 预热记忆库缓存：block() 是同步的，需要知道有没有结构化 daily */
+  try {
+    if (Miya.MemoryStore && Miya.MemoryStore.all) Miya.MemoryStore.all().catch(function () {});
+  } catch (e) {}
 })();

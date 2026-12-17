@@ -524,6 +524,19 @@
     putRec(rec).then(function () {
       return loadAll();
     }).then(function () {
+      var mem = d.memory;
+      if (mem && rec.charId && Miya.Memory && Miya.Memory.writeDay) {
+        return Miya.Memory.writeDay({
+          contactId: rec.charId,
+          day: keyOf(rec.t),
+          daily: mem.daily || '',
+          core: mem.core || [],
+          openLoops: mem.openLoops || [],
+          diaryId: rec.id,
+          source: 'diary-manual'
+        }).catch(function () {});
+      }
+    }).then(function () {
       S.id = rec.id;
       S.page = 'read';
       S.draft = null;
@@ -607,12 +620,29 @@
     if (a >= 0 && b > a) {
       try {
         var o = JSON.parse(raw.slice(a, b + 1));
+        var mem = (o.memory && typeof o.memory === 'object') ? o.memory : {};
         return {
           title: String(o.title || '').trim().slice(0, 40),
           mood: String(o.mood || '').trim().slice(0, 8),
           weather: String(o.weather || '').trim().slice(0, 12),
           tags: Array.isArray(o.tags) ? o.tags.slice(0, 4).map(function (x) { return String(x).slice(0, 12); }) : [],
-          body: String(o.body || '').trim()
+          body: String(o.body || '').trim(),
+          memory: {
+            daily: String(mem.daily || '').trim().slice(0, 120),
+            core: Array.isArray(mem.core) ? mem.core.slice(0, 8).map(function (x) {
+              return {
+                key: String((x && (x.key || x.k)) || '').trim().slice(0, 20),
+                value: String((x && (x.value || x.v || x.text)) || '').trim().slice(0, 80),
+                importance: Number(x && x.importance) || 3
+              };
+            }).filter(function (x) { return x.key && x.value; }) : [],
+            openLoops: Array.isArray(mem.openLoops) ? mem.openLoops.slice(0, 6).map(function (x) {
+              return {
+                text: String((x && (x.text || x.value || x.v)) || '').trim().slice(0, 100),
+                expiresInDays: Number(x && x.expiresInDays) || 5
+              };
+            }).filter(function (x) { return !!x.text; }) : []
+          }
         };
       } catch (e) { /* 落到下面的兜底 */ }
     }
@@ -620,7 +650,8 @@
     return {
       title: (lines[0] || '今天').replace(/^#+\s*/, '').slice(0, 40),
       mood: '', weather: '', tags: [],
-      body: raw
+      body: raw,
+      memory: { daily: '', core: [], openLoops: [] }
     };
   }
 
@@ -653,8 +684,9 @@
       '3. 写今天真正记住的事：对方说过什么、你答应过什么、你注意到的小事，不要空泛抒情',
       '4. 允许有一两处以「> 」开头的引用（对方说过的话）',
       '5. 不要写标题党，不要出现「作为 AI」之类',
+      '6. 同时替自己整理三条记忆：daily 是一句话的当天摘要；core 只放以后还可能用到的稳定事实、喜好、雷区、约定，最多 4 条；openLoops 只放还没说完、还没结果的事，最多 3 条。没有就留空数组，不要硬编。',
       '只输出一个 JSON 对象，不要任何解释、不要代码块：',
-      '{"title":"8字以内的标题","mood":"平静/开心/想念/难过/疲惫/期待/烦躁 里选一个","weather":"晴或阴或小雨这类两个字的天气","tags":["两个短标签"],"body":"正文，用\\n\\n分段"}'
+      '{"title":"8字以内的标题","mood":"平静/开心/想念/难过/疲惫/期待/烦躁 里选一个","weather":"晴或阴或小雨这类两个字的天气","tags":["两个短标签"],"body":"正文，用\\n\\n分段","memory":{"daily":"一句话概括今天","core":[{"key":"稳定事实的短标题","value":"具体内容","importance":1到5}],"openLoops":[{"text":"还没说完的事","expiresInDays":5}]}}'
     ].filter(function (x) { return !!x; }).join('\n');
 
     var parts = [];
@@ -703,7 +735,20 @@
             day: day
           };
           markLastDay(ch.id, day);
-          return putRec(rec).then(loadAll).then(function () {
+          return putRec(rec).then(function () {
+            var mem = d.memory || {};
+            if (Miya.Memory && Miya.Memory.writeDay) {
+              return Miya.Memory.writeDay({
+                contactId: ch.id,
+                day: day,
+                daily: mem.daily || '',
+                core: mem.core || [],
+                openLoops: mem.openLoops || [],
+                diaryId: rec.id,
+                source: 'diary'
+              }).catch(function () { /* 记忆库写失败不影响日记落库 */ });
+            }
+          }).then(loadAll).then(function () {
             if (hostEl) paint();
             return true;
           });
@@ -716,6 +761,7 @@
           weather: d.weather,
           tags: d.tags,
           body: d.body,
+          memory: d.memory,
           charId: ch.id,
           charName: ch.name
         };

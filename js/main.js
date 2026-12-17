@@ -136,7 +136,11 @@ window.APP_CONFIG = {
       }
     },
     set(key, value) {
-      try { localStorage.setItem(PREFIX + key, JSON.stringify(value)); } catch (e) {}
+      try { localStorage.setItem(PREFIX + key, JSON.stringify(value)); return true; }
+      catch (e) {
+        console.warn('[store] 写入失败（多半是本地存储满了）：' + key, e);
+        return false;
+      }
     },
     del(key) {
       try { localStorage.removeItem(PREFIX + key); } catch (e) {}
@@ -263,7 +267,7 @@ window.APP_CONFIG = {
   /* ---------------- 接口配置（对话 / 生图 / 语音） ----------------
      存在本机 localStorage，前端可以直接改；留空就用 Netlify 环境变量那套。
      chat 的请求会把它带在 body.api 里，由后端函数覆盖环境变量。 */
-  const API_KEYS = { chat: 'api.chat', image: 'api.image', voice: 'api.voice' };
+  const API_KEYS = { chat: 'api.chat', image: 'api.image', voice: 'api.voice', embed: 'api.embed' };
 
   const api = {
     get(kind) {

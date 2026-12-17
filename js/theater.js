@@ -301,19 +301,6 @@
       ].join('');
     }
 
-    var archiveEntry = endedCount
-      ? [
-        '<button class="th-arch-entry" type="button" data-archive-home>',
-        '  <span class="th-arch-entry-ic">' + IC.book + '</span>',
-        '  <span class="th-arch-entry-main">',
-        '    <b>完结剧目</b>',
-        '    <em>' + endedCount + ' 场落幕 · 点开看每一轮的结尾</em>',
-        '  </span>',
-        '  <span class="th-arch-entry-go">' + IC.arrow + '</span>',
-        '</button>'
-      ].join('')
-      : '';
-
     var listHTML;
     if (!S.plays.length) {
       listHTML = [
@@ -358,10 +345,11 @@
       head,
       '<div class="th-scroll">',
       liveHTML,
-      archiveEntry,
+      '<div class="th-new-wrap">',
+      '  <button class="th-new" type="button" data-newplay><span class="th-new-ic">' + IC.plus + '</span>写一个前情提要</button>',
+      '  <div class="th-foot">每一场单独存，只收进「完结剧目」，不写进日记和聊天记录。</div>',
+      '</div>',
       listHTML,
-      '<div class="th-new-wrap"><button class="th-new" type="button" data-newplay><span class="th-new-ic">' + IC.plus + '</span>写一个前情提要</button></div>',
-      '<div class="th-foot">每一场单独存，只收进「完结剧目」，不写进日记和聊天记录。</div>',
       '</div>',
       S.ov ? overlayHTML() : '',
       '</div>'

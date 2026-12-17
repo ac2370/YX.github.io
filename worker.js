@@ -214,6 +214,95 @@ async function listModels(base, key) {
   return json(200, { models: ids, count: ids.length, mode: 'live' });
 }
 
+
+/* ======================= 向量 =======================
+   记忆日结写入后，前端把每条 daily/core/openLoop 发过来换向量。
+   和对话共用同一套 API 地址 / 密钥，只是模型换成 embedding 模型。
+   失败就返回明确错误，前端会退回词面召回，不会把聊天卡住。 */
+async function handleEmbed(body, api) {
+  if (!api.base || !api.key || !api.model) {
+    return json(200, {
+      error: 'not_configured',
+      mode: 'unconfigured',
+      message: '先填 API 地址、密钥和向量模型'
+    });
+  }
+
+  const raw = body && body.input;
+  let inputs = Array.isArray(raw) ? raw.slice(0, 24) : [raw];
+  inputs = inputs.map(function (x) { return String(x == null ? '' : x).trim().slice(0, 4000); })
+    .filter(function (x) { return !!x; });
+  if (!inputs.length) {
+    return json(400, { error: 'no_input', message: 'input 不能为空' });
+  }
+
+  const url = /\/embeddings$/.test(api.base) ? api.base : api.base + '/embeddings';
+  const ctrl = new AbortController();
+  const timeout = Math.round(Math.min(30000, Math.max(5000, Number(body.timeoutMs) || 20000)));
+  const timer = setTimeout(function () { ctrl.abort(); }, timeout);
+
+  let res;
+  let data = null;
+  let rawText = '';
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer ' + api.key
+      },
+      body: JSON.stringify({ model: api.model, input: inputs }),
+      signal: ctrl.signal
+    });
+    rawText = await res.text().catch(function () { return ''; });
+    try { data = rawText ? JSON.parse(rawText) : null; } catch (e) { data = null; }
+  } catch (err) {
+    clearTimeout(timer);
+    const aborted = err && err.name === 'AbortError';
+    return json(504, {
+      error: aborted ? 'timeout' : 'upstream_unreachable',
+      message: (aborted ? '向量接口超时' : String((err && err.message) || err)).slice(0, 200)
+    });
+  }
+  clearTimeout(timer);
+
+  if (!res.ok) {
+    let detail = '';
+    if (data && data.error) detail = data.error.message || JSON.stringify(data.error);
+    else if (rawText) detail = /^</.test(rawText) ? '上游返回了 HTML（多半是网关或中转站出错）' : rawText;
+    detail = String(detail || '上游没给原因').replace(/\s+/g, ' ').slice(0, 240);
+    return json(502, {
+      error: 'upstream_error',
+      status: res.status,
+      message: 'HTTP ' + res.status + ' · ' + detail
+    });
+  }
+
+  const rows = (data && Array.isArray(data.data)) ? data.data.slice() : [];
+  rows.sort(function (a, b) {
+    return (Number(a && a.index) || 0) - (Number(b && b.index) || 0);
+  });
+  const vectors = rows.map(function (x) {
+    if (Array.isArray(x)) return x;
+    return x && Array.isArray(x.embedding) ? x.embedding : null;
+  }).filter(function (v) {
+    return Array.isArray(v) && v.length > 0 && v.every(function (n) { return typeof n === 'number' && isFinite(n); });
+  });
+
+  if (vectors.length !== inputs.length) {
+    return json(502, {
+      error: 'bad_vectors',
+      message: '向量数量和输入数量对不上（' + vectors.length + '/' + inputs.length + '）'
+    });
+  }
+
+  return json(200, {
+    vectors: vectors,
+    model: api.model,
+    dims: vectors[0].length
+  });
+}
+
 async function handleChat(request, env) {
   if (request.method === 'OPTIONS') return preflight();
   if (request.method !== 'POST') {
@@ -228,6 +317,9 @@ async function handleChat(request, env) {
   }
 
   const api = resolveApi(body, env);
+
+  /* ---- 向量 ---- */
+  if (body.action === 'embed') return handleEmbed(body, api);
 
   /* ---- 拉模型 ---- */
   if (body.action === 'models') {

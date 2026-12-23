@@ -1543,6 +1543,238 @@ async function handleBridge(request, env) {
 
 /* ======================= 入口 ======================= */
 
+
+/* ======================= D1 同步：原话 / 联系人 / 记忆 =======================
+   前端还是纯静态页面，这里只决定「东西存哪儿」。表结构照 MIRROW 的分层：
+     messages      原话，一条一行（聊天记录满了也不怕）
+     contacts      联系人资料 + 最后一条摘要
+     memory_units  日结出来的 daily / core / openLoops
+     events        事件盒（一天的原话归成几件事，暂只建表）
+   所有写接口都是 upsert，按 updated_at 比新旧，谁新谁赢；删除只打标记。
+
+   需要两个绑定（缺一个就返回 503 not_configured，不会 500）：
+     D1   变量名 DB        （Storage & databases → D1 → 绑定到 Worker）
+     变量 SYNC_KEY         （请求头 x-miya-key 必须与它一致）
+*/
+
+const SYNC_PUSH_MAX = 300;   /* 单次最多推 300 条 */
+const SYNC_PULL_MAX = 500;   /* 单次最多拉 500 条 */
+
+function syncGuard(request, env) {
+  if (!env || !env.DB || typeof env.DB.prepare !== 'function') {
+    return json(503, { error: 'not_configured', message: 'Worker 还没绑定 D1，变量名要用 DB' });
+  }
+  if (!env.SYNC_KEY) {
+    return json(503, { error: 'not_configured', message: 'Worker 变量里还没配 SYNC_KEY' });
+  }
+  /* 正常走请求头；?key= 只为「在浏览器里点开就能看」的自检，日志里会留痕，验完可以不用 */
+  let got = request.headers.get('x-miya-key') || '';
+  if (!got) {
+    try { got = new URL(request.url).searchParams.get('key') || ''; } catch (e) { got = ''; }
+  }
+  if (got !== String(env.SYNC_KEY)) return json(401, { error: 'unauthorized' });
+  return null;
+}
+
+function sstr(v, max) {
+  const s = v == null ? '' : String(v);
+  return max && s.length > max ? s.slice(0, max) : s;
+}
+function snum(v, def) {
+  /* 注意 null / '' 不能当 0：url 里没带 limit 时会被算成 limit=1 */
+  if (v === null || v === undefined || v === '') return def;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : def;
+}
+function sjson(v, def) {
+  if (v == null) return def;
+  if (typeof v === 'string') return v;
+  try { return JSON.stringify(v); } catch (e) { return def; }
+}
+function sflag(v) { return v ? 1 : 0; }
+
+/* ---------- 写：三种实体共用一套 upsert 骨架 ---------- */
+
+const SQL_CONTACT = `INSERT INTO contacts (id,name,note,avatar,persona,personality,meta,updated_at,deleted)
+VALUES (?,?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+  name=excluded.name, note=excluded.note, avatar=excluded.avatar,
+  persona=excluded.persona, personality=excluded.personality, meta=excluded.meta,
+  updated_at=excluded.updated_at, deleted=excluded.deleted
+WHERE excluded.updated_at >= contacts.updated_at`;
+
+const SQL_MSG = `INSERT INTO messages (id,contact_id,role,type,body,ts,updated_at,deleted)
+VALUES (?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+  contact_id=excluded.contact_id, role=excluded.role, type=excluded.type,
+  body=excluded.body, ts=excluded.ts, updated_at=excluded.updated_at, deleted=excluded.deleted
+WHERE excluded.updated_at >= messages.updated_at`;
+
+const SQL_MEM = `INSERT INTO memory_units (id,contact_id,kind,day,text,key,importance,expires_at,links,source,diary_id,created_at,updated_at,last_seen,seen,deleted)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+  contact_id=excluded.contact_id, kind=excluded.kind, day=excluded.day, text=excluded.text,
+  key=excluded.key, importance=excluded.importance, expires_at=excluded.expires_at,
+  links=excluded.links, source=excluded.source, diary_id=excluded.diary_id,
+  created_at=excluded.created_at, updated_at=excluded.updated_at,
+  last_seen=excluded.last_seen, seen=excluded.seen, deleted=excluded.deleted
+WHERE excluded.updated_at >= memory_units.updated_at`;
+
+const SQL_EVENT = `INSERT INTO events (id,contact_id,day,title,summary,refs,created_at,updated_at,deleted)
+VALUES (?,?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET
+  contact_id=excluded.contact_id, day=excluded.day, title=excluded.title,
+  summary=excluded.summary, refs=excluded.refs, created_at=excluded.created_at,
+  updated_at=excluded.updated_at, deleted=excluded.deleted
+WHERE excluded.updated_at >= events.updated_at`;
+
+function contactStmt(db, c) {
+  if (!c || !c.id) return null;
+  return db.prepare(SQL_CONTACT).bind(
+    sstr(c.id, 80), sstr(c.name, 120), sstr(c.note, 120), sstr(c.avatar, 400),
+    sstr(c.persona, 20000), sstr(c.personality, 20000), sjson(c.meta, '{}'),
+    snum(c.updatedAt, Date.now()), sflag(c.deleted)
+  );
+}
+function msgStmt(db, m) {
+  if (!m || !m.id || !m.contactId) return null;
+  return db.prepare(SQL_MSG).bind(
+    sstr(m.id, 80), sstr(m.contactId, 80), sstr(m.role, 16), sstr(m.type, 24),
+    sstr(m.body, 40000), snum(m.ts, Date.now()), snum(m.updatedAt, Date.now()), sflag(m.deleted)
+  );
+}
+function memStmt(db, u) {
+  if (!u || !u.id || !u.contactId) return null;
+  return db.prepare(SQL_MEM).bind(
+    sstr(u.id, 80), sstr(u.contactId, 80), sstr(u.kind, 24), sstr(u.day, 24),
+    sstr(u.text, 8000), sstr(u.key, 400), snum(u.importance, 0), snum(u.expiresAt, 0),
+    sjson(u.links, '[]'), sstr(u.source, 60), sstr(u.diaryId, 80),
+    snum(u.createdAt, 0), snum(u.updatedAt, Date.now()),
+    snum(u.lastSeen, 0), sflag(u.seen), sflag(u.deleted)
+  );
+}
+function eventStmt(db, e) {
+  if (!e || !e.id || !e.contactId) return null;
+  return db.prepare(SQL_EVENT).bind(
+    sstr(e.id, 80), sstr(e.contactId, 80), sstr(e.day, 24), sstr(e.title, 200),
+    sstr(e.summary, 8000), sjson(e.refs, '[]'), snum(e.createdAt, 0),
+    snum(e.updatedAt, Date.now()), sflag(e.deleted)
+  );
+}
+
+/* ---------- 读：统一转成前端字段 ---------- */
+
+function contactOut(r) {
+  return { id: r.id, name: r.name, note: r.note, avatar: r.avatar, persona: r.persona,
+    personality: r.personality, meta: r.meta, updatedAt: r.updated_at, deleted: r.deleted };
+}
+function msgOut(r) {
+  return { id: r.id, contactId: r.contact_id, role: r.role, type: r.type, body: r.body,
+    ts: r.ts, updatedAt: r.updated_at, deleted: r.deleted };
+}
+function memOut(r) {
+  return { id: r.id, contactId: r.contact_id, kind: r.kind, day: r.day, text: r.text,
+    key: r.key, importance: r.importance, expiresAt: r.expires_at, links: r.links,
+    source: r.source, diaryId: r.diary_id, createdAt: r.created_at, updatedAt: r.updated_at,
+    lastSeen: r.last_seen, seen: !!r.seen, deleted: r.deleted };
+}
+
+async function syncPush(request, env, kind, mapFn, sqlName) {
+  let body = null;
+  try { body = await request.json(); } catch (e) { body = null; }
+  const list = body && Array.isArray(body[sqlName]) ? body[sqlName] : null;
+  if (!list) return json(400, { error: 'bad_request', message: '要传 {' + sqlName + ': [...]}' });
+  if (list.length > SYNC_PUSH_MAX) {
+    return json(413, { error: 'too_many', message: '一次最多 ' + SYNC_PUSH_MAX + ' 条，请分批发' });
+  }
+  const stmts = [];
+  for (const item of list) {
+    const st = mapFn(env.DB, item);
+    if (st) stmts.push(st);
+  }
+  if (stmts.length) await env.DB.batch(stmts);
+  return json(200, { ok: true, accepted: stmts.length, skipped: list.length - stmts.length });
+}
+
+async function syncPull(env, url, table, outFn, whereExtra) {
+  const since = snum(url.searchParams.get('since'), 0);
+  const limit = Math.min(SYNC_PULL_MAX, Math.max(1, snum(url.searchParams.get('limit'), 200)));
+  let sql = 'SELECT * FROM ' + table + ' WHERE updated_at > ?';
+  const args = [since];
+  const contact = url.searchParams.get('contact');
+  if (contact) { sql += ' AND contact_id = ?'; args.push(contact); }
+  if (whereExtra) { sql += ' AND ' + whereExtra; }
+  sql += ' ORDER BY updated_at ASC LIMIT ?';
+  args.push(limit);
+  const stmt = env.DB.prepare(sql);
+  const rs = await stmt.bind.apply(stmt, args).all();
+  const rows = (rs && rs.results) || [];
+  return json(200, {
+    ok: true,
+    items: rows.map(outFn),
+    next: rows.length ? rows[rows.length - 1].updated_at : since,
+    more: rows.length >= limit
+  });
+}
+
+async function handleSync(request, env, path) {
+  if (request.method === 'OPTIONS') return preflight();
+  const denied = syncGuard(request, env);
+  if (denied) return denied;
+  const url = new URL(request.url);
+  const sub = path.replace(/^\/api\/d1\/?/, '');
+  try {
+    if (!sub || sub === 'health' || sub === 'stats') {
+      const t = await env.DB.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+      ).all();
+      const tables = ((t && t.results) || []).map((r) => r.name);
+      const counts = {};
+      for (const name of ['contacts', 'messages', 'memory_units', 'events']) {
+        if (tables.indexOf(name) < 0) continue;
+        const c = await env.DB.prepare('SELECT COUNT(*) AS n FROM ' + name).first();
+        counts[name] = (c && c.n) || 0;
+      }
+      return json(200, { ok: true, tables: tables, counts: counts });
+    }
+    if (sub === 'contacts') {
+      if (request.method === 'GET') return await syncPull(env, url, 'contacts', contactOut);
+      return await syncPush(request, env, 'contacts', contactStmt, 'contacts');
+    }
+    if (sub === 'messages') {
+      if (request.method === 'GET') {
+        /* 翻历史：带 before（ts 小于它），按 ts 倒序取一页，前端自己翻正 */
+        const before = url.searchParams.get('before');
+        const contact = url.searchParams.get('contact');
+        if (before && contact) {
+          const limit = Math.min(SYNC_PULL_MAX, Math.max(1, snum(url.searchParams.get('limit'), 100)));
+          const rs = await env.DB.prepare(
+            'SELECT * FROM messages WHERE contact_id = ? AND ts < ? ORDER BY ts DESC LIMIT ?'
+          ).bind(contact, snum(before, Date.now()), limit).all();
+          const rows = ((rs && rs.results) || []).reverse();
+          return json(200, { ok: true, items: rows.map(msgOut), next: rows.length ? rows[0].ts : snum(before, 0), more: rows.length >= limit });
+        }
+        return await syncPull(env, url, 'messages', msgOut);
+      }
+      return await syncPush(request, env, 'messages', msgStmt, 'messages');
+    }
+    if (sub === 'memory') {
+      if (request.method === 'GET') return await syncPull(env, url, 'memory_units', memOut);
+      return await syncPush(request, env, 'memory', memStmt, 'units');
+    }
+    if (sub === 'events') {
+      if (request.method === 'GET') return await syncPull(env, url, 'events', (r) => ({
+        id: r.id, contactId: r.contact_id, day: r.day, title: r.title, summary: r.summary,
+        refs: r.refs, createdAt: r.created_at, updatedAt: r.updated_at, deleted: r.deleted
+      }));
+      return await syncPush(request, env, 'events', eventStmt, 'events');
+    }
+  } catch (e) {
+    return json(500, { error: 'sync_failed', message: sstr(e && e.message || e, 240) });
+  }
+  return json(404, { error: 'not_found', message: '不认识的同步接口：' + sub });
+}
+
 export default {
   async fetch(request, env) {
     const raw = new URL(request.url).pathname.replace(/\/+$/, '') || '/';
@@ -1555,6 +1787,9 @@ export default {
     if (path === '/netlify/functions/music') return handleMusic(request, env);
     if (path === '/netlify/functions/bridge') return handleBridge(request, env);
     if (path === '/netlify/functions/mcp') return handleMcp(request, env);
+
+    /* 同步接口：聊天原话 / 联系人 / 记忆单元 / 事件盒 */
+    if (path === '/api/d1' || path.indexOf('/api/d1/') === 0) return handleSync(request, env, path);
 
     /* 其余交给静态资源；没有绑定时退一个 404 */
     if (env && env.ASSETS) return env.ASSETS.fetch(request);

@@ -8,13 +8,21 @@
     "binding": "ASSETS",
     "run_worker_first": [
       "/netlify/functions/*",
-      "/.netlify/functions/*"
+      "/.netlify/functions/*",
+      "/api/*"
     ]
   },
   "kv_namespaces": [
     {
       "binding": "MIYA_KV",
       "id": "28e25f597b4040ff9ec0c902e8459860"
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "miya-chat",
+      "database_id": "538f3b37-604c-4715-9620-8dc391f39594"
     }
   ]
 }

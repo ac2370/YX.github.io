@@ -131,7 +131,10 @@ var t = d.transaction(STORE, 'readwrite');
 
   /* ======================= 联系人 ======================= */
 function contacts() {
-    return (Miya.store.get(CONTACT_KEY, []) || []).map(function (c) {
+    var list = (Miya.D1Sync && Miya.D1Sync.ready())
+      ? Miya.D1Sync.getContacts()
+      : (Miya.store.get(CONTACT_KEY, []) || []);
+    return list.map(function (c) {
       return {
         id: c.id,
         name: c.name || '未命名',

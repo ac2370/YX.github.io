@@ -100,7 +100,9 @@
 
   /* ======================= 联系人 ======================= */
   function contacts() {
-    var list = Miya.store.get(CONTACT_KEY, []) || [];
+    var list = (Miya.D1Sync && Miya.D1Sync.ready())
+      ? Miya.D1Sync.getContacts()
+      : (Miya.store.get(CONTACT_KEY, []) || []);
     return list.map(function (c) {
       return {
         id: c.id,

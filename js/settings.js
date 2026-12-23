@@ -118,7 +118,8 @@
   const CFG = {
     weatherKey: { name: '和风天气 Key', desc: '和风天气控制台 → 项目管理 → 新建项目后拿到的 Key', ph: '粘贴 API Key' },
     weatherHost: { name: '接口 Host', desc: '新版和风要填专属 Host（形如 abc1234xyz.re.qweatherapi.com）；旧版留空', ph: '留空用 devapi.qweather.com' },
-    city: { name: '当前城市', desc: '天气按这个城市取，写中文名或 LocationID 都行', ph: '西安' }
+    city: { name: '当前城市', desc: '天气按这个城市取，写中文名或 LocationID 都行', ph: '西安' },
+    syncKey: { name: 'D1 同步口令', desc: '与 Worker Secret 里的 SYNC_KEY 一致；只存本机，用于联系人/聊天上云', ph: '粘贴同步口令' }
   };
 
   function fieldHTML(key) {
@@ -875,6 +876,12 @@
       '  </div>',
       '</div>',
 
+      '<p class="st-group">云端同步</p>',
+      '<div class="st-card">',
+      fieldHTML('syncKey'),
+      '<p class="st-note" data-d1status>' + d1StatusText() + '</p>',
+      '</div>',
+
       '<p class="st-group">备份</p>',
       '<div class="st-actions">',
       '<button class="st-btn" type="button" data-export>导出全部数据</button>',
@@ -1074,12 +1081,24 @@
 
   function clearChat() {
     if (!window.confirm('确定要清空所有聊天记录吗？联系人和档案会保留，此操作不可撤销。')) return false;
+    if (window.Miya && Miya.D1Sync) {
+      Miya.D1Sync.clearMessages();
+      return true;
+    }
     const list = Miya.store.get('chat.contacts.v5', []);
     if (Array.isArray(list)) {
       list.forEach((c) => { if (c) c.messages = []; });
       Miya.store.set('chat.contacts.v5', list);
     }
     return true;
+  }
+
+  function d1StatusText() {
+    if (!(window.Miya && Miya.D1Sync)) return '同步模块未加载';
+    const s = Miya.D1Sync.status();
+    if (!s.hasKey) return '未填同步口令';
+    if (s.online) return '已连接，待同步 ' + s.pending + ' 条';
+    return '离线或待联网，队列 ' + s.pending + ' 条';
   }
 
   /* ---------------- 接口动作 ---------------- */
@@ -1760,6 +1779,11 @@
           if (pill) {
             pill.textContent = v ? '已填' : '未填';
             pill.classList.toggle('on', !!v);
+          }
+          if (key === 'syncKey') {
+            const note = host.querySelector('[data-d1status]');
+            if (note) note.textContent = d1StatusText();
+            if (window.Miya && Miya.D1Sync) Miya.D1Sync.flush();
           }
           if (key === 'city' || key === 'weatherKey' || key === 'weatherHost') {
             /* 配置改了就把天气重新拉一遍：城市换了要重画，Key 换了要重取 */

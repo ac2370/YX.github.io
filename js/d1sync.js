@@ -8,7 +8,8 @@
  *   · 首次打开把旧 localStorage（miya.chat.contacts.v5）迁移到 IDB + D1。
  *
  * 对外只暴露 Miya.D1Sync，不碰 UI。
- * 本批只接 contacts / messages；memory_units / events 仍走原有 IndexedDB。
+ * 本批接 contacts / messages / memory_units；events 行为日志仍走原有 localStorage。
+ * 记忆单元的 vec / vecModel 向量不上云，换机后由 memory.js 的 vectorize 重算。
  * ========================================================================= */
 (function () {
   'use strict';
@@ -19,6 +20,7 @@
   var DB_NAME = 'miya_d1_v1';
   var DB_VER = 1;
   var CONTACTS = 'contacts';
+  var UNITS = 'units';
   var DMETA = 'dmeta';
   var LOCAL_KEY = 'chat.contacts.v5';
   var BASE = '/api/d1';
@@ -26,9 +28,10 @@
 
   var dbp = null;
   var contactsCache = [];
+  var unitsCache = [];
   var listeners = [];
   var flushing = false;
-  var queue = { contacts: {}, messages: {} };
+  var queue = { contacts: {}, messages: {}, units: {} };
 
   var state = {
     ready: false,
@@ -51,6 +54,9 @@
         var db = e.target.result;
         if (!db.objectStoreNames.contains(CONTACTS)) {
           db.createObjectStore(CONTACTS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(UNITS)) {
+          db.createObjectStore(UNITS, { keyPath: 'id' });
         }
         if (!db.objectStoreNames.contains(DMETA)) {
           db.createObjectStore(DMETA, { keyPath: 'key' });
@@ -186,6 +192,57 @@
     return m;
   }
 
+  /* ---------------- 记忆单元（memory_units） ----------------
+     只上云结构化字段；vec / vecModel 向量不上传，换机后由 memory.js 的 vectorize 重算。 */
+
+  function parseLinks(v) {
+    if (Array.isArray(v)) return v;
+    try { var a = JSON.parse(v || '[]'); return Array.isArray(a) ? a : []; } catch (e) { return []; }
+  }
+
+  function toUnit(u) {
+    if (!u || !u.id || !u.contactId) return null;
+    return {
+      id: String(u.id),
+      contactId: String(u.contactId),
+      kind: u.kind || '',
+      day: u.day || '',
+      text: u.text || '',
+      key: u.key || '',
+      importance: Number(u.importance || 0),
+      expiresAt: Number(u.expiresAt || 0),
+      links: Array.isArray(u.links) ? u.links : [],
+      source: u.source || '',
+      diaryId: u.diaryId || '',
+      createdAt: Number(u.createdAt || 0),
+      updatedAt: Number(u.updatedAt || Date.now()),
+      lastSeen: Number(u.lastSeen || 0),
+      seen: u.seen ? 1 : 0,
+      deleted: u.deleted ? 1 : 0
+    };
+  }
+
+  function restoreUnit(row) {
+    return {
+      id: row.id,
+      contactId: row.contactId,
+      kind: row.kind || '',
+      day: row.day || '',
+      text: row.text || '',
+      key: row.key || '',
+      importance: Number(row.importance || 0),
+      expiresAt: Number(row.expiresAt || 0),
+      links: parseLinks(row.links),
+      source: row.source || '',
+      diaryId: row.diaryId || '',
+      createdAt: Number(row.createdAt || 0),
+      updatedAt: Number(row.updatedAt || 0),
+      lastSeen: Number(row.lastSeen || 0),
+      seen: !!row.seen,
+      deleted: row.deleted || 0
+    };
+  }
+
   /* ---------------- 本地缓存持久化 ---------------- */
 
   function persistContacts() {
@@ -202,6 +259,22 @@
         contactsCache = (rows || []).map(function (r) { return r.contact; }).filter(Boolean);
       })
       .catch(function () { contactsCache = []; });
+  }
+
+  function persistUnits() {
+    var rows = unitsCache.map(function (u) { return { id: String(u.id), unit: u, updatedAt: Number(u.updatedAt || Date.now()) }; });
+    return withStore(UNITS, 'readwrite', function (s) {
+      rows.forEach(function (r) { s.put(r); });
+      return null;
+    }).catch(function () {});
+  }
+
+  function loadUnits() {
+    return withStore(UNITS, 'readonly', function (s) { return s.getAll(); })
+      .then(function (rows) {
+        unitsCache = (rows || []).map(function (r) { return r.unit; }).filter(Boolean);
+      })
+      .catch(function () { unitsCache = []; });
   }
 
   /* ---------------- 首次迁移旧 localStorage ---------------- */
@@ -255,18 +328,28 @@
     scheduleFlush();
   }
 
+  function enqueueUnits(list) {
+    (Array.isArray(list) ? list : []).forEach(function (u) {
+      var q = toUnit(u);
+      if (q) queue.units[q.id] = q;
+    });
+    state.pending = Object.keys(queue.contacts).length + Object.keys(queue.messages).length + Object.keys(queue.units).length;
+    scheduleFlush();
+  }
+
   function batch(arr, n) {
     var out = [];
     for (var i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
     return out;
   }
 
+  var POST_PATH = { contacts: 'contacts', messages: 'messages', units: 'memory' };
+
   function postKind(bucket, payload) {
-    var kind = bucket === 'contacts' ? 'contacts' : 'messages';
     var chunks = batch(payload, PUSH_MAX);
     return chunks.reduce(function (chain, chunk) {
       return chain.then(function () {
-        return api('POST', kind, { [bucket]: chunk }).then(function () {
+        return api('POST', POST_PATH[bucket], { [bucket]: chunk }).then(function () {
           chunk.forEach(function (item) { delete queue[bucket][item.id]; });
         });
       });
@@ -279,11 +362,13 @@
     if (!state.hasKey) return;
     var contacts = Object.keys(queue.contacts).map(function (k) { return queue.contacts[k]; });
     var messages = Object.keys(queue.messages).map(function (k) { return queue.messages[k]; });
-    if (!contacts.length && !messages.length) return;
+    var units = Object.keys(queue.units).map(function (k) { return queue.units[k]; });
+    if (!contacts.length && !messages.length && !units.length) return;
     flushing = true;
     Promise.resolve()
       .then(function () { if (contacts.length) return postKind('contacts', contacts); })
       .then(function () { if (messages.length) return postKind('messages', messages); })
+      .then(function () { if (units.length) return postKind('units', units); })
       .then(function () {
         state.online = true;
         state.lastError = '';
@@ -294,7 +379,7 @@
       })
       .then(function () {
         flushing = false;
-        state.pending = Object.keys(queue.contacts).length + Object.keys(queue.messages).length;
+        state.pending = Object.keys(queue.contacts).length + Object.keys(queue.messages).length + Object.keys(queue.units).length;
         notify();
       });
   }
@@ -351,6 +436,31 @@
     });
   }
 
+  function pullUnits() {
+    return metaGet('lastSyncUnits').then(function (last) {
+      var since = Number(last || 0);
+      return api('GET', 'memory?since=' + since).then(function (res) {
+        (res.items || []).forEach(function (row) {
+          var u = restoreUnit(row);
+          var idx = unitsCache.findIndex(function (x) { return x.id === u.id; });
+          if (idx >= 0) unitsCache[idx] = u; else unitsCache.push(u);
+        });
+        if (res.next) return metaSet('lastSyncUnits', Number(res.next));
+      });
+    }).catch(function (e) {
+      state.online = false;
+      if (!state.lastError) state.lastError = String((e && e.message) || e);
+    });
+  }
+
+  function seedMemoryStore() {
+    try {
+      if (Miya.MemoryStore && typeof Miya.MemoryStore.seed === 'function') {
+        Miya.MemoryStore.seed(unitsCache);
+      }
+    } catch (e) {}
+  }
+
   /* ---------------- 事件 ---------------- */
 
   function notify() { listeners.forEach(function (fn) { try { fn(state); } catch (e) {} }); }
@@ -360,9 +470,11 @@
   Miya.D1Sync = {
     init: function () {
       return loadLocal()
+        .then(loadUnits)
         .then(migrateLegacy)
         .then(function () { return pullSince(); })
-        .then(function () { state.ready = true; notify(); })
+        .then(function () { return pullUnits(); })
+        .then(function () { seedMemoryStore(); state.ready = true; notify(); })
         .catch(function () { state.ready = true; notify(); });
     },
     ready: function () { return state.ready; },
@@ -378,6 +490,16 @@
     saveContacts: function (list) {
       persistContacts();
       enqueueFromSave(list);
+    },
+    getUnits: function () { return unitsCache; },
+    saveUnits: function (list) {
+      (Array.isArray(list) ? list : []).forEach(function (u) {
+        if (!u || !u.id) return;
+        var i = unitsCache.findIndex(function (x) { return x.id === u.id; });
+        if (i >= 0) unitsCache[i] = u; else unitsCache.push(u);
+      });
+      persistUnits();
+      enqueueUnits(list);
     },
     clearMessages: function () {
       contactsCache.forEach(function (c) { if (c) c.messages = []; });

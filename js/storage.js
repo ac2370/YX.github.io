@@ -103,6 +103,7 @@
           }
           if (!hit) memoryCache.push(unit);
         }
+        try { if (window.Miya && window.Miya.D1Sync && typeof window.Miya.D1Sync.saveUnits === 'function') window.Miya.D1Sync.saveUnits([unit]); } catch (e) {}
         return unit;
       });
   }
@@ -123,6 +124,7 @@
           if (!hit) memoryCache.push(u);
         });
       }
+      try { if (window.Miya && window.Miya.D1Sync && typeof window.Miya.D1Sync.saveUnits === 'function') window.Miya.D1Sync.saveUnits(list); } catch (e) {}
       return list;
     });
   }
@@ -131,6 +133,24 @@
     return (memoryCache || []).filter(function (u) {
       return u && u.contactId === contactId && (!kind || u.kind === kind);
     });
+  }
+
+  /* 由 D1 拉回的记忆单元并入本地缓存（按 id upsert）并落本地 IDB；不触发 D1 回推 */
+  function seed(list) {
+    var rows = Array.isArray(list) ? list : [];
+    if (!memoryCache) memoryCache = [];
+    rows.forEach(function (u) {
+      if (!u || !u.id) return;
+      var hit = false;
+      for (var i = 0; i < memoryCache.length; i++) {
+        if (memoryCache[i].id === u.id) { memoryCache[i] = u; hit = true; break; }
+      }
+      if (!hit) memoryCache.push(u);
+    });
+    return withStore(UNIT, 'readwrite', function (s) {
+      rows.forEach(function (u) { if (u && u.id) s.put(u); });
+      return null;
+    }).catch(function () {});
   }
 
   function del(id) {
@@ -176,6 +196,7 @@
     metaSet: metaSet,
     all: function () { return allUnits(); },
     cached: cached,
+    seed: seed,
     invalidate: function () { memoryCache = null; }
   };
 })();

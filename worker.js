@@ -1628,6 +1628,12 @@ ON CONFLICT(id) DO UPDATE SET
   updated_at=excluded.updated_at, deleted=excluded.deleted
 WHERE excluded.updated_at >= events.updated_at`;
 
+const SQL_KV = `INSERT INTO kv (key,value,updated_at,deleted)
+VALUES (?,?,?,?)
+ON CONFLICT(key) DO UPDATE SET
+  value=excluded.value, updated_at=excluded.updated_at, deleted=excluded.deleted
+WHERE excluded.updated_at >= kv.updated_at`;
+
 function contactStmt(db, c) {
   if (!c || !c.id) return null;
   return db.prepare(SQL_CONTACT).bind(
@@ -1662,6 +1668,13 @@ function eventStmt(db, e) {
   );
 }
 
+function kvStmt(db, k) {
+  if (!k || !k.key) return null;
+  return db.prepare(SQL_KV).bind(
+    sstr(k.key, 80), sstr(k.value, 80000), snum(k.updatedAt, Date.now()), sflag(k.deleted)
+  );
+}
+
 /* ---------- 读：统一转成前端字段 ---------- */
 
 function contactOut(r) {
@@ -1677,6 +1690,11 @@ function memOut(r) {
     key: r.key, importance: r.importance, expiresAt: r.expires_at, links: r.links,
     source: r.source, diaryId: r.diary_id, createdAt: r.created_at, updatedAt: r.updated_at,
     lastSeen: r.last_seen, seen: !!r.seen, deleted: r.deleted };
+}
+function kvOut(r) {
+  let value = r.value;
+  try { value = JSON.parse(r.value || 'null'); } catch (e) { value = r.value; }
+  return { key: r.key, value: value, updatedAt: r.updated_at, deleted: r.deleted };
 }
 
 async function syncPush(request, env, kind, mapFn, sqlName) {
@@ -1730,7 +1748,7 @@ async function handleSync(request, env, path) {
       ).all();
       const tables = ((t && t.results) || []).map((r) => r.name);
       const counts = {};
-      for (const name of ['contacts', 'messages', 'memory_units', 'events']) {
+      for (const name of ['contacts', 'messages', 'memory_units', 'events', 'kv']) {
         if (tables.indexOf(name) < 0) continue;
         const c = await env.DB.prepare('SELECT COUNT(*) AS n FROM ' + name).first();
         counts[name] = (c && c.n) || 0;
@@ -1768,6 +1786,10 @@ async function handleSync(request, env, path) {
         refs: r.refs, createdAt: r.created_at, updatedAt: r.updated_at, deleted: r.deleted
       }));
       return await syncPush(request, env, 'events', eventStmt, 'events');
+    }
+    if (sub === 'kv') {
+      if (request.method === 'GET') return await syncPull(env, url, 'kv', kvOut);
+      return await syncPush(request, env, 'kv', kvStmt, 'kv');
     }
   } catch (e) {
     return json(500, { error: 'sync_failed', message: sstr(e && e.message || e, 240) });

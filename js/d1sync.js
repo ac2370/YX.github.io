@@ -18,20 +18,28 @@
   if (!Miya) return;
 
   var DB_NAME = 'miya_d1_v1';
-  var DB_VER = 1;
+  var DB_VER = 2;
   var CONTACTS = 'contacts';
   var UNITS = 'units';
+  var KV = 'kv';
   var DMETA = 'dmeta';
   var LOCAL_KEY = 'chat.contacts.v5';
   var BASE = '/api/d1';
   var PUSH_MAX = 300;
 
+  /* 上云的配置键白名单；口令、第三方密钥、壁纸、模型接入配置不上云 */
+  var KV_KEYS = { identity: 1, settings: 1, cfg: 1 };
+  /* 单个配置值 JSON 序列化后的长度上限（头像等大图超出则不推，留本机） */
+  var KV_MAX_BYTES = 60000;
+
   var dbp = null;
   var contactsCache = [];
   var unitsCache = [];
+  var kvCache = {};
+  var applying = false;
   var listeners = [];
   var flushing = false;
-  var queue = { contacts: {}, messages: {}, units: {} };
+  var queue = { contacts: {}, messages: {}, units: {}, kv: {} };
 
   var state = {
     ready: false,
@@ -57,6 +65,9 @@
         }
         if (!db.objectStoreNames.contains(UNITS)) {
           db.createObjectStore(UNITS, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(KV)) {
+          db.createObjectStore(KV, { keyPath: 'key' });
         }
         if (!db.objectStoreNames.contains(DMETA)) {
           db.createObjectStore(DMETA, { keyPath: 'key' });
@@ -277,6 +288,37 @@
       .catch(function () { unitsCache = []; });
   }
 
+  /* ---------------- 配置（kv）：身份 / 设置 / 天气城市 ---------------- */
+
+  function toKv(key, value) {
+    var payload = JSON.stringify(value == null ? null : value);
+    if (!KV_KEYS[key] || payload.length > KV_MAX_BYTES) return null;
+    return { key: String(key), value: payload, updatedAt: Date.now(), deleted: 0 };
+  }
+
+  function restoreKv(row) {
+    var value = row.value;
+    try { value = JSON.parse(row.value == null ? 'null' : row.value); } catch (e) { value = row.value; }
+    return { key: row.key, value: value, updatedAt: Number(row.updatedAt || 0), deleted: row.deleted || 0 };
+  }
+
+  function persistKv() {
+    var rows = Object.keys(kvCache).map(function (k) { return kvCache[k]; });
+    return withStore(KV, 'readwrite', function (s) {
+      rows.forEach(function (r) { if (r) s.put(r); });
+      return null;
+    }).catch(function () {});
+  }
+
+  function loadKv() {
+    return withStore(KV, 'readonly', function (s) { return s.getAll(); })
+      .then(function (rows) {
+        kvCache = {};
+        (rows || []).forEach(function (r) { if (r && r.key) kvCache[r.key] = r; });
+      })
+      .catch(function () { kvCache = {}; });
+  }
+
   /* ---------------- 首次迁移旧 localStorage ---------------- */
 
   function migrateLegacy() {
@@ -337,20 +379,29 @@
     scheduleFlush();
   }
 
+  function enqueueKv(list) {
+    (Array.isArray(list) ? list : []).forEach(function (k) {
+      if (k && k.key) queue.kv[k.key] = k;
+    });
+    state.pending = Object.keys(queue.contacts).length + Object.keys(queue.messages).length +
+      Object.keys(queue.units).length + Object.keys(queue.kv).length;
+    scheduleFlush();
+  }
+
   function batch(arr, n) {
     var out = [];
     for (var i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
     return out;
   }
 
-  var POST_PATH = { contacts: 'contacts', messages: 'messages', units: 'memory' };
+  var POST_PATH = { contacts: 'contacts', messages: 'messages', units: 'memory', kv: 'kv' };
 
   function postKind(bucket, payload) {
     var chunks = batch(payload, PUSH_MAX);
     return chunks.reduce(function (chain, chunk) {
       return chain.then(function () {
         return api('POST', POST_PATH[bucket], { [bucket]: chunk }).then(function () {
-          chunk.forEach(function (item) { delete queue[bucket][item.id]; });
+          chunk.forEach(function (item) { delete queue[bucket][item.id || item.key]; });
         });
       });
     }, Promise.resolve());
@@ -363,12 +414,14 @@
     var contacts = Object.keys(queue.contacts).map(function (k) { return queue.contacts[k]; });
     var messages = Object.keys(queue.messages).map(function (k) { return queue.messages[k]; });
     var units = Object.keys(queue.units).map(function (k) { return queue.units[k]; });
-    if (!contacts.length && !messages.length && !units.length) return;
+    var kv = Object.keys(queue.kv).map(function (k) { return queue.kv[k]; });
+    if (!contacts.length && !messages.length && !units.length && !kv.length) return;
     flushing = true;
     Promise.resolve()
       .then(function () { if (contacts.length) return postKind('contacts', contacts); })
       .then(function () { if (messages.length) return postKind('messages', messages); })
       .then(function () { if (units.length) return postKind('units', units); })
+      .then(function () { if (kv.length) return postKind('kv', kv); })
       .then(function () {
         state.online = true;
         state.lastError = '';
@@ -379,7 +432,7 @@
       })
       .then(function () {
         flushing = false;
-        state.pending = Object.keys(queue.contacts).length + Object.keys(queue.messages).length + Object.keys(queue.units).length;
+        state.pending = Object.keys(queue.contacts).length + Object.keys(queue.messages).length + Object.keys(queue.units).length + Object.keys(queue.kv).length;
         notify();
       });
   }
@@ -461,6 +514,70 @@
     } catch (e) {}
   }
 
+  /* ---------------- 配置（kv）拉取与回填 ---------------- */
+
+  function pullKv() {
+    return metaGet('lastSyncKv').then(function (last) {
+      var since = Number(last || 0);
+      return api('GET', 'kv?since=' + since).then(function (res) {
+        (res.items || []).forEach(function (row) {
+          var k = restoreKv(row);
+          kvCache[k.key] = k;
+        });
+        if (res.next) return metaSet('lastSyncKv', Number(res.next));
+      });
+    }).catch(function (e) {
+      state.online = false;
+      if (!state.lastError) state.lastError = String((e && e.message) || e);
+    });
+  }
+
+  function applyIdentityCloud(v) {
+    if (!v || typeof v !== 'object') return;
+    applying = true;
+    try {
+      Miya.store.set('user.identity.v1', v);
+      window.dispatchEvent(new CustomEvent('user-identity-updated', { detail: v }));
+    } finally { applying = false; }
+  }
+
+  function applySettingsCloud(v) {
+    if (!v || typeof v !== 'object' || !Miya.settings) return;
+    applying = true;
+    try {
+      Object.keys(v).forEach(function (k) {
+        if (k === 'wall' || k === 'syncKey' || k === 'weatherKey') return;
+        Miya.settings[k] = v[k];
+      });
+      if (typeof Miya.saveSettings === 'function') Miya.saveSettings();
+      if (v.theme && window.MiyaTheme && typeof MiyaTheme.setMode === 'function' && v.theme !== MiyaTheme.mode()) {
+        MiyaTheme.setMode(v.theme);
+      }
+    } finally { applying = false; }
+  }
+
+  function applyCfgCloud(v) {
+    if (!v || typeof v !== 'object') return;
+    applying = true;
+    try {
+      ['city', 'weatherHost'].forEach(function (k) {
+        var val = v[k] == null ? '' : String(v[k]);
+        if (val) Miya.store.set('cfg.' + k, val); else Miya.store.del('cfg.' + k);
+      });
+    } finally { applying = false; }
+  }
+
+  function applyKvToLocal() {
+    Object.keys(kvCache).forEach(function (key) {
+      var v = kvCache[key].value;
+      try {
+        if (key === 'identity') applyIdentityCloud(v);
+        else if (key === 'settings') applySettingsCloud(v);
+        else if (key === 'cfg') applyCfgCloud(v);
+      } catch (e) {}
+    });
+  }
+
   /* ---------------- 事件 ---------------- */
 
   function notify() { listeners.forEach(function (fn) { try { fn(state); } catch (e) {} }); }
@@ -471,10 +588,12 @@
     init: function () {
       return loadLocal()
         .then(loadUnits)
+        .then(loadKv)
         .then(migrateLegacy)
         .then(function () { return pullSince(); })
         .then(function () { return pullUnits(); })
-        .then(function () { seedMemoryStore(); state.ready = true; notify(); })
+        .then(function () { return pullKv(); })
+        .then(function () { seedMemoryStore(); applyKvToLocal(); state.ready = true; notify(); })
         .catch(function () { state.ready = true; notify(); });
     },
     ready: function () { return state.ready; },
@@ -500,6 +619,15 @@
       });
       persistUnits();
       enqueueUnits(list);
+    },
+    getKv: function () { return kvCache; },
+    saveKv: function (key, value) {
+      if (!KV_KEYS[key]) return;
+      var rec = toKv(key, value);
+      if (!rec) return;
+      kvCache[key] = rec;
+      persistKv();
+      if (!applying) enqueueKv([rec]);
     },
     clearMessages: function () {
       contactsCache.forEach(function (c) { if (c) c.messages = []; });

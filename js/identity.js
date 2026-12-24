@@ -40,6 +40,7 @@
     /* 性别没选过就当「保密」，别留一个谁都不高亮的空值 */
     if (!next.gender) next.gender = '保密';
     Miya.store.set(KEY, next);
+    try { if (Miya.D1Sync && typeof Miya.D1Sync.saveKv === 'function') Miya.D1Sync.saveKv('identity', next); } catch (e) {}
     /* 需要即时重渲染的界面听这个事件；提示词那边每次现读，不依赖它 */
     try {
       window.dispatchEvent(new CustomEvent('user-identity-updated', { detail: next }));

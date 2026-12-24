@@ -1775,6 +1775,16 @@
           if (v) Miya.store.set('cfg.' + key, v);
           else Miya.store.del('cfg.' + key);
 
+          if (key === 'city' || key === 'weatherHost') {
+            try {
+              var cfgCloud = {
+                city: Miya.store.get('cfg.city', '') || '',
+                weatherHost: Miya.store.get('cfg.weatherHost', '') || ''
+              };
+              if (Miya.D1Sync) Miya.D1Sync.saveKv('cfg', cfgCloud);
+            } catch (e) {}
+          }
+
           const pill = host.querySelector('[data-pill="' + key + '"]');
           if (pill) {
             pill.textContent = v ? '已填' : '未填';

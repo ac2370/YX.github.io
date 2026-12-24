@@ -183,7 +183,16 @@ window.APP_CONFIG = {
     wall: ''               // 桌面壁纸 dataURL
   };
   const settings = Object.assign({}, SETTINGS_DEFAULT, store.get('settings', {}));
-  function saveSettings() { store.set('settings', settings); }
+  function saveSettings() {
+    store.set('settings', settings);
+    try {
+      if (window.Miya && window.Miya.D1Sync && typeof window.Miya.D1Sync.saveKv === 'function') {
+        var cloud = {};
+        Object.keys(settings).forEach(function (k) { if (k !== 'wall') cloud[k] = settings[k]; });
+        window.Miya.D1Sync.saveKv('settings', cloud);
+      }
+    } catch (e) {}
+  }
 
   function applySettings() {
     document.body.classList.toggle('is-opaque', !!settings.opaque);

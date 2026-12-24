@@ -123,7 +123,8 @@
 
   /* ======================= 联系人 ======================= */
   function contacts() {
-    return (Miya.store.get(CONTACT_KEY, []) || []).map(function (c) {
+    const raw = (Miya.D1Sync && Miya.D1Sync.readContacts) ? Miya.D1Sync.readContacts() : (Miya.store.get(CONTACT_KEY, []) || []);
+    return (raw || []).map(function (c) {
       return {
         id: c.id,
         name: c.name || '未命名',

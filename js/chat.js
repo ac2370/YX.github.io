@@ -763,7 +763,7 @@
 
   const load = () => {
     if (volatileContacts) return volatileContacts;
-    if (window.Miya && Miya.D1Sync && Miya.D1Sync.ready()) return Miya.D1Sync.getContacts();
+    if (window.Miya && Miya.D1Sync && Miya.D1Sync.readContacts) return Miya.D1Sync.readContacts();
     return (Miya.store.get(KEY, []) || []).map(normalizeContact);
   };
 

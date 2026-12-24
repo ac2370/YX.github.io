@@ -14,6 +14,12 @@
 
   var KEY = 'chat.contacts.v5';
 
+  /* 联系人统一读取：优先 D1Sync 缓存，回退 localStorage */
+  function d1List() {
+    if (window.Miya && Miya.D1Sync) return Miya.D1Sync.readContacts();
+    try { return Miya.store.get(KEY, []) || []; } catch (e) { return []; }
+  }
+
   /* ---------------- 一、图片与文件规则 ---------------- */
   var RULES = [
     '【图片与文件】',
@@ -175,7 +181,7 @@
   /* 找到最近一张我发的图，且是最近 15 分钟内的 */
   function latestImage() {
     var list = [];
-    try { list = (window.Miya && Miya.store.get(KEY, [])) || []; } catch (e) { return null; }
+    try { list = d1List(); } catch (e) { return null; }
     var best = null;
     list.forEach(function (c) {
       (c.messages || []).forEach(function (m) {
@@ -322,20 +328,21 @@
 
   function readContact(id) {
     var list = [];
-    try { list = (window.Miya && Miya.store.get(KEY, [])) || []; } catch (e) { return null; }
+    try { list = d1List(); } catch (e) { return null; }
     for (var i = 0; i < list.length; i++) { if (list[i] && list[i].id === id) return list[i]; }
     return null;
   }
 
   function saveContact(id, patch) {
     var list = [];
-    try { list = (window.Miya && Miya.store.get(KEY, [])) || []; } catch (e) { return false; }
+    try { list = d1List(); } catch (e) { return false; }
     var hit = null;
     list.forEach(function (c) { if (c && c.id === id) hit = c; });
     if (!hit) return false;
     for (var k in patch) { if (Object.prototype.hasOwnProperty.call(patch, k)) hit[k] = patch[k]; }
     hit.updatedAt = Date.now();
-    Miya.store.set(KEY, list);
+    if (window.Miya && Miya.D1Sync) { Miya.D1Sync.saveContacts(list); }
+    else { Miya.store.set(KEY, list); }
     return true;
   }
 

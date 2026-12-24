@@ -367,6 +367,14 @@
     },
     ready: function () { return state.ready; },
     getContacts: function () { return contactsCache; },
+    /* 统一读取：缓存非空用缓存；缓存空（初始化未完成/迁移未就绪）再回退 localStorage，避免把联系人读没 */
+    readContacts: function () {
+      if (state.ready) {
+        var c = getContacts();
+        if (Array.isArray(c) && c.length) return c;
+      }
+      try { return Miya.store.get(LOCAL_KEY, []) || []; } catch (e) { return []; }
+    },
     saveContacts: function (list) {
       persistContacts();
       enqueueFromSave(list);

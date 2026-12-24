@@ -182,6 +182,7 @@
 
   /* ========================= 联系人 ========================= */
   function contacts() {
+    if (window.Miya && Miya.D1Sync) return Miya.D1Sync.readContacts();
     const arr = Miya.store.get(CONTACTS_KEY, []);
     return Array.isArray(arr) ? arr : [];
   }

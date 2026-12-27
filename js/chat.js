@@ -3426,6 +3426,7 @@
       typing.innerHTML = avatar(t0) + '<div class="oq-cell"><div class="oq-bubble is-typing"><i></i><i></i><i></i></div></div>';
       log.appendChild(typing);
       log.scrollTop = log.scrollHeight;
+      try {
 
       const budget = Math.min(12000, Math.max(800, Number(Miya.settings.historyChars) || 3200));
       const messages = buildFor(t0, memoHistory(t0, budget));
@@ -3960,6 +3961,12 @@
       else maybePhoto();
       /* 我要是要一份文档，TA 就去写一份发过来 */
       maybeDoc();
+      } finally {
+        /* 兜底：中途抛异常也不能把 sending 锁死，否则下一条永远点不动 */
+        sending = false;
+        if (replyBtn) replyBtn.classList.remove('is-busy');
+        if (typing.parentNode) typing.parentNode.removeChild(typing);
+      }
     }
 
     let playing = null;

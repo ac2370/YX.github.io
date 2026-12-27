@@ -41,6 +41,11 @@
   var flushing = false;
   var queue = { contacts: {}, messages: {}, units: {}, kv: {} };
 
+  /* 已成功推送的快照：id → 上行记录。入队时据此 diff 出新增 / 改动 / 删除，避免历史整批重推 */
+  var pushedContacts = {};
+  var pushedMessages = {};
+  var PUSHED_KEY = 'pushed_v1';
+
   var state = {
     ready: false,
     hasKey: false,
@@ -105,6 +110,17 @@
     }).catch(function () {});
   }
 
+  function loadPushed() {
+    return metaGet(PUSHED_KEY).then(function (rec) {
+      if (rec && rec.contacts) pushedContacts = rec.contacts;
+      if (rec && rec.messages) pushedMessages = rec.messages;
+    }).catch(function () {});
+  }
+
+  function savePushed() {
+    return metaSet(PUSHED_KEY, { contacts: pushedContacts, messages: pushedMessages });
+  }
+
   /* ---------------- 口令 / 请求 ---------------- */
 
   function syncKey() {
@@ -132,7 +148,7 @@
     if (!c || !c.id) return null;
     var meta = {};
     Object.keys(c).forEach(function (k) {
-      if (!CONTACT_OWN[k]) meta[k] = c[k];
+      if (!CONTACT_OWN[k] && k !== 'messages' && k !== 'moments') meta[k] = c[k];
     });
     return {
       id: String(c.id),
@@ -145,6 +161,19 @@
       updatedAt: Number(c.updatedAt || c.createdAt || Date.now()),
       deleted: c.deleted ? 1 : 0
     };
+  }
+
+  /* 联系人摘要：messages/moments 单独 diff，不参与联系人比对 */
+  function contactSig(cq) {
+    var meta = Object.assign({}, cq.meta || {});
+    delete meta.messages; delete meta.moments;
+    return [cq.name, cq.note, cq.avatar, cq.persona, cq.personality,
+      JSON.stringify(meta), cq.deleted].join('|');
+  }
+
+  /* 快照消息行还原成消息对象后算指纹 */
+  function msgSig(row) {
+    return msgFingerprint(restoreMessage(row));
   }
 
   function restoreContact(row) {
@@ -172,17 +201,42 @@
     return (h >>> 0).toString(36);
   }
 
-  function messageId(contactId, m, index) {
-    if (m && m.id) return String(m.id);
-    var seed = String(contactId) + '|' + (m.ts || 0) + '|' + index + '|' + (m.text || m.type || '');
-    return 'm_' + hashCode(seed) + '_' + (m.ts || Date.now());
+  /* 消息正文内容：按类型取真正承载内容的字段，避免把样式/状态字段算进指纹 */
+  function msgContent(m) {
+    if (!m) return '';
+    return [
+      m.text || '',
+      m.img || '', m.imgId || '',
+      m.audioId || '', m.audio || '',
+      m.amount != null ? m.amount : '', m.note || '',
+      m.place || '', m.addr || '',
+      m.stickerId || '', m.name || '', m.pack || '', m.meaning || '',
+      m.quote || ''
+    ].join('|');
   }
 
-  function toMessage(contactId, m, index) {
+  /* 稳定指纹：不含数组下标，保证同一条消息在本地 / 云端往返后指纹一致 */
+  function msgFingerprint(m) {
+    var from = (m.from === 'me' || m.from === 'user') ? 'me' : 'them';
+    var type = m.type || 'text';
+    var ts = Number(m.ts || 0);
+    return from + '|' + type + '|' + ts + '|' + msgContent(m);
+  }
+
+  function messageId(contactId, m) {
+    if (m && m.id) return String(m.id);
+    var seed = String(contactId) + '|' + msgFingerprint(m);
+    return 'm_' + hashCode(seed) + '_' + (Number(m.ts || 0) || Date.now());
+  }
+
+  function toMessage(contactId, m) {
     if (!m) return null;
     var role = m.from === 'me' ? 'user' : 'assistant';
+    var id = messageId(contactId, m);
+    /* 固化到本地消息对象：后续入队复用同一 id，不再随数组下标漂移 */
+    m.id = id;
     return {
-      id: messageId(contactId, m, index),
+      id: id,
       contactId: String(contactId),
       role: role,
       type: m.type || 'text',
@@ -272,6 +326,28 @@
       .catch(function () { contactsCache = []; });
   }
 
+  /* 启动清理：按指纹去掉此前漂移产生的存量重复副本，并给旧消息补上稳定 id */
+  function dedupeLocal() {
+    contactsCache.forEach(function (c) {
+      if (!c || !Array.isArray(c.messages)) return;
+      var seen = {};
+      var kept = [];
+      c.messages.forEach(function (m) {
+        if (!m) return;
+        var fp = msgFingerprint(m);
+        if (seen[fp]) {
+          var prev = kept[seen[fp] - 1];
+          if (prev && !prev.id && m.id) prev.id = m.id;
+          return;
+        }
+        seen[fp] = kept.length + 1;
+        if (!m.id) m.id = messageId(c.id, m);
+        kept.push(m);
+      });
+      c.messages = kept;
+    });
+  }
+
   function persistUnits() {
     var rows = unitsCache.map(function (u) { return { id: String(u.id), unit: u, updatedAt: Number(u.updatedAt || Date.now()) }; });
     return withStore(UNITS, 'readwrite', function (s) {
@@ -330,7 +406,7 @@
       if (!contactsCache.length) contactsCache = legacy.map(function (c) { return Object.assign({}, c); });
       contactsCache.forEach(function (c, i) {
         if (!c.id) c.id = 'c_' + hashCode(String(c.name || '') + '|' + i) + '_' + Date.now();
-        (c.messages || []).forEach(function (m, mi) { if (m && !m.id) m.id = messageId(c.id, m, mi); });
+        (c.messages || []).forEach(function (m) { if (m && !m.id) m.id = messageId(c.id, m); });
       });
       return persistContacts().then(function () {
         queueAll();
@@ -343,12 +419,13 @@
 
   /* ---------------- 队列 / 推送 ---------------- */
 
+  /* 首次迁移：无快照，整包入队推一次 */
   function queueAll() {
     contactsCache.forEach(function (c) {
       if (!c.id) return;
       queue.contacts[String(c.id)] = toContact(c);
-      (c.messages || []).forEach(function (m, i) {
-        var mq = toMessage(c.id, m, i);
+      (c.messages || []).forEach(function (m) {
+        var mq = toMessage(c.id, m);
         if (mq) queue.messages[mq.id] = mq;
       });
     });
@@ -356,16 +433,44 @@
     scheduleFlush();
   }
 
-  function enqueueFromSave(list) {
+  /* 增量 diff：只把新增 / 改动 / 删除的条目放进队列 */
+  function enqueueDiff(list) {
     contactsCache = Array.isArray(list) ? list : [];
+    var localMsgIds = {};
     contactsCache.forEach(function (c) {
       if (!c.id) return;
-      queue.contacts[String(c.id)] = toContact(c);
-      (c.messages || []).forEach(function (m, i) {
-        var mq = toMessage(c.id, m, i);
-        if (mq) queue.messages[mq.id] = mq;
+      var cq = toContact(c);
+      var prevC = pushedContacts[c.id];
+      if (!prevC || contactSig(prevC) !== contactSig(cq)) {
+        queue.contacts[c.id] = cq;
+      }
+      (c.messages || []).forEach(function (m) {
+        if (!m) return;
+        var prev = pushedMessages[m.id];
+        if (prev && msgSig(prev) === msgFingerprint(m)) return;
+        var mq = toMessage(c.id, m);
+        if (mq) { queue.messages[mq.id] = mq; localMsgIds[mq.id] = true; }
       });
     });
+
+    /* 快照有、本地已删 → 联系人标记删除 */
+    Object.keys(pushedContacts).forEach(function (cid) {
+      var still = contactsCache.some(function (x) { return x.id === cid; });
+      if (!still) {
+        var oldC = pushedContacts[cid];
+        queue.contacts[cid] = Object.assign({}, oldC, { deleted: 1, updatedAt: Date.now() });
+      }
+    });
+    /* 快照有、本地已删 → 消息标记删除（消息 id 含 contactId 种子，全局稳定） */
+    contactsCache.forEach(function (c) {
+      (c.messages || []).forEach(function (m) { if (m && m.id) localMsgIds[m.id] = true; });
+    });
+    Object.keys(pushedMessages).forEach(function (mid) {
+      if (localMsgIds[mid]) return;
+      var oldM = pushedMessages[mid];
+      queue.messages[mid] = Object.assign({}, oldM, { deleted: 1, updatedAt: Date.now() });
+    });
+
     state.pending = Object.keys(queue.contacts).length + Object.keys(queue.messages).length;
     scheduleFlush();
   }
@@ -401,7 +506,15 @@
     return chunks.reduce(function (chain, chunk) {
       return chain.then(function () {
         return api('POST', POST_PATH[bucket], { [bucket]: chunk }).then(function () {
-          chunk.forEach(function (item) { delete queue[bucket][item.id || item.key]; });
+          chunk.forEach(function (item) {
+            delete queue[bucket][item.id || item.key];
+            /* 推送成功才回写快照；删除条目从快照剔除，避免下次反推误删 */
+            if (bucket === 'contacts') {
+              if (item.deleted) delete pushedContacts[item.id]; else pushedContacts[item.id] = item;
+            } else if (bucket === 'messages') {
+              if (item.deleted) delete pushedMessages[item.id]; else pushedMessages[item.id] = item;
+            }
+          });
         });
       });
     }, Promise.resolve());
@@ -425,6 +538,7 @@
       .then(function () {
         state.online = true;
         state.lastError = '';
+        return savePushed();
       })
       .catch(function (e) {
         state.online = false;
@@ -455,6 +569,12 @@
       var since = state.lastSync;
       return api('GET', 'contacts?since=' + since).then(function (res) {
         (res.items || []).forEach(function (row) {
+          if (row.deleted) {
+            /* 云端已删：从本地缓存与快照剔除，避免复活或下次 diff 又反推删除 */
+            delete pushedContacts[row.id];
+            contactsCache = contactsCache.filter(function (x) { return x.id !== row.id; });
+            return;
+          }
           var mine = restoreContact(row);
           var idx = contactsCache.findIndex(function (x) { return x.id === mine.id; });
           var old = idx >= 0 ? contactsCache[idx] : null;
@@ -465,6 +585,8 @@
           } else {
             contactsCache.push(mine);
           }
+          /* 云端为权威：回填即并入快照，避免下次本地 diff 误判为改动 / 删除 */
+          pushedContacts[mine.id] = toContact(mine);
         });
         if (res.next) state.lastSync = Number(res.next);
       });
@@ -472,12 +594,26 @@
       return api('GET', 'messages?since=' + state.lastSync);
     }).then(function (res) {
       (res.items || []).forEach(function (row) {
+        if (row.deleted) {
+          /* 云端已删：从本地缓存与快照剔除，避免复活或下次 diff 又反推删除 */
+          delete pushedMessages[row.id];
+          var dc = contactsCache.find(function (x) { return x.id === row.contactId; });
+          if (dc && Array.isArray(dc.messages)) dc.messages = dc.messages.filter(function (x) { return x.id !== row.id; });
+          return;
+        }
         var m = restoreMessage(row);
         var c = contactsCache.find(function (x) { return x.id === row.contactId; });
         if (!c) return;
         c.messages = c.messages || [];
         var i = c.messages.findIndex(function (x) { return x.id === m.id; });
+        if (i < 0) {
+          /* id 对不上（老消息 / 下标漂移）：再按内容指纹兜底，避免同一条被追加成副本 */
+          var fp = msgFingerprint(m);
+          i = c.messages.findIndex(function (x) { return msgFingerprint(x) === fp; });
+        }
         if (i >= 0) c.messages[i] = m; else c.messages.push(m);
+        var mq0 = toMessage(row.contactId, m);
+        if (mq0) pushedMessages[m.id] = mq0;
       });
       if (res.next) state.lastSync = Number(res.next);
       return persistContacts();
@@ -589,6 +725,8 @@
       return loadLocal()
         .then(loadUnits)
         .then(loadKv)
+        .then(loadPushed)
+        .then(function () { dedupeLocal(); })
         .then(migrateLegacy)
         .then(function () { return pullSince(); })
         .then(function () { return pullUnits(); })
@@ -608,7 +746,7 @@
     },
     saveContacts: function (list) {
       persistContacts();
-      enqueueFromSave(list);
+      enqueueDiff(list);
     },
     getUnits: function () { return unitsCache; },
     saveUnits: function (list) {
@@ -632,7 +770,7 @@
     clearMessages: function () {
       contactsCache.forEach(function (c) { if (c) c.messages = []; });
       persistContacts();
-      enqueueFromSave(contactsCache);
+      enqueueDiff(contactsCache);
     },
     status: function () { return Object.assign({}, state, { hasKey: !!syncKey() }); },
     on: function (fn) { if (typeof fn === 'function') listeners.push(fn); },

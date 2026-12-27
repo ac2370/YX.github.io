@@ -1,7 +1,8 @@
 /* ==========================================================================
    画像：给「我」和每个角色存一张参考照片 + 一句外貌描述，出图时用来锁脸
    - 存 IndexedDB（miya_face_v1 / faces），一张 640px 的 webp，几十 KB
-   - 生图优先走 /images/edits（带图），失败或没有参考图就退 /images/generations（纯文字）
+   - 生图优先走 /images/generations + image 字段（参考长相、自由构图），不认再退 /images/edits（底图编辑），最后纯文字
+   - 自动判断露脸/不露脸：纯生活场景（食物/风景/桌面/背影等）不发参考图、不出正脸
    - NAI 这类不吃参考图的模型，只发文字描述
    ========================================================================== */
 (function () {
@@ -210,7 +211,7 @@
   /* ========================= 提示词 ========================= */
   const STYLE = '真实手机随手拍的照片，非插画，非 3D 渲染，非二次元，轻微噪点，自然光，生活感';
 
-  const TAIL = '只要一张照片，不要拼图、不要边框、不要文字水印、不要多余的手指，五官自然';
+  const TAIL = '只要一张照片，不要拼图、不要边框、不要文字水印、不要多余的手指，五官自然，面部对称，五官不畸形';
 
   function shut(kind, o) {
     o = o || {};
@@ -249,7 +250,7 @@
     return txt ? ('画面所处的世界设定：' + txt) : '';
   }
 
-  function buildPrompt(o, refsText) {
+  function buildPrompt(o, refsText, noFace) {
     const cfg = imageCfg();
     const bits = [STYLE];
 
@@ -258,12 +259,14 @@
     if (o.scene) bits.push(String(o.scene));
 
     const people = [];
-    if (o.meKey !== false) {
-      people.push('画面里的「' + (o.meName || myName()) + '」：' + (noteOf('me') || '普通的中国年轻人，自然的样子'));
-    }
-    if (o.otherKey) {
-      people.push('画面里的「' + (o.otherName || labelOf(o.otherKey)) + '」：' +
-        (noteOf(o.otherKey) || '按他的人设想象出来的样子'));
+    if (!noFace) {
+      if (o.meKey !== false) {
+        people.push('画面里的「' + (o.meName || myName()) + '」：' + (noteOf('me') || '普通的中国年轻人，自然的样子'));
+      }
+      if (o.otherKey) {
+        people.push('画面里的「' + (o.otherName || labelOf(o.otherKey)) + '」：' +
+          (noteOf(o.otherKey) || '按他的人设想象出来的样子'));
+      }
     }
     if (people.length) bits.push(people.join('；'));
 
@@ -276,15 +279,32 @@
     return bits.join('。').replace(/。。+/g, '。');
   }
 
-  /* 参考图声明：告诉模型第几张是谁的什么 */
+  /* 参考图声明：告诉模型第几张是谁的什么（参考长相，不照搬姿态） */
   function refsLine(list) {
     if (!list.length) return '';
     if (list.length === 1) {
-      return '参考图里是「' + list[0].name + '」的真实长相，请严格沿用这张脸：脸型、五官比例、眼型、鼻子、发型、肤色都要一致，不要换脸、不要美化';
+      return '参考图里是「' + list[0].name + '」的长相，仅作为面部特征参考：保留其脸型、五官、发型、肤色的大致特征；姿势、角度、构图、背景按场景重新生成，不要照搬参考图的姿态和拍摄角度';
     }
     return '参考图按顺序：' + list.map(function (it, i) {
       return '第' + (i + 1) + '张是「' + it.name + '」';
-    }).join('，') + '。请严格沿用这两张脸各自的长相，脸型、五官、发型、肤色都要一致，不要换脸、不要美化';
+    }).join('，') + '。分别参考这两张脸的面部特征，保留各自脸型、五官、发型、肤色；姿势、角度、构图按场景重新生成，不要照搬参考图的姿态和拍摄角度';
+  }
+
+  /* 不露脸（纯生活场景）声明：不发参考图、不出正脸 */
+  function noFaceLine() {
+    return '画面不出现人物正脸；可只拍景物、食物、环境、手部、背影或局部，不要人脸特写';
+  }
+
+  /* 自动判断：场景描述里是有人脸出镜，还是纯生活场景 */
+  const FACE_WORDS = ['自拍', '合照', '合影', '看镜头', '人脸', '正脸', '侧脸', '出镜', '人物', '两个人', '拍我', '拍一张我', '露脸'];
+  const NOFACE_WORDS = ['饭', '菜', '食物', '吃的', '饮料', '咖啡', '奶茶', '水果', '早餐', '午餐', '晚餐', '零食', '外卖', '桌面', '桌子', '房间', '卧室', '窗', '风景', '天空', '街景', '街道', '夜景', '背影', '杯子', '书', '花', '猫', '狗', '宠物', '晚霞', '夕阳', '景色', '汤', '面条', '盖饭', '水杯', '电脑屏幕', '手机屏幕'];
+
+  function judgeFace(scene) {
+    const s = String(scene || '');
+    if (!s) return 'face';
+    for (let i = 0; i < FACE_WORDS.length; i++) if (s.indexOf(FACE_WORDS[i]) >= 0) return 'face';
+    for (let j = 0; j < NOFACE_WORDS.length; j++) if (s.indexOf(NOFACE_WORDS[j]) >= 0) return 'noface';
+    return 'face';
   }
 
   /* ========================= 接口 ========================= */
@@ -554,7 +574,12 @@
         if (f && f.img) refs.push({ k: k, img: f.img, name: labelOf(k) });
       });
 
-      const prompt = buildPrompt(o, refsLine(refs));
+      /* 自动判断露脸/不露脸：纯生活场景不发参考图、不出正脸 */
+      const noFace = judgeFace(o.scene) === 'noface';
+      const finalRefs = noFace ? [] : refs;
+      const refsText = noFace ? noFaceLine() : refsLine(finalRefs);
+
+      const prompt = buildPrompt(o, refsText, noFace);
       const size = o.size || cfg.size;
 
       let warned = false;
@@ -571,35 +596,38 @@
           .catch(function (e) { throw new Error(netTip(String((e && e.message) || e))); });
       }
 
-      if (!refs.length || isTextOnly(cfg)) {
+      if (!finalRefs.length || isTextOnly(cfg)) {
         return plain();
       }
 
-      return callEdits(Object.assign({}, cfg, { size: size }), prompt, refs, log)
+      const fullCfg = Object.assign({}, cfg, { size: size });
+
+      /* 优先：generations + image 字段（参考长相、自由构图） */
+      return callGenRefs(fullCfg, prompt, finalRefs, log, 'array')
         .then(normalize)
-        .then(function (src) { return { src: src, path: 'edits' }; })
+        .then(function (src) { return { src: src, path: 'image-ref' }; })
         .catch(function (e) {
           if (!softFail(e)) throw e;
-          log('edits 没走通（' + String((e && e.message) || e).slice(0, 40) + '），换 generations 带图重试…');
+          log('generations 带图没走通（' + String((e && e.message) || e).slice(0, 40) + '），退 edits 底图编辑…');
 
-          return callGenRefs(Object.assign({}, cfg, { size: size }), prompt, refs, log, 'array')
+          /* 兜底：edits multipart（底图编辑，会保留部分构图） */
+          return callEdits(fullCfg, prompt, finalRefs, log)
             .then(normalize)
-            .then(function (src) { return { src: src, path: 'image-ref' }; })
+            .then(function (src) { return { src: src, path: 'edits' }; })
             .catch(function (e2) {
               if (!softFail(e2)) throw e2;
 
-              if (refs.length === 1) {
-                return callGenRefs(Object.assign({}, cfg, { size: size }), prompt, refs, log, 'string')
+              if (finalRefs.length === 1) {
+                return callGenRefs(fullCfg, prompt, finalRefs, log, 'string')
                   .then(normalize)
                   .then(function (src) { return { src: src, path: 'image-ref' }; });
               }
 
               /* 只收一张图的服务商：把两张脸拼成左右一格再发 */
-              return composeTwo(refs).then(function (cmp) {
+              return composeTwo(finalRefs).then(function (cmp) {
                 const p2 = prompt + '。参考图是一张左右并排的对照图：左格是「' +
-                  refs[0].name + '」，右格是「' + refs[1].name + '」，请分别沿用这两张脸，不要混在一起';
-                return callGenRefs(Object.assign({}, cfg, { size: size }), p2,
-                  [{ img: cmp, name: '对照图' }], log, 'string')
+                  finalRefs[0].name + '」，右格是「' + finalRefs[1].name + '」，请分别沿用这两张脸，不要混在一起';
+                return callGenRefs(fullCfg, prompt, [{ img: cmp, name: '对照图' }], log, 'string')
                   .then(normalize)
                   .then(function (src) { return { src: src, path: 'image-ref' }; });
               });
